@@ -51,6 +51,7 @@ internal class AWSServiceHelper
                 .AddAttributeAWSS3Key("Key")
                 .AddAttributeAWSStepFunctionsStateMachineArn("StateMachineArn")
                 .AddAttributeAWSStepFunctionsActivityArn("ActivityArn")
+                .AddAttributeAWSKinesisStreamName("StreamName")
                 .AddAttributeMessageId("MessageId")
                 .Build();
 
@@ -61,6 +62,7 @@ internal class AWSServiceHelper
     {
         { AWSServiceType.DynamoDbService, ["TableName"] },
         { AWSServiceType.S3Service, ["BucketName", "Key"] },
+        { AWSServiceType.KinesisService, ["StreamName"] },
         { AWSServiceType.SNSService, ["TopicArn"] },
         { AWSServiceType.SQSService, ["QueueUrl"] },
         { AWSServiceType.StepFunctionsService, ["StateMachineArn", "ActivityArn"] },

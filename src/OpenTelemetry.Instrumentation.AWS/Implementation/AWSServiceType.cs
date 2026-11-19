@@ -10,6 +10,7 @@ internal class AWSServiceType
     internal const string SNSService = "SNS";
     internal const string S3Service = "S3";
     internal const string StepFunctionsService = "SFN";
+    internal const string KinesisService = "Kinesis";
     internal const string BedrockService = "Bedrock";
     internal const string BedrockAgentService = "Bedrock Agent";
     internal const string BedrockAgentRuntimeService = "Bedrock Agent Runtime";
