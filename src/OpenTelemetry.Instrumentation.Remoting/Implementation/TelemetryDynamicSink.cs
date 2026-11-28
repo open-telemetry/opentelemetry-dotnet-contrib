@@ -29,9 +29,10 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         new(SemanticConventions.AttributeRpcSystemName, AttributeRpcSystemNameValue),
     ];
 
+    private static readonly AsyncLocal<UnpairedStart?> UnpairedStarts = new();
+
     private readonly ActivitySource remotingActivitySource;
     private readonly string savedAspnetActivityPropertyName;
-    private readonly string unpairedStartsPropertyName;
 
     private readonly TelemetryDynamicSinkProvider optionsProvider;
 
@@ -42,7 +43,6 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         this.optionsProvider = optionsProvider;
         this.remotingActivitySource = activitySource;
         this.savedAspnetActivityPropertyName = activitySource.Name + ".SavedAspnetActivity";
-        this.unpairedStartsPropertyName = activitySource.Name + ".UnpairedStarts";
     }
 
     public void ProcessMessageStart(IMessage reqMsg, bool bCliSide, bool bAsync)
@@ -53,16 +53,19 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         {
             if (options.Filter?.Invoke(reqMsg) == false)
             {
-                this.CountUnpairedStart(bCliSide, bAsync);
+                this.RecordUnpairedStart(bCliSide, bAsync);
                 return;
             }
         }
         catch (Exception e)
         {
             RemotingInstrumentationEventSource.Log.MessageFilterException(e);
-            this.CountUnpairedStart(bCliSide, bAsync);
+            this.RecordUnpairedStart(bCliSide, bAsync);
             return;
         }
+
+        Activity? activity = null;
+        var previous = Activity.Current;
 
         try
         {
@@ -72,8 +75,6 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
             var tags = methodMsg != null
                 ? BuildSamplingTags(methodMsg, activityName)
                 : NonMethodMessageTags;
-
-            Activity? activity = null;
 
             // Are we executing on client?
             if (bCliSide)
@@ -181,15 +182,17 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
                     this.SetPostCreationAttributes(activity, methodMsg);
                 }
             }
-
-            if (activity == null)
-            {
-                this.CountUnpairedStart(bCliSide, bAsync);
-            }
         }
         catch (Exception e)
         {
             RemotingInstrumentationEventSource.Log.DynamicSinkException(e);
+        }
+        finally
+        {
+            if (activity == null && Activity.Current == previous)
+            {
+                this.RecordUnpairedStart(bCliSide, bAsync);
+            }
         }
     }
 
@@ -215,9 +218,9 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
             if (activity.Source == this.remotingActivitySource
                 && activity.Kind == (bCliSide ? ActivityKind.Client : ActivityKind.Server))
             {
-                if (!bAsync && activity.GetCustomProperty(this.unpairedStartsPropertyName) is int unpairedStarts and > 0)
+                if (!bAsync && UnpairedStarts.Value is { } unpairedStart && unpairedStart.Activity == activity)
                 {
-                    activity.SetCustomProperty(this.unpairedStartsPropertyName, unpairedStarts - 1);
+                    UnpairedStarts.Value = unpairedStart.Previous;
                     return;
                 }
 
@@ -334,15 +337,14 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         => this.optionsProvider.GetServiceName(typeName);
 
     // A start that created no activity leaves the caller's activity current, so its finish must not stop it.
-    private void CountUnpairedStart(bool bCliSide, bool bAsync)
+    private void RecordUnpairedStart(bool bCliSide, bool bAsync)
     {
         if (!bAsync
             && Activity.Current is { } current
             && current.Source == this.remotingActivitySource
             && current.Kind == (bCliSide ? ActivityKind.Client : ActivityKind.Server))
         {
-            var unpairedStarts = current.GetCustomProperty(this.unpairedStartsPropertyName) as int? ?? 0;
-            current.SetCustomProperty(this.unpairedStartsPropertyName, unpairedStarts + 1);
+            UnpairedStarts.Value = new UnpairedStart(current, UnpairedStarts.Value);
         }
     }
 
@@ -363,5 +365,12 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         {
             RemotingInstrumentationEventSource.Log.MethodMessageEnrichmentException(ex);
         }
+    }
+
+    private sealed class UnpairedStart(Activity activity, UnpairedStart? previous)
+    {
+        public Activity Activity { get; } = activity;
+
+        public UnpairedStart? Previous { get; } = previous;
     }
 }
