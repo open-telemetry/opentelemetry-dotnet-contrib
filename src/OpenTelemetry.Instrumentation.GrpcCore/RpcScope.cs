@@ -86,7 +86,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         bool recordException)
     {
         this.host = host;
-        this.FullServiceName = fullServiceName?.Trim('/') ?? string.Empty;
+        this.FullServiceName = GrpcTagHelper.RemoveLeadingSlash(fullServiceName ?? string.Empty);
         this.recordMessageEvents = recordMessageEvents;
         this.recordException = recordException;
     }
@@ -194,7 +194,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         }
 
         GrpcTagHelper.SetGrpcSystemName(this.activity);
-        GrpcTagHelper.SetGrpcMethodAndDisplayNameFromActivity(this.activity, this.FullServiceName);
+        GrpcTagHelper.SetGrpcMethodAndDisplayName(this.activity, this.FullServiceName);
 
         if (this.host is { Length: > 0 } host)
         {
@@ -327,7 +327,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             if (Interlocked.Exchange(ref this.messageEventLimitLogged, 1) == 0)
             {
                 GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(
-                    this.FullServiceName.Length > 0 ? this.FullServiceName : GrpcTagHelper.RpcMethodOther,
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcMethodOther,
                     MaxMessageEvents);
             }
 

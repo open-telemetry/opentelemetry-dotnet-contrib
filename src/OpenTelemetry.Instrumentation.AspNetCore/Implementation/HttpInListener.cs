@@ -412,7 +412,11 @@ internal class HttpInListener : ListenerHandler
             }
 #if NET
             else if (this.options.EnableGrpcAspNetCoreSupport &&
-                int.TryParse(response.Headers.GrpcStatus, NumberStyles.None, CultureInfo.InvariantCulture, out var grpcStatusCode) &&
+                int.TryParse(
+                    response.Headers.GrpcStatus,
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var grpcStatusCode) &&
                 context.Request.RouteValues.ContainsKey("unimplementedMethod") &&
                 (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.GetParameter("unimplementedMethod")?.ParameterPolicies is [{ Content: "grpcunimplemented" }])
             {
@@ -425,7 +429,9 @@ internal class HttpInListener : ListenerHandler
 
                 activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
                 activity.SetTag(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther);
-                activity.SetTag(SemanticConventions.AttributeRpcMethodOriginal, GrpcTagHelper.TrimGrpcMethod(context.Request.Path.Value ?? string.Empty));
+                activity.SetTag(
+                    SemanticConventions.AttributeRpcMethodOriginal,
+                    GrpcTagHelper.RemoveLeadingSlash(context.Request.Path.Value ?? string.Empty));
                 AddGrpcAttributes(activity, context, grpcStatusCode, validStatusCode: true);
             }
 #endif

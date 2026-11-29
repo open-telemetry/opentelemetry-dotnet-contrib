@@ -189,12 +189,17 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
-    /// Validates that a call without a method starts an activity named
-    /// after the RPC system.
+    /// Validates the name of the activity that a call starts for its method.
     /// </summary>
+    /// <param name="method">The method name.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
     /// <returns>A task.</returns>
-    [Fact]
-    public async Task UnaryServerHandlerWithoutMethodStartsActivityNamedGrpc()
+    [Theory]
+    [InlineData(null, GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("//Service/other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other", "Service/other")]
+    public async Task UnaryServerHandlerStartsActivityNamedForMethod(string? method, string expectedOperationName)
     {
         var testTags = new TestActivityTags();
         var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
@@ -203,12 +208,12 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
 
         await interceptor.UnaryServerHandler(
             FoobarService.DefaultRequestMessage,
-            new TestServerCallContext([], method: null),
+            new TestServerCallContext([], method),
             (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
 
         var activity = activityListener.Activity;
         Assert.NotNull(activity);
-        Assert.Equal(GrpcTagHelper.RpcSystemGrpc, activity.OperationName);
+        Assert.Equal(expectedOperationName, activity.OperationName);
     }
 
     /// <summary>

@@ -350,6 +350,39 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates the name of the activity that a call creates for its method.
+    /// </summary>
+    /// <param name="serviceName">The service name of the method.</param>
+    /// <param name="methodName">The name of the method.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    [Theory]
+    [InlineData("/Service", "other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other", "Service/other")]
+    public void BlockingUnaryCallCreatesActivityNamedForMethod(string serviceName, string methodName, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var method = new Method<NonProtobufPayload, NonProtobufPayload>(
+            MethodType.Unary,
+            serviceName,
+            methodName,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller);
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(method, "localhost", default),
+            static (request, _) => request);
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
+    }
+
+    /// <summary>
     /// Validates the common activity tags.
     /// </summary>
     /// <param name="activity">The activity.</param>

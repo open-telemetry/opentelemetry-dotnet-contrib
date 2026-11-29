@@ -52,8 +52,12 @@ public class RpcScopeTests
         Assert.Single(eventListener.Events, e => e.EventId == 1 && (string?)e.Payload?[0] == "foobar/method");
     }
 
-    [Fact]
-    public void NullMethodSetsOtherRpcMethod()
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("//Service/other", "/Service/other")]
+    [InlineData("/Service/other/", "Service/other/")]
+    [InlineData("//", "/")]
+    public void UnrecognizedMethodSetsOtherRpcMethod(string? fullServiceName, string? expectedRpcMethodOriginal)
     {
         using var source = new ActivitySource("OpenTelemetry.Instrumentation.GrpcCore.Tests.RpcScope");
         using var activityListener = new ActivityListener
@@ -67,15 +71,18 @@ public class RpcScopeTests
         using var activity = source.StartActivity("test");
         Assert.NotNull(activity);
 
-        using var scope = new TestRpcScope(activity, fullServiceName: null);
+        using var scope = new TestRpcScope(activity, fullServiceName);
 
         Assert.Equal(GrpcTagHelper.RpcSystemGrpc, activity.DisplayName);
         Assert.Equal(GrpcTagHelper.RpcMethodOther, activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
-        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
+        Assert.Equal(expectedRpcMethodOriginal, activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
     }
 
-    [Fact]
-    public void NullMethodLogsOtherWhenMessageEventLimitIsExceeded()
+    [Theory]
+    [InlineData(null, GrpcTagHelper.RpcMethodOther)]
+    [InlineData("//Service/other", GrpcTagHelper.RpcMethodOther)]
+    [InlineData("/Service/other", "Service/other")]
+    public void MessageEventLimitExceededLogsRpcMethod(string? fullServiceName, string expectedMethod)
     {
         using var source = new ActivitySource("OpenTelemetry.Instrumentation.GrpcCore.Tests.RpcScope");
         using var activityListener = new ActivityListener
@@ -90,7 +97,7 @@ public class RpcScopeTests
         using var activity = source.StartActivity("test");
         Assert.NotNull(activity);
 
-        using var scope = new TestRpcScope(activity, fullServiceName: null);
+        using var scope = new TestRpcScope(activity, fullServiceName);
 
         for (var i = 0; i <= RpcScope<FoobarRequest, FoobarResponse>.MaxMessageEvents; i++)
         {
@@ -98,7 +105,7 @@ public class RpcScopeTests
         }
 
         // The event source is shared, so ignore warnings logged by calls in other tests.
-        Assert.Single(eventListener.Events, e => e.EventId == 1 && (string?)e.Payload?[0] == GrpcTagHelper.RpcMethodOther);
+        Assert.Single(eventListener.Events, e => e.EventId == 1 && (string?)e.Payload?[0] == expectedMethod);
     }
 
     private sealed class TestRpcScope : RpcScope<FoobarRequest, FoobarResponse>

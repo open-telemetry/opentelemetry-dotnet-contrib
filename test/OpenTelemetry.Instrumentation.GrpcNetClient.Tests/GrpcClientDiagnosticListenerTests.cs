@@ -113,22 +113,21 @@ public class GrpcClientDiagnosticListenerTests
     }
 
     [Theory]
-    [InlineData("/greet.Greeter/SayHello")]
-    [InlineData("greet.Greeter/SayHello")]
-    [InlineData("//greet.Greeter/SayHello//")]
-    [InlineData("/other")]
-    [InlineData("other")]
-    [InlineData("/")]
-    [InlineData("")]
-    public void GetTrimmedGrpcMethodReturnsTrimmedMethod(string grpcMethod)
+    [InlineData("/greet.Greeter/SayHello", "greet.Greeter/SayHello")]
+    [InlineData("greet.Greeter/SayHello", "greet.Greeter/SayHello")]
+    [InlineData("//greet.Greeter/SayHello//", "/greet.Greeter/SayHello//")]
+    [InlineData("/other", "other")]
+    [InlineData("other", "other")]
+    [InlineData("/", "")]
+    [InlineData("", "")]
+    public void GetGrpcMethodWithoutLeadingSlashRemovesOnlyLeadingSlash(string grpcMethod, string expected)
     {
         // Use a copy so the same value is also looked up through a different string instance
         var other = new string(grpcMethod.ToCharArray());
-        var expected = grpcMethod.Trim('/');
 
-        var first = GrpcClientDiagnosticListener.GetTrimmedGrpcMethod(grpcMethod);
-        var second = GrpcClientDiagnosticListener.GetTrimmedGrpcMethod(grpcMethod);
-        var third = GrpcClientDiagnosticListener.GetTrimmedGrpcMethod(other);
+        var first = GrpcClientDiagnosticListener.GetGrpcMethodWithoutLeadingSlash(grpcMethod);
+        var second = GrpcClientDiagnosticListener.GetGrpcMethodWithoutLeadingSlash(grpcMethod);
+        var third = GrpcClientDiagnosticListener.GetGrpcMethodWithoutLeadingSlash(other);
 
         Assert.Equal(expected, first);
         Assert.Equal(expected, second);
@@ -142,6 +141,7 @@ public class GrpcClientDiagnosticListenerTests
     [Theory]
     [InlineData("/greet.Greeter/SayHello", "greet.Greeter/SayHello", "greet.Greeter/SayHello", null)]
     [InlineData("/other", "grpc", "_OTHER", "other")]
+    [InlineData("//greet.Greeter/SayHello", "grpc", "_OTHER", "/greet.Greeter/SayHello")]
     public void RpcMethodIsSetFromGrpcMethod(string grpcMethod, string expectedDisplayName, string expectedRpcMethod, string? expectedRpcMethodOriginal)
     {
         var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());

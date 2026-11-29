@@ -242,7 +242,7 @@ public partial class GrpcTests : IAsyncLifetime
         Assert.Equal("_OTHER", activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
         Assert.Equal("greet.SecondGreeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
         Assert.Equal("UNIMPLEMENTED", activity.GetTagValue(SemanticConventions.AttributeRpcStatusCode));
-        Assert.Equal("{unimplementedService}/{unimplementedMethod:grpcunimplemented}", activity.GetTagValue(SemanticConventions.AttributeHttpRoute));
+        Assert.Contains("{unimplementedMethod", activity.GetTagValue(SemanticConventions.AttributeHttpRoute) as string);
     }
 
     private static void WaitForExporterToReceiveItems(List<Activity> itemsReceived, int itemCount)

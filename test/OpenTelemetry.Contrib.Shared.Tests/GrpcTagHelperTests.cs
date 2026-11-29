@@ -42,10 +42,13 @@ public class GrpcTagHelperTests
     [Theory]
     [InlineData("other", "other")]
     [InlineData("/other", "other")]
-    [InlineData("//other", "other")]
-    [InlineData("/other/", "other")]
-    [InlineData("/some.service/", "some.service")]
+    [InlineData("//other", "/other")]
+    [InlineData("/other/", "other/")]
+    [InlineData("/some.service/", "some.service/")]
     [InlineData("/InvalidMethod", "InvalidMethod")]
+    [InlineData("//Service/other", "/Service/other")]
+    [InlineData("/Service/other/", "Service/other/")]
+    [InlineData("//", "/")]
     public void GrpcTagHelper_SetGrpcMethodAndDisplayNameFromActivity_IncompleteMethod(string grpcMethod, string expectedRpcMethodOriginal)
     {
         using var activity = new Activity("operationName");
@@ -62,7 +65,6 @@ public class GrpcTagHelperTests
     [Theory]
     [InlineData("")]
     [InlineData("/")]
-    [InlineData("//")]
     public void GrpcTagHelper_SetGrpcMethodAndDisplayNameFromActivity_UnavailableMethod(string grpcMethod)
     {
         using var activity = new Activity("operationName");
