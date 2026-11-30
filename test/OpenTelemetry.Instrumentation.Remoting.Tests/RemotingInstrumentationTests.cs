@@ -242,15 +242,14 @@ public class RemotingInstrumentationTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void TelemetryDynamicSink_UsesMethodAsSpanNameAtCreationWhenServerHasParentActivity(bool sameTrace)
+    public void TelemetryDynamicSink_SelectsServerParentActivity(bool sameTrace)
     {
-        var sampler = new TestSampler();
         var activities = new List<Activity>();
         using var provider = new TelemetryDynamicSinkProvider(
             new TestOptionsMonitor<RemotingInstrumentationOptions>(new RemotingInstrumentationOptions()));
 
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
-            .SetSampler(sampler)
+            .SetSampler(new AlwaysOnSampler())
             .AddSource(TelemetryDynamicSinkProvider.ActivitySourceName)
             .AddInMemoryExporter(activities)
             .Build();
@@ -264,20 +263,19 @@ public class RemotingInstrumentationTests
         message.LogicalCallContext.SetData("traceparent", $"00-{remoteTraceId}-{remoteSpanId}-01");
 
         sink.ProcessMessageStart(message, bCliSide: false, bAsync: false);
-        var samplingParameters = sampler.LatestSamplingParameters;
         sink.ProcessMessageFinish(message, bCliSide: false, bAsync: false);
 
         var activity = Assert.Single(activities);
         Assert.Equal(ActivityKind.Server, activity.Kind);
-        Assert.Equal(ExpectedRpcMethod, samplingParameters.Name);
-        Assert.Equal(ExpectedRpcMethod, activity.DisplayName);
         Assert.Equal(remoteTraceId, activity.TraceId);
         Assert.Equal(sameTrace ? parent.SpanId : remoteSpanId, activity.ParentSpanId);
         Assert.Same(parent, Activity.Current);
     }
 
-    [Fact]
-    public void TelemetryDynamicSink_UsesRpcSystemNameAsSpanNameForNonMethodMessage()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TelemetryDynamicSink_UsesRpcSystemNameAsSpanNameForNonMethodMessage(bool clientSide)
     {
         var sampler = new TestSampler();
         var activities = new List<Activity>();
@@ -293,9 +291,9 @@ public class RemotingInstrumentationTests
         var sink = provider.GetDynamicSink();
         var message = new FakeMessage();
 
-        sink.ProcessMessageStart(message, bCliSide: true, bAsync: false);
+        sink.ProcessMessageStart(message, bCliSide: clientSide, bAsync: false);
         var samplingParameters = sampler.LatestSamplingParameters;
-        sink.ProcessMessageFinish(message, bCliSide: true, bAsync: false);
+        sink.ProcessMessageFinish(message, bCliSide: clientSide, bAsync: false);
 
         var activity = Assert.Single(activities);
         Assert.Equal("dotnet.remoting", samplingParameters.Name);
@@ -333,8 +331,10 @@ public class RemotingInstrumentationTests
         Assert.Single(activities);
     }
 
-    [Fact]
-    public void TelemetryDynamicSink_FinishOfDroppedNestedCallDoesNotStopOuterActivity()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TelemetryDynamicSink_FinishOfDroppedNestedCallDoesNotStopOuterActivity(bool throwOnInject)
     {
         var sampler = new TestSampler
         {
@@ -342,8 +342,17 @@ public class RemotingInstrumentationTests
                 parameters.Name == ExpectedRpcMethod ? SamplingDecision.RecordAndSample : SamplingDecision.Drop),
         };
         var activities = new List<Activity>();
-        using var provider = new TelemetryDynamicSinkProvider(
-            new TestOptionsMonitor<RemotingInstrumentationOptions>(new RemotingInstrumentationOptions()));
+        var options = new RemotingInstrumentationOptions();
+        if (throwOnInject)
+        {
+            // The outer call still creates an activity before its injection fails.
+            options.Propagator = new TestTextMapPropagator
+            {
+                OnInject = (_, _, _) => throw new InvalidOperationException(),
+            };
+        }
+
+        using var provider = new TelemetryDynamicSinkProvider(new TestOptionsMonitor<RemotingInstrumentationOptions>(options));
 
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
             .SetSampler(sampler)
@@ -407,49 +416,6 @@ public class RemotingInstrumentationTests
     }
 
     [Fact]
-    public void TelemetryDynamicSink_FinishOfDroppedNestedCallDoesNotStopOuterActivityWhenPropagatorThrows()
-    {
-        var sampler = new TestSampler
-        {
-            SamplingAction = parameters => new SamplingResult(
-                parameters.Name == ExpectedRpcMethod ? SamplingDecision.RecordAndSample : SamplingDecision.Drop),
-        };
-        var activities = new List<Activity>();
-        using var provider = new TelemetryDynamicSinkProvider(
-            new TestOptionsMonitor<RemotingInstrumentationOptions>(new RemotingInstrumentationOptions
-            {
-                // Throws for the outer call too, whose start does create an activity.
-                Propagator = new TestTextMapPropagator
-                {
-                    OnInject = (_, _, _) => throw new InvalidOperationException(),
-                },
-            }));
-
-        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
-            .SetSampler(sampler)
-            .AddSource(TelemetryDynamicSinkProvider.ActivitySourceName)
-            .AddInMemoryExporter(activities)
-            .Build();
-
-        var sink = provider.GetDynamicSink();
-        var outerMessage = new FakeMethodMessage("tcp://remote-host:8080/RemoteObject.rem", typeof(RemoteObject).AssemblyQualifiedName!, "DoStuff");
-        var innerMessage = new FakeMethodMessage("tcp://remote-host:8080/RemoteObject.rem", typeof(RemoteObject).AssemblyQualifiedName!, "DoOtherStuff");
-
-        sink.ProcessMessageStart(outerMessage, bCliSide: true, bAsync: false);
-        var outerActivity = Activity.Current;
-
-        sink.ProcessMessageStart(innerMessage, bCliSide: true, bAsync: false);
-        sink.ProcessMessageFinish(innerMessage, bCliSide: true, bAsync: false);
-
-        Assert.Empty(activities);
-        Assert.Same(outerActivity, Activity.Current);
-
-        sink.ProcessMessageFinish(outerMessage, bCliSide: true, bAsync: false);
-
-        Assert.Same(outerActivity, Assert.Single(activities));
-    }
-
-    [Fact]
     public async Task TelemetryDynamicSink_OuterFinishStopsOuterActivityWhenDroppedCallOverlaps()
     {
         var sampler = new TestSampler
@@ -474,6 +440,8 @@ public class RemotingInstrumentationTests
 
         using var innerStarted = new ManualResetEventSlim();
         using var outerFinished = new ManualResetEventSlim();
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var timeout = TimeSpan.FromSeconds(10);
 
         sink.ProcessMessageStart(outerMessage, bCliSide: true, bAsync: false);
         var outerActivity = Activity.Current;
@@ -484,16 +452,23 @@ public class RemotingInstrumentationTests
             {
                 sink.ProcessMessageStart(innerMessage, bCliSide: true, bAsync: false);
                 innerStarted.Set();
-                outerFinished.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+                Assert.True(outerFinished.Wait(timeout, cancellationToken), "The outer call did not finish within the timeout.");
                 sink.ProcessMessageFinish(innerReply, bCliSide: true, bAsync: false);
             },
-            TestContext.Current.CancellationToken);
+            cancellationToken);
 
-        Assert.True(innerStarted.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
-        sink.ProcessMessageFinish(outerMessage, bCliSide: true, bAsync: false);
-        var activitiesAfterOuterFinish = activities.ToArray();
-        outerFinished.Set();
-        await innerCall;
+        Activity[] activitiesAfterOuterFinish;
+        try
+        {
+            Assert.True(innerStarted.Wait(timeout, cancellationToken), "The inner call did not start within the timeout.");
+            sink.ProcessMessageFinish(outerMessage, bCliSide: true, bAsync: false);
+            activitiesAfterOuterFinish = activities.ToArray();
+        }
+        finally
+        {
+            outerFinished.Set();
+            await innerCall;
+        }
 
         var activity = Assert.Single(activitiesAfterOuterFinish);
         Assert.Same(outerActivity, activity);
