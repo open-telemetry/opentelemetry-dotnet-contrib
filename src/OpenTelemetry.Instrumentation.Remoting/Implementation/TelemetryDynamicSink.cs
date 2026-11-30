@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.Remoting.Contexts;
 using System.Runtime.Remoting.Messaging;
 using OpenTelemetry.Context.Propagation;
@@ -53,14 +54,14 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         {
             if (options.Filter?.Invoke(reqMsg) == false)
             {
-                this.RecordUnpairedStart(bCliSide, bAsync);
+                this.RecordUnpairedStart(reqMsg, bCliSide, bAsync);
                 return;
             }
         }
         catch (Exception e)
         {
             RemotingInstrumentationEventSource.Log.MessageFilterException(e);
-            this.RecordUnpairedStart(bCliSide, bAsync);
+            this.RecordUnpairedStart(reqMsg, bCliSide, bAsync);
             return;
         }
 
@@ -191,7 +192,7 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         {
             if (activity == null && Activity.Current == previous)
             {
-                this.RecordUnpairedStart(bCliSide, bAsync);
+                this.RecordUnpairedStart(reqMsg, bCliSide, bAsync);
             }
         }
     }
@@ -218,9 +219,8 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
             if (activity.Source == this.remotingActivitySource
                 && activity.Kind == (bCliSide ? ActivityKind.Client : ActivityKind.Server))
             {
-                if (!bAsync && UnpairedStarts.Value is { } unpairedStart && unpairedStart.Activity == activity)
+                if (!bAsync && ConsumeUnpairedStart(activity, replyMsg))
                 {
-                    UnpairedStarts.Value = unpairedStart.Previous;
                     return;
                 }
 
@@ -303,6 +303,23 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         return data != null ? [(string)data] : [];
     }
 
+    private static bool ConsumeUnpairedStart(Activity activity, IMessage message)
+    {
+        while (UnpairedStarts.Value is { } start && start.Activity == activity)
+        {
+            UnpairedStarts.Value = start.Previous;
+
+            // A channel can throw without delivering a finish callback. Once an enclosing call finishes,
+            // discard skipped starts for calls that already unwound.
+            if (start.Matches(message))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static TagList BuildSamplingTags(IMethodMessage msg, string fullyQualifiedMethod)
     {
         var tags = new TagList
@@ -337,14 +354,14 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         => this.optionsProvider.GetServiceName(typeName);
 
     // A start that created no activity leaves the caller's activity current, so its finish must not stop it.
-    private void RecordUnpairedStart(bool bCliSide, bool bAsync)
+    private void RecordUnpairedStart(IMessage request, bool bCliSide, bool bAsync)
     {
         if (!bAsync
             && Activity.Current is { } current
             && current.Source == this.remotingActivitySource
             && current.Kind == (bCliSide ? ActivityKind.Client : ActivityKind.Server))
         {
-            UnpairedStarts.Value = new UnpairedStart(current, UnpairedStarts.Value);
+            UnpairedStarts.Value = new UnpairedStart(current, request, UnpairedStarts.Value);
         }
     }
 
@@ -367,10 +384,69 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         }
     }
 
-    private sealed class UnpairedStart(Activity activity, UnpairedStart? previous)
+    private sealed class UnpairedStart
     {
-        public Activity Activity { get; } = activity;
+        private readonly WeakReference<IMessage> request;
+        private readonly string? methodName;
+        private readonly string? typeName;
+        private readonly string? uri;
+        private readonly MethodBase? methodBase;
 
-        public UnpairedStart? Previous { get; } = previous;
+        public UnpairedStart(Activity activity, IMessage request, UnpairedStart? previous)
+        {
+            this.Activity = activity;
+            this.Previous = previous;
+            this.request = new(request);
+
+            if (request is IMethodMessage method)
+            {
+                try
+                {
+                    this.methodName = method.MethodName;
+                    this.typeName = method.TypeName;
+                    this.uri = method.Uri;
+                    this.methodBase = method.MethodBase;
+                }
+                catch (Exception e)
+                {
+                    RemotingInstrumentationEventSource.Log.DynamicSinkException(e);
+                }
+            }
+        }
+
+        public Activity Activity { get; }
+
+        public UnpairedStart? Previous { get; }
+
+        public bool Matches(IMessage message)
+        {
+            // The framework passes the request in some paths and a separate reply in others.
+            if (this.request.TryGetTarget(out var original) && ReferenceEquals(original, message))
+            {
+                return true;
+            }
+
+            if (message is not IMethodReturnMessage reply)
+            {
+                return false;
+            }
+
+            try
+            {
+                // Replies can carry partial method metadata. Compare the fields available on both messages.
+                return MatchesIfKnown(this.methodName, reply.MethodName)
+                    && MatchesIfKnown(this.typeName, reply.TypeName)
+                    && MatchesIfKnown(this.uri, reply.Uri)
+                    && (this.methodBase == null || reply.MethodBase is not { } method || this.methodBase.Equals(method));
+            }
+            catch (Exception e)
+            {
+                RemotingInstrumentationEventSource.Log.DynamicSinkException(e);
+                return true;
+            }
+        }
+
+        private static bool MatchesIfKnown(string? expected, string? actual) =>
+            string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(actual) || string.Equals(expected, actual, StringComparison.Ordinal);
     }
 }

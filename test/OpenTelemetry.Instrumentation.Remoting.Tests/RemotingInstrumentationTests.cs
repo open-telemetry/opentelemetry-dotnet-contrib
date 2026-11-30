@@ -4,6 +4,8 @@
 using System.Collections;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.Remoting;
+using System.Runtime.Remoting.Channels;
 using System.Runtime.Remoting.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -16,6 +18,13 @@ namespace OpenTelemetry.Instrumentation.Remoting.Tests;
 public class RemotingInstrumentationTests
 {
     private const string ExpectedRpcMethod = "OpenTelemetry.Instrumentation.Remoting.Tests.RemotingInstrumentationTests+RemoteObject/DoStuff";
+
+    private interface INestedCallTarget
+    {
+        void Outer();
+
+        void Inner();
+    }
 
     [Theory]
     [InlineData(true, null)]
@@ -356,14 +365,18 @@ public class RemotingInstrumentationTests
         Assert.Same(outerActivity, Assert.Single(activities));
     }
 
-    [Fact]
-    public void TelemetryDynamicSink_FinishOfFilteredNestedCallDoesNotStopOuterActivity()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TelemetryDynamicSink_FinishOfFilteredNestedCallDoesNotStopOuterActivity(bool finishInnerCall)
     {
         var activities = new List<Activity>();
+        var outerMessage = new FakeMethodMessage("tcp://remote-host:8080/RemoteObject.rem", typeof(RemoteObject).AssemblyQualifiedName!, "DoStuff");
+        var innerMessage = new FakeMethodMessage(outerMessage.Uri, outerMessage.TypeName, outerMessage.MethodName);
         using var provider = new TelemetryDynamicSinkProvider(
             new TestOptionsMonitor<RemotingInstrumentationOptions>(new RemotingInstrumentationOptions
             {
-                Filter = message => message is IMethodMessage methodMessage && methodMessage.MethodName == "DoStuff",
+                Filter = message => ReferenceEquals(message, outerMessage),
             }));
 
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
@@ -372,14 +385,14 @@ public class RemotingInstrumentationTests
             .Build();
 
         var sink = provider.GetDynamicSink();
-        var outerMessage = new FakeMethodMessage("tcp://remote-host:8080/RemoteObject.rem", typeof(RemoteObject).AssemblyQualifiedName!, "DoStuff");
-        var innerMessage = new FakeMethodMessage("tcp://remote-host:8080/RemoteObject.rem", typeof(RemoteObject).AssemblyQualifiedName!, "DoOtherStuff");
-
         sink.ProcessMessageStart(outerMessage, bCliSide: true, bAsync: false);
         var outerActivity = Activity.Current;
 
         sink.ProcessMessageStart(innerMessage, bCliSide: true, bAsync: false);
-        sink.ProcessMessageFinish(innerMessage, bCliSide: true, bAsync: false);
+        if (finishInnerCall)
+        {
+            sink.ProcessMessageFinish(innerMessage, bCliSide: true, bAsync: false);
+        }
 
         Assert.Empty(activities);
         Assert.Same(outerActivity, Activity.Current);
@@ -483,6 +496,44 @@ public class RemotingInstrumentationTests
         Assert.Equal(ActivityStatusCode.Unset, activity.Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RemotingInstrumentation_FinishesOuterCallWhenFilteredNestedCallFails(bool throwFromInnerSink)
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddInMemoryExporter(activities)
+            .AddRemotingInstrumentation(options =>
+            {
+                options.Filter = message => message is IMethodMessage methodMessage
+                    && methodMessage.TypeName.Contains(nameof(INestedCallTarget))
+                    && methodMessage.MethodName == nameof(INestedCallTarget.Outer);
+            })
+            .Build();
+
+        var previous = Activity.Current;
+        var channel = new NestedCallChannel(throwFromInnerSink);
+        ChannelServices.RegisterChannel(channel, ensureSecurity: false);
+        try
+        {
+            var proxy = (INestedCallTarget)RemotingServices.Connect(typeof(INestedCallTarget), channel.TargetUrl);
+            channel.Target = proxy;
+
+            proxy.Outer();
+
+            var activity = Assert.Single(activities);
+            Assert.EndsWith($"/{nameof(INestedCallTarget.Outer)}", activity.DisplayName, StringComparison.Ordinal);
+            Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+            Assert.Same(previous, Activity.Current);
+        }
+        finally
+        {
+            ChannelServices.UnregisterChannel(channel);
+            Activity.Current = previous;
+        }
+    }
+
     [Fact]
     public void TelemetryDynamicSink_FinishStopsActivityWhenProcessorThrowsOnStart()
     {
@@ -548,6 +599,55 @@ public class RemotingInstrumentationTests
         {
             AppDomain.Unload(appDomain);
         }
+    }
+
+    private sealed class NestedCallChannel(bool throwFromInnerSink) : IChannelSender, IMessageSink
+    {
+        public string TargetUrl { get; } = $"nested-remoting-test://localhost/{Guid.NewGuid():N}";
+
+        public INestedCallTarget Target { get; set; } = null!;
+
+        public string ChannelName => "nested-remoting-test";
+
+        public int ChannelPriority => 1;
+
+        public IMessageSink? NextSink => null;
+
+        public string? Parse(string url, out string? objectURI)
+        {
+            const string channelUrl = "nested-remoting-test://localhost";
+            if (string.Equals(url, this.TargetUrl, StringComparison.Ordinal))
+            {
+                objectURI = this.TargetUrl.Substring(channelUrl.Length);
+                return channelUrl;
+            }
+
+            objectURI = null;
+            return null;
+        }
+
+        public IMessageSink? CreateMessageSink(string url, object remoteChannelData, out string? objectURI)
+            => this.Parse(url, out objectURI) == null ? null : this;
+
+        public IMessage SyncProcessMessage(IMessage msg)
+        {
+            var request = (IMethodCallMessage)msg;
+            if (request.MethodName == nameof(INestedCallTarget.Inner))
+            {
+                var error = new InvalidOperationException("Nested call failed.");
+                if (throwFromInnerSink)
+                {
+                    throw error;
+                }
+
+                return new ReturnMessage(error, request);
+            }
+
+            Assert.Throws<InvalidOperationException>(this.Target.Inner);
+            return new ReturnMessage(null, null, 0, request.LogicalCallContext, request);
+        }
+
+        public IMessageCtrl AsyncProcessMessage(IMessage msg, IMessageSink replySink) => throw new NotSupportedException();
     }
 
     private class RemoteObject : ContextBoundObject
