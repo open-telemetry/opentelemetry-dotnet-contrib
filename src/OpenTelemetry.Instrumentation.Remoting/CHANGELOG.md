@@ -5,9 +5,9 @@
 * Updated Semantic Conventions version to `1.45.0`.
   ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
 
-* Fixed the span name that samplers see. Spans now start with the
-  `{rpc.method}` name. A span for a message that is not a method call starts
-  with the `dotnet.remoting` name and the `rpc.system.name` attribute.
+* Fixed the span name that samplers see. Spans now start with `{rpc.method}`
+  when the fully qualified method name is available. When it is unavailable,
+  spans start with `dotnet.remoting` and carry `rpc.system.name`.
   ([#6104](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6104))
 
 * Fixed spans that omit `server.port` when the URI uses the default port of its

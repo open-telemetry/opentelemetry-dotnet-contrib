@@ -273,9 +273,11 @@ public class RemotingInstrumentationTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void TelemetryDynamicSink_UsesRpcSystemNameAsSpanNameForNonMethodMessage(bool clientSide)
+    [InlineData(true, null, null)]
+    [InlineData(false, null, null)]
+    [InlineData(true, "RemoteObject", null)]
+    [InlineData(false, null, "DoStuff")]
+    public void TelemetryDynamicSink_UsesRpcSystemNameWhenMethodIsUnavailable(bool clientSide, string? typeName, string? methodName)
     {
         var sampler = new TestSampler();
         var activities = new List<Activity>();
@@ -289,7 +291,9 @@ public class RemotingInstrumentationTests
             .Build();
 
         var sink = provider.GetDynamicSink();
-        var message = new FakeMessage();
+        IMessage message = typeName == null && methodName == null
+            ? new FakeMessage()
+            : new FakeMethodMessage("http://remote-host/RemoteObject.rem", typeName!, methodName!);
 
         sink.ProcessMessageStart(message, bCliSide: clientSide, bAsync: false);
         var samplingParameters = sampler.LatestSamplingParameters;
@@ -304,6 +308,8 @@ public class RemotingInstrumentationTests
 
         Assert.Equal("dotnet.remoting", Assert.Contains(SemanticConventions.AttributeRpcSystemName, samplingTags));
         Assert.Equal("dotnet.remoting", activity.GetTagItem(SemanticConventions.AttributeRpcSystemName));
+        Assert.DoesNotContain(SemanticConventions.AttributeRpcMethod, samplingTags.Keys);
+        Assert.Null(activity.GetTagItem(SemanticConventions.AttributeRpcMethod));
     }
 
     [Fact]

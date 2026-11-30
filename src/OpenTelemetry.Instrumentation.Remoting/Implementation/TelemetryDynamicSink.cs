@@ -71,10 +71,11 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         try
         {
             var methodMsg = reqMsg as IMethodMessage;
-            var activityName = methodMsg != null ? this.GetFullyQualifiedMethod(methodMsg) : AttributeRpcSystemNameValue;
+            var fullyQualifiedMethod = methodMsg == null ? null : this.GetFullyQualifiedMethod(methodMsg);
+            var activityName = fullyQualifiedMethod ?? AttributeRpcSystemNameValue;
 
             var tags = methodMsg != null
-                ? BuildSamplingTags(methodMsg, activityName)
+                ? BuildSamplingTags(methodMsg, fullyQualifiedMethod)
                 : NonMethodMessageTags;
 
             // Are we executing on client?
@@ -275,13 +276,17 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         return false;
     }
 
-    private static TagList BuildSamplingTags(IMethodMessage msg, string fullyQualifiedMethod)
+    private static TagList BuildSamplingTags(IMethodMessage msg, string? fullyQualifiedMethod)
     {
         var tags = new TagList
         {
             { SemanticConventions.AttributeRpcSystemName, AttributeRpcSystemNameValue },
-            { SemanticConventions.AttributeRpcMethod, fullyQualifiedMethod },
         };
+
+        if (fullyQualifiedMethod != null)
+        {
+            tags.Add(SemanticConventions.AttributeRpcMethod, fullyQualifiedMethod);
+        }
 
         if (TryParseUri(msg.Uri, out var host, out var port))
         {
@@ -297,16 +302,18 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
         return tags;
     }
 
-    private string GetFullyQualifiedMethod(IMethodMessage message)
+    private string? GetFullyQualifiedMethod(IMethodMessage message)
     {
-        var serviceName = this.GetServiceName(message.TypeName);
+        var typeName = message.TypeName;
         var methodName = message.MethodName;
+        if (string.IsNullOrEmpty(typeName) || string.IsNullOrEmpty(methodName))
+        {
+            return null;
+        }
+
+        var serviceName = this.optionsProvider.GetServiceName(typeName);
         return $"{serviceName}/{methodName}";
     }
-
-    // typeName will be a full .NET type name as a string "SharedLib.IHelloServer, SharedLib, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null"
-    private string GetServiceName(string typeName)
-        => this.optionsProvider.GetServiceName(typeName);
 
     // A start that created no activity leaves the caller's activity current, so its finish must not stop it.
     private void RecordUnpairedStart(IMessage request, bool bCliSide, bool bAsync)
