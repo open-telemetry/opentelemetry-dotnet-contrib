@@ -260,15 +260,19 @@ public class RemotingInstrumentationTests
 
         using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
         var remoteTraceId = sameTrace ? parent.TraceId : ActivityTraceId.CreateRandom();
-        message.LogicalCallContext.SetData("traceparent", $"00-{remoteTraceId}-{ActivitySpanId.CreateRandom()}-01");
+        var remoteSpanId = ActivitySpanId.CreateRandom();
+        message.LogicalCallContext.SetData("traceparent", $"00-{remoteTraceId}-{remoteSpanId}-01");
 
         sink.ProcessMessageStart(message, bCliSide: false, bAsync: false);
         var samplingParameters = sampler.LatestSamplingParameters;
         sink.ProcessMessageFinish(message, bCliSide: false, bAsync: false);
 
         var activity = Assert.Single(activities);
+        Assert.Equal(ActivityKind.Server, activity.Kind);
         Assert.Equal(ExpectedRpcMethod, samplingParameters.Name);
         Assert.Equal(ExpectedRpcMethod, activity.DisplayName);
+        Assert.Equal(remoteTraceId, activity.TraceId);
+        Assert.Equal(sameTrace ? parent.SpanId : remoteSpanId, activity.ParentSpanId);
         Assert.Same(parent, Activity.Current);
     }
 

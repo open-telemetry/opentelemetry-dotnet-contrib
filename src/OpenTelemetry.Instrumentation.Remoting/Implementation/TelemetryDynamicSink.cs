@@ -109,77 +109,32 @@ internal sealed class TelemetryDynamicSink : IDynamicMessageSink
             }
             else
             {
-                // We are on server, need to start new or attach to an existing incoming activity.
-
                 var callContext = (LogicalCallContext)reqMsg.Properties["__CallContext"];
-                var activityParentContext = options.Propagator.Extract(default, callContext, ExtractActivityProperties);
-
-                // Do we already have an incoming activity?
-                // Existing activity might be started by an instrumentation layer higher up the
-                // stack. E.g. if we are using http as a transport for remoting, and we have
-                // instrumented incoming http request, then that instrumentation happens before
-                // our "ProcessMessageStart".
+                var remoteParentContext = options.Propagator.Extract(default, callContext, ExtractActivityProperties).ActivityContext;
                 var parentActivity = Activity.Current;
+                var useAmbientParent = parentActivity != null && parentActivity.TraceId == remoteParentContext.TraceId;
 
-                if (parentActivity == null)
+                if (parentActivity != null && !useAmbientParent && !remoteParentContext.IsValid())
                 {
-                    // We don't have an existing incoming activity. Start a brand new one ourselves using the extracted context.
-
-                    activity = this.remotingActivitySource.StartActivity(
-                        activityName,
-                        ActivityKind.Server,
-                        activityParentContext.ActivityContext,
-                        tags);
+                    // Keep the incoming transport activity when the client did not propagate a Remoting context.
+                    return;
                 }
-                else if (parentActivity.TraceId == activityParentContext.ActivityContext.TraceId)
-                {
-                    // Existing parent activity belongs to the same trace as our remoting context.
-                    // This likely means that we are using http as a transport for Remoting and have
-                    // instrumented both the client and the server with http instrumentation, resulting
-                    // in a call stack like below:
 
-                    // |-------------Client--------------|--------------------------Server----------------------------|
-                    // | RemotingClient -> HttpClient -> | -> ASP.NET Instrumentation -> RemotingServer (this method) |
-
-                    // The context was propagated between HttpClient and ASP.NET Instrumentation.
-                    // We let this context take over and simply create our Remoting activity as a child of the ASP.NET one.
-
-                    activity = this.remotingActivitySource.StartActivity(
-                        activityName,
-                        ActivityKind.Server,
-                        default(ActivityContext),
-                        tags);
-                }
-                else if (activityParentContext.ActivityContext.IsValid())
-                {
-                    // We have a valid Remoting context but the existing parent activity has started a different
-                    // trace. This could happen in the instrumentation chain set up like below:
-
-                    // |------Client-------|--------------------------Server----------------------------|
-                    // | RemotingClient -> | -> ASP.NET Instrumentation -> RemotingServer (this method) |
-
-                    // In this scenario ASP.NET Instrumentation was unable to extract the "correct" context.
-                    // We will create our Remoting activity as a "sibling" of the ASP.NET one to maintain
-                    // the context. ASP.NET activity is saved as a custom property so that we can restore it later
-                    // (see ProcessMessageFinish) to give ASP.NET Instrumentation a chance to stop it.
-
-                    activity = this.remotingActivitySource.StartActivity(
-                        activityName,
-                        ActivityKind.Server,
-                        activityParentContext.ActivityContext,
-                        tags);
-                    activity?.SetCustomProperty(this.savedAspnetActivityPropertyName, parentActivity);
-                }
-                else
-                {
-                    // Got here if we don't have a valid Remoting context. This is possible if the client
-                    // didn't have Remoting instrumentation and so didn't initialize the "__CallContext".
-                    // We still have a parent activity from another instrumentation, so we keep it as
-                    // Current (better than creating a new "root" Remoting activity).
-                }
+                // A transport activity already in this trace can parent the Remoting span directly.
+                activity = this.remotingActivitySource.StartActivity(
+                    activityName,
+                    ActivityKind.Server,
+                    useAmbientParent ? default(ActivityContext) : remoteParentContext,
+                    tags);
 
                 if (activity != null)
                 {
+                    if (parentActivity != null && !useAmbientParent)
+                    {
+                        // Restore the incoming transport activity after the Remoting span finishes.
+                        activity.SetCustomProperty(this.savedAspnetActivityPropertyName, parentActivity);
+                    }
+
                     this.SetPostCreationAttributes(activity, methodMsg);
                 }
             }
