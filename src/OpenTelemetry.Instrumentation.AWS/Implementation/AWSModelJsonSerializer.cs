@@ -131,7 +131,7 @@ internal static class AWSModelJsonSerializer
     private static PropertyInfo[] GetProperties(Type type)
         => PropertiesCache.GetOrAdd(type, static t => t
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-            .Where(p => p.CanRead && !IsSdkIsSetFlag(p))
+            .Where(p => !IsSdkIsSetFlag(p))
             .OrderBy(p => p.Name, StringComparer.Ordinal)
             .ToArray());
 

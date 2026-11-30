@@ -34,10 +34,10 @@ public class AWSModelJsonSerializerTests
     }
 
     [Fact]
-    public void WritesNullForTypesOutsideTheSdkModel()
+    public void WritesNullForNullItemsAndTypesOutsideTheSdkModel()
         => Assert.Equal(
-            "[null,\"a\"]",
-            AWSModelJsonSerializer.Serialize(new List<object> { TimeSpan.FromSeconds(1), "a" }));
+            "[null,null,\"a\"]",
+            AWSModelJsonSerializer.Serialize(new List<object?> { TimeSpan.FromSeconds(1), null, "a" }));
 
     [Fact]
     public void ReturnsNullForNullAndEmptyObject()
