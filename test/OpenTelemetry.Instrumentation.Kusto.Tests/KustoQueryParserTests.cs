@@ -733,6 +733,9 @@ public class KustoQueryParserTests
     [InlineData("T | ", "macro-expand ")]
     [InlineData("", "(T | where a in 1) | union ")]
     [InlineData("T | where ", "((((((((((((((((((((((((((((((((")]
+    [InlineData(".show tables; T | ", "macro-expand ")]
+    [InlineData(".show tables; T | ", "facet by a with ")]
+    [InlineData(".set T <| T | ", "macro-expand ")]
     public void Process_TextNestedTooDeeplyToParse_IsNotParsed(string prefix, string repeated)
     {
         var query = prefix + string.Concat(Enumerable.Repeat(repeated, 30_000));

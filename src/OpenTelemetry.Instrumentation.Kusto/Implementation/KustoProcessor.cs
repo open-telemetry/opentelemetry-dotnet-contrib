@@ -20,8 +20,10 @@ namespace OpenTelemetry.Instrumentation.Kusto.Implementation;
 internal static class KustoProcessor
 {
     // The deepest nesting of brackets, and the largest number of function bodies and operators that take a nested
-    // query, that a query may have and still be parsed. This is far more than queries have in practice, and little
-    // enough for the parser to need only a small part of the stack of a thread to parse it.
+    // query, that a query may have and still be parsed. The count of nested constructs applies to control commands
+    // too, as they can contain queries (after a ';' or '<|', or as the body of a function). This is far more than
+    // queries have in practice, and little enough for the parser to need only a small part of the stack of a thread
+    // to parse it.
     private const int MaxQueryNesting = 64;
 
     // Control commands are parsed with a different grammar, in which the time to parse doubles with each level of
@@ -173,7 +175,7 @@ internal static class KustoProcessor
             // The count of nested constructs is not reduced when they end: the check is for text that
             // repeats them without end, and the brackets that close them need not nest at all (a union of
             // parenthesized queries, one after the other, is as costly to parse as one inside the other).
-            if (depth > maxDepth || (!isCommand && nested > MaxQueryNesting))
+            if (depth > maxDepth || nested > MaxQueryNesting)
             {
                 return true;
             }
