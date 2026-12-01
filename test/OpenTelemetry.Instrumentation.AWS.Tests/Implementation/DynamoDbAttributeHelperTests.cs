@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using Amazon.DynamoDBv2.Model;
 using OpenTelemetry.Instrumentation.AWS.Implementation;
+using OpenTelemetry.Tests;
 
 namespace OpenTelemetry.Instrumentation.AWS.Tests.Implementation;
 
@@ -37,6 +38,31 @@ public class DynamoDbAttributeHelperTests
             new Source(),
             parameters.Select(p => p.Name).Distinct().ToDictionary(n => n, n => n));
 
+        Assert.Empty(activity.TagObjects);
+    }
+
+    [Fact]
+    public void LogsExceptionsToEventSource()
+    {
+        DynamoDbParameter[] parameters = [new("Throws", DynamoDbValueKind.String)];
+
+        using var listener = new InMemoryEventListener(AWSInstrumentationEventSource.Log);
+        using var activity = new Activity("test");
+
+        DynamoDbAttributeHelper.AddAttributes(
+            activity,
+            new Dictionary<string, DynamoDbParameter[]> { ["ThrowingOp"] = parameters },
+            "ThrowingOp",
+            new Source(),
+            new Dictionary<string, string> { ["Throws"] = "Throws" });
+
+        var logged = Assert.Single(
+            listener.Events,
+            e => e.EventName == nameof(AWSInstrumentationEventSource.FailedToAddDynamoDbAttribute)
+                && Equals(e.Payload?[0], "ThrowingOp"));
+
+        Assert.Equal("Throws", logged.Payload![1]);
+        Assert.Contains(nameof(InvalidOperationException), Assert.IsType<string>(logged.Payload[2]), StringComparison.Ordinal);
         Assert.Empty(activity.TagObjects);
     }
 

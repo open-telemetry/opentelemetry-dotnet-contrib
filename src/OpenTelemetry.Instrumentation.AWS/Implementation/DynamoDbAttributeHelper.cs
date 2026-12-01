@@ -37,10 +37,11 @@ internal static class DynamoDbAttributeHelper
                     activity.SetTag(attribute, value);
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 // Guard against any reflection-related exceptions when running in AoT.
                 // See https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/1543#issuecomment-1907667722.
+                AWSInstrumentationEventSource.Log.FailedToAddDynamoDbAttribute(operationName, parameter.Name, ex);
             }
         }
     }
