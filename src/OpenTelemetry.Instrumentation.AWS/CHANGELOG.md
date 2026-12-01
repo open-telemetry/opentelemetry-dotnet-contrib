@@ -3,8 +3,7 @@
 ## Unreleased
 
 * Added the `aws.dynamodb.*` span attributes that the semantic conventions
-  define for DynamoDB operations, such as `aws.dynamodb.limit`,
-  `aws.dynamodb.index_name` and `aws.dynamodb.consumed_capacity`.
+  defined for DynamoDB operations, such as `aws.dynamodb.limit`.
   `BatchGetItem` and `BatchWriteItem` spans now also set
   `aws.dynamodb.table_names`.
   ([#6140](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6140))
