@@ -8,54 +8,6 @@ using Amazon.Runtime;
 namespace OpenTelemetry.Instrumentation.AWS.Implementation;
 
 /// <summary>
-/// How a DynamoDB request or response parameter is converted to an attribute value.
-/// </summary>
-internal enum DynamoDbValueKind
-{
-    /// <summary>A string, or the value of an SDK <see cref="ConstantClass"/>.</summary>
-    String,
-
-    Bool,
-
-    /// <summary>An integer, recorded as a <see cref="long"/>.</summary>
-    Long,
-
-    /// <summary>A number, recorded as a <see cref="double"/>.</summary>
-    Double,
-
-    /// <summary>A list of strings, or a list of objects each serialized to JSON.</summary>
-    StringArray,
-
-    /// <summary>The number of items in a collection.</summary>
-    Count,
-
-    /// <summary>The keys of a dictionary.</summary>
-    Keys,
-
-    Json,
-}
-
-/// <summary>
-/// A DynamoDB request or response parameter, by property path (for example
-/// <c>ProvisionedThroughput.ReadCapacityUnits</c>), and how its value is converted.
-/// </summary>
-internal readonly struct DynamoDbParameter
-{
-    public DynamoDbParameter(string name, DynamoDbValueKind kind)
-    {
-        this.Name = name;
-        this.Path = name.Split('.');
-        this.Kind = kind;
-    }
-
-    public string Name { get; }
-
-    public string[] Path { get; }
-
-    public DynamoDbValueKind Kind { get; }
-}
-
-/// <summary>
 /// Adds the <c>aws.dynamodb.*</c> attributes for the parameters listed in
 /// <see cref="AWSServiceHelper.DynamoDbRequestParameterMap"/> and
 /// <see cref="AWSServiceHelper.DynamoDbResponseParameterMap"/>.
@@ -79,7 +31,7 @@ internal static class DynamoDbAttributeHelper
             try
             {
                 if (parameterAttributeMap.TryGetValue(parameter.Name, out var attribute)
-                    && GetValue(source, parameter.Path) is { } rawValue
+                    && GetValue(source, parameter) is { } rawValue
                     && ConvertValue(rawValue, parameter.Kind) is { } value)
                 {
                     activity.SetTag(attribute, value);
@@ -93,21 +45,14 @@ internal static class DynamoDbAttributeHelper
         }
     }
 
-    private static object? GetValue(object source, string[] path)
+    private static object? GetValue(object source, DynamoDbParameter parameter)
     {
-        var current = (object?)source;
-        foreach (var name in path)
-        {
-            if (current == null)
-            {
-                return null;
-            }
-
-            current = AWSTracingPipelineHandler.GetCachedProperty(current.GetType(), name)?.GetValue(current);
-        }
-
-        return current;
+        var owner = parameter.Parent is { } parent ? GetProperty(source, parent) : source;
+        return owner == null ? null : GetProperty(owner, parameter.Property);
     }
+
+    private static object? GetProperty(object source, string name)
+        => AWSTracingPipelineHandler.GetCachedProperty(source.GetType(), name)?.GetValue(source);
 
     private static object? ConvertValue(object value, DynamoDbValueKind kind) => kind switch
     {
