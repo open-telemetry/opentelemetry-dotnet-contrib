@@ -77,11 +77,9 @@ internal class AWSServiceHelper
     // The DynamoDB request and response parameters recorded for each operation the semantic conventions define.
     // aws.dynamodb.table_names from TableName is recorded through ServiceRequestParameterMap.
     // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/db/dynamodb.md
-    internal static IReadOnlyDictionary<string, DynamoDbParameter[]> DynamoDbRequestParameterMap { get; } =
-        BuildDynamoDbRequestParameterMap();
+    internal static IReadOnlyDictionary<string, DynamoDbParameter[]> DynamoDbRequestParameterMap { get; } = BuildDynamoDbRequestParameterMap();
 
-    internal static IReadOnlyDictionary<string, DynamoDbParameter[]> DynamoDbResponseParameterMap { get; } =
-        BuildDynamoDbResponseParameterMap();
+    internal static IReadOnlyDictionary<string, DynamoDbParameter[]> DynamoDbResponseParameterMap { get; } = BuildDynamoDbResponseParameterMap();
 
     internal static IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> MessagingOperationTypeMap { get; } = new Dictionary<string, IReadOnlyDictionary<string, string>>(2)
     {
