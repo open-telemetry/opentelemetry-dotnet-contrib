@@ -20,10 +20,17 @@ internal sealed partial class AWSECSDetector : IResourceDetector
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(2);
 
     private readonly AWSSemanticConventions semanticConventionBuilder;
+    private readonly string cgroupPath;
 
     public AWSECSDetector(AWSSemanticConventions semanticConventionBuilder)
+        : this(semanticConventionBuilder, AWSECSMetadataPath)
+    {
+    }
+
+    internal AWSECSDetector(AWSSemanticConventions semanticConventionBuilder, string cgroupPath)
     {
         this.semanticConventionBuilder = semanticConventionBuilder;
+        this.cgroupPath = cgroupPath;
     }
 
     /// <summary>
@@ -42,11 +49,12 @@ internal sealed partial class AWSECSDetector : IResourceDetector
                 .AttributeBuilder
                 .AddAttributeCloudProviderIsAWS()
                 .AddAttributeCloudPlatformIsAwsEcs();
+
         var hasContainerId = false;
 
         try
         {
-            var containerId = GetECSContainerId(AWSECSMetadataPath);
+            var containerId = GetECSContainerId(this.cgroupPath);
             if (containerId != null)
             {
                 resourceAttributes.AddAttributeContainerId(containerId);

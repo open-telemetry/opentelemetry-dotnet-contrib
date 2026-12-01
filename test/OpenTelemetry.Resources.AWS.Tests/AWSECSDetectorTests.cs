@@ -134,9 +134,13 @@ public class AWSECSDetectorTests
 
         using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
         {
+            // A Fargate-style cgroup line, which carries no 64-hex container ID.
+            using var cgroupFile = new TempCgroupFile("11:cpu:/ecs/cd189a933e5849daa93386466019ab50/cd189a933e5849daa93386466019ab50-2495160603");
+
             var ecsResourceDetector = new AWSECSDetector(
                 new OpenTelemetry.AWS.AWSSemanticConventions(
-                    semanticConventionVersion));
+                    semanticConventionVersion),
+                cgroupFile.FilePath);
 
             var resource = ecsResourceDetector.Detect();
 
@@ -193,6 +197,29 @@ public class AWSECSDetectorTests
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeCloudResourceId, resourceAttributes.Keys);
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeEcsClusterArn, resourceAttributes.Keys);
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeEcsContainerArn, resourceAttributes.Keys);
+        }
+    }
+
+    [Fact]
+    public async Task TestEcsMetadataV4ContainerIdFromCgroupTakesPrecedence()
+    {
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-fargate.json",
+            "ecs_metadata/metadatav4-response-task-fargate.json");
+
+        using var cgroupFile = new TempCgroupFile("13:name=systemd:/docker/a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856");
+
+        using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resource = ecsResourceDetector.Detect();
+
+            var resourceAttributes = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.Equal("a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856", resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
         }
     }
 
@@ -307,6 +334,19 @@ public class AWSECSDetectorTests
         public const string AttributeLogGroupNames = "aws.log.group.names";
         public const string AttributeLogStreamArns = "aws.log.stream.arns";
         public const string AttributeLogStreamNames = "aws.log.stream.names";
+    }
+
+    private sealed class TempCgroupFile : IDisposable
+    {
+        public TempCgroupFile(string contents)
+        {
+            this.FilePath = Path.GetTempFileName();
+            File.WriteAllText(this.FilePath, contents);
+        }
+
+        public string FilePath { get; }
+
+        public void Dispose() => File.Delete(this.FilePath);
     }
 }
 #endif
