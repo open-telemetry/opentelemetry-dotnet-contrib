@@ -716,4 +716,105 @@ public class KustoQueryParserTests
         // Without the fix this takes at least tens of seconds, with it the cost is dominated by parsing (~1 second).
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"Summarizing took {stopwatch.Elapsed}.");
     }
+
+    [Theory]
+    [InlineData("Logs | where Message has 'x'\n;", "let g=(){")]
+    [InlineData("print ", "datatable(a:(a:")]
+    [InlineData("print ", "toscalar T | sort title=")]
+    [InlineData("print ", "typeof(")]
+    [InlineData("T | ", "union (")]
+    [InlineData("T | ", "fork (")]
+    [InlineData("T | ", "fork a=")]
+    [InlineData("T | ", "facet by a with ")]
+    [InlineData("T | ", "partition by a (")]
+    [InlineData("T | ", "mv-apply a on (")]
+    [InlineData("T | ", "make-graph a --> b with (")]
+    [InlineData("T | ", "graph-match (a) where ")]
+    [InlineData("T | ", "macro-expand ")]
+    [InlineData("", "(T | where a in 1) | union ")]
+    [InlineData("T | where ", "((((((((((((((((((((((((((((((((")]
+    public void Process_TextNestedTooDeeplyToParse_IsNotParsed(string prefix, string repeated)
+    {
+        var query = prefix + string.Concat(Enumerable.Repeat(repeated, 30_000));
+
+        // The parser would overflow the stack, which ends the process, so this is on a thread with a small stack
+        // (the parser needs well over a megabyte for these).
+        var info = RunWithSmallStack(() => KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query));
+
+        Assert.Null(info.Summarized);
+        Assert.Null(info.Sanitized);
+    }
+
+    [Theory]
+    [InlineData(".show tables | where x in (", "1 in (", 16, true)]
+    [InlineData(".execute database script <| ", ".execute database script <| ", 14, false)]
+    [InlineData(".set T <| ", ".set T <| ", 400, false)]
+    public void Process_CommandNestedTooDeeplyToParse_IsNotParsed(string prefix, string repeated, int count, bool closeBrackets)
+    {
+        // Without a limit the time to parse these doubles with each level, taking from seconds to minutes.
+        var query = prefix + string.Concat(Enumerable.Repeat(repeated, count)) + "1" + new string(')', closeBrackets ? count : 0);
+
+        var stopwatch = Stopwatch.StartNew();
+        var info = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query);
+        stopwatch.Stop();
+
+        Assert.Null(info.Summarized);
+        Assert.Null(info.Sanitized);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1), $"Processing took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public void Process_QueryNestedWithinLimits_IsProcessed()
+    {
+        var query = "T | where a in (" + string.Concat(Enumerable.Repeat("(", 30)) + "1" + new string(')', 30) + ") | union (U | where b == 'secret')";
+
+        var info = RunWithSmallStack(() => KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query));
+
+        Assert.Equal("T | where | union U | where", info.Summarized);
+        Assert.NotNull(info.Sanitized);
+        Assert.DoesNotContain("secret", info.Sanitized, StringComparison.Ordinal);
+        Assert.EndsWith(") | union (U | where b == ?)", info.Sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Process_BracketsInLiteralsAndComments_AreNotCounted()
+    {
+        var brackets = new string('(', 500);
+        var query = $"T // {brackets}\n| where a == '{brackets}' and b == \"{brackets}\"";
+
+        var info = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query);
+
+        Assert.Equal("T | where", info.Summarized);
+        Assert.Equal($"T // {brackets}\n| where a == ? and b == ?", info.Sanitized);
+    }
+
+    private static T RunWithSmallStack<T>(Func<T> func)
+    {
+        T? result = default;
+        Exception? exception = null;
+
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    result = func();
+                }
+                catch (Exception ex)
+                {
+                    exception = ex;
+                }
+            },
+            maxStackSize: 1024 * 1024);
+
+        thread.Start();
+        thread.Join();
+
+        if (exception != null)
+        {
+            throw new InvalidOperationException("The function threw an exception.", exception);
+        }
+
+        return result!;
+    }
 }
