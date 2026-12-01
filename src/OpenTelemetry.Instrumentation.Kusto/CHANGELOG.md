@@ -6,7 +6,7 @@
   queries and control commands. Text that nests too deeply to be parsed safely
   is no longer parsed, so neither `db.query.summary` nor `db.query.text` is
   recorded for it.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6143](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6143))
 
 ## 0.1.0-alpha.10
 
