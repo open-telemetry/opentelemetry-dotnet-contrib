@@ -21,6 +21,8 @@
   event name, or to records whose original name differed only by case.
   ([#5916](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5916))
 
+* Non-finite floating-point attribute values are serialized as JSON `null`.
+
 ## 1.20.1
 
 Released 2026-Oct-21
