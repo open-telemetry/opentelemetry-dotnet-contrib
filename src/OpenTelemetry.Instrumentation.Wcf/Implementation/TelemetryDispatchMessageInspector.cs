@@ -104,7 +104,7 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
                     activity.SetTag(WcfInstrumentationConstants.AttributeSoapMessageVersion, request.Version.ToString());
                 }
 
-                if (options?.Enrich is { } enrich)
+                if (options.Enrich is { } enrich)
                 {
                     try
                     {
@@ -118,7 +118,7 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
             }
         }
 
-        if (activity == null && options?.RecordException != true)
+        if (activity == null && !options.RecordException)
         {
             return null;
         }

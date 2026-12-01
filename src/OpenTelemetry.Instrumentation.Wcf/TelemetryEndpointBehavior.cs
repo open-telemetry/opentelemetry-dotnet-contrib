@@ -121,7 +121,7 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
                 operationName: dispatchOperation.Name);
         }
 
-        runtime.UnhandledDispatchOperation?.CallContextInitializers.Add(inspector);
+        runtime.UnhandledDispatchOperation.CallContextInitializers.Add(inspector);
         runtime.MessageInspectors.Add(inspector);
     }
 #endif
