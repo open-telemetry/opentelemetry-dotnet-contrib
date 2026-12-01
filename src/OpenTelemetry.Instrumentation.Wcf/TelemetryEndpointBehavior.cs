@@ -98,15 +98,19 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
 #if NETFRAMEWORK
     internal static void ApplyDispatchBehaviorToEndpoint(EndpointDispatcher endpointDispatcher)
     {
-        if (endpointDispatcher.DispatchRuntime.MessageInspectors.Any(mi => mi is TelemetryDispatchMessageInspector))
+        var runtime = endpointDispatcher.DispatchRuntime;
+        if (runtime.MessageInspectors.Any(mi => mi is TelemetryDispatchMessageInspector))
         {
             return;
         }
 
         var actionMappings = new Dictionary<string, ActionMetadata>(StringComparer.OrdinalIgnoreCase);
+        var inspector = new TelemetryDispatchMessageInspector(actionMappings);
 
-        foreach (var dispatchOperation in endpointDispatcher.DispatchRuntime.Operations)
+        foreach (var dispatchOperation in runtime.Operations)
         {
+            dispatchOperation.CallContextInitializers.Add(inspector);
+
             if (dispatchOperation.Action == null)
             {
                 continue;
@@ -117,7 +121,8 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
                 operationName: dispatchOperation.Name);
         }
 
-        endpointDispatcher.DispatchRuntime.MessageInspectors.Add(new TelemetryDispatchMessageInspector(actionMappings));
+        runtime.UnhandledDispatchOperation?.CallContextInitializers.Add(inspector);
+        runtime.MessageInspectors.Add(inspector);
     }
 #endif
 }

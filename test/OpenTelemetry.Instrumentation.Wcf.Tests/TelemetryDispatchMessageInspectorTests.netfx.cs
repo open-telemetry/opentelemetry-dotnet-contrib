@@ -5,6 +5,7 @@
 using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
+using System.ServiceModel.Dispatcher;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Wcf.Implementation;
 using OpenTelemetry.Tests;
@@ -458,8 +459,13 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
         try
         {
             var request = Message.CreateMessage(MessageVersion.Soap11, "urn:test");
-            activity = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>())
-                .AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!) as Activity;
+            using var requestToClose = request;
+            var inspector = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>());
+            var context = Assert.IsType<WcfOperationContext>(
+                inspector.AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!));
+            activity = context.Activity;
+            Message reply = null!;
+            inspector.BeforeSendReply(ref reply, context);
         }
         finally
         {
@@ -501,14 +507,18 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
         try
         {
             var request = Message.CreateMessage(MessageVersion.Soap11, "urn:test");
+            using var requestToClose = request;
             Propagators.DefaultTextMapPropagator.Inject(
                 new PropagationContext(parentContext, default),
                 request,
                 WcfInstrumentationActivitySource.MessageHeaderValueSetter);
 
-            activity = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>())
-                .AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!) as Activity;
-            activity?.Stop();
+            var inspector = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>());
+            var context = Assert.IsType<WcfOperationContext>(
+                inspector.AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!));
+            activity = context.Activity;
+            Message reply = null!;
+            inspector.BeforeSendReply(ref reply, context);
         }
         finally
         {
@@ -523,6 +533,149 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
         Assert.Equal(parentContext.SpanId, activity.ParentSpanId);
         Assert.Equal(parentContext.TraceId, activity.TraceId);
         Assert.Same(currentActivity, Activity.Current);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IncomingRequestRestoresDispatcherContext(bool hasParent)
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddWcfInstrumentation()
+            .Build();
+
+        var client = new ServiceClient(
+            new NetTcpBinding(),
+            new EndpointAddress(new Uri(this.serviceBaseUri, "/Service")));
+
+        using var dispatcherActivity = new Activity("dispatcher").Start();
+        var previousBaggage = Baggage.Current;
+        var dispatcherBaggage = default(Baggage).SetBaggage("dispatcher", "test");
+        var requestBaggage = default(Baggage).SetBaggage("request", "test");
+        Baggage.Current = dispatcherBaggage;
+
+        var request = Message.CreateMessage(MessageVersion.Soap11, "urn:test");
+        var reply = Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
+        var inspector = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>());
+        object? correlationState = null;
+
+        try
+        {
+            using var operationScope = new OperationContextScope(client.InnerChannel);
+            Propagators.DefaultTextMapPropagator.Inject(
+                new PropagationContext(hasParent ? dispatcherActivity.Context : default, requestBaggage),
+                request,
+                WcfInstrumentationActivitySource.MessageHeaderValueSetter);
+
+            correlationState = inspector.AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!);
+
+            Assert.NotNull(correlationState);
+            Assert.Same(dispatcherActivity, Activity.Current);
+            Assert.Equal(dispatcherBaggage, Baggage.Current);
+
+            var context = Assert.IsType<WcfOperationContext>(correlationState);
+            var initializer = (ICallContextInitializer)inspector;
+            var invocationState = initializer.BeforeInvoke(null!, client.InnerChannel, request);
+            ExecutionContext? continuationContext;
+            try
+            {
+                Assert.NotNull(context.Activity);
+                Assert.Same(context.Activity, Activity.Current);
+                Assert.Equal(requestBaggage, Baggage.Current);
+                continuationContext = ExecutionContext.Capture();
+            }
+            finally
+            {
+                initializer.AfterInvoke(invocationState);
+            }
+
+            Assert.Same(dispatcherActivity, Activity.Current);
+            Assert.Equal(dispatcherBaggage, Baggage.Current);
+
+            Assert.NotNull(continuationContext);
+            ExecutionContext.Run(
+                continuationContext,
+                _ =>
+                {
+                    Assert.Same(context.Activity, Activity.Current);
+                    Assert.Equal(requestBaggage, Baggage.Current);
+                    inspector.BeforeSendReply(ref reply, context);
+                    correlationState = null;
+                    Assert.Null(Activity.Current);
+                    Assert.Equal(0, Baggage.Current.Count);
+                },
+                null);
+
+            Assert.True(context.Activity.IsStopped);
+            Assert.Same(dispatcherActivity, Activity.Current);
+            Assert.Equal(dispatcherBaggage, Baggage.Current);
+        }
+        finally
+        {
+            inspector.BeforeSendReply(ref reply, correlationState);
+            request.Close();
+            reply.Close();
+            Baggage.Current = previousBaggage;
+            client.AbortOrClose();
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    [Fact]
+    public async Task IncomingRequestContextFlowsThroughHostedOperation()
+    {
+        var observed = new TaskCompletionSource<(Activity? Activity, Baggage Baggage)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new Service
+        {
+            OnExecuteAsync = async () =>
+            {
+                await Task.Yield();
+                observed.SetResult((Activity.Current, Baggage.Current));
+            },
+        };
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddWcfInstrumentation()
+            .Build();
+
+        var address = WcfTestHelpers.GetRandomBaseUri("net.tcp");
+        var binding = new NetTcpBinding(SecurityMode.None) { SendTimeout = TimeSpan.FromSeconds(10) };
+        var host = new ServiceHost(service, address);
+        var client = new ServiceClient(binding, new EndpointAddress(address));
+        var baggage = default(Baggage).SetBaggage("request", "test");
+
+        try
+        {
+            host.AddServiceEndpoint(typeof(IServiceContract), binding, string.Empty)
+                .Behaviors.Add(new TelemetryEndpointBehavior());
+            host.Open();
+
+            Task<ServiceResponse> call;
+            using (new OperationContextScope(client.InnerChannel))
+            {
+                new BaggagePropagator().Inject(
+                    new PropagationContext(default, baggage),
+                    OperationContext.Current.OutgoingMessageHeaders,
+                    static (headers, name, value) => headers.Add(TelemetryMessageHeader.CreateHeader(name, value)));
+                call = client.ExecuteAsync(new ServiceRequest(payload: "test"));
+            }
+
+            await call;
+
+            Assert.True(observed.Task.IsCompleted);
+            var context = await observed.Task;
+            Assert.NotNull(context.Activity);
+            Assert.Equal(ActivityKind.Server, context.Activity.Kind);
+            Assert.Equal(WcfInstrumentationActivitySource.IncomingRequestActivityName, context.Activity.OperationName);
+            Assert.Equal(baggage, context.Baggage);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+            client.Abort();
+            host.Abort();
+        }
     }
 }
 
