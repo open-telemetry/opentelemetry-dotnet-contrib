@@ -30,11 +30,17 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
         "{\"ConsumedCapacity\":" + ConsumedCapacityJson
         + ",\"ItemCollectionMetrics\":" + ItemCollectionMetricsJson + "}";
 
+    private const string BatchWriteItemResponseJson =
+        "{\"ConsumedCapacity\":[" + ConsumedCapacityJson + "],"
+        + "\"ItemCollectionMetrics\":{\"A\":[" + ItemCollectionMetricsJson + "]}}";
+
     private static readonly string[] TableNames = ["T"];
 
-    public static TheoryData<string, AmazonDynamoDBRequest, string, Dictionary<string, object>> Operations => new()
-    {
-        {
+    public static TheoryData<string> Operations => [.. Cases.Select(c => c.Name)];
+
+    private static DynamoDbCase[] Cases =>
+    [
+        new(
             "Query",
             new QueryRequest
             {
@@ -59,9 +65,8 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 ["aws.dynamodb.projection"] = "a,b",
                 ["aws.dynamodb.attributes_to_get"] = new[] { "a" },
                 ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity },
-            }
-        },
-        {
+            }),
+        new(
             "Scan",
             new ScanRequest
             {
@@ -90,15 +95,14 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 ["aws.dynamodb.count"] = 2L,
                 ["aws.dynamodb.scanned_count"] = 5L,
                 ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity },
-            }
-        },
-        {
+            }),
+        new(
             "Scan",
             new ScanRequest { TableName = "T", AttributesToGet = [] },
             "{}",
-            new() { ["aws.dynamodb.table_names"] = TableNames }
-        },
-        {
+            new() { ["aws.dynamodb.table_names"] = TableNames },
+            name: "ScanWithEmptyAttributesToGet"),
+        new(
             "GetItem",
             new GetItemRequest { TableName = "T", ConsistentRead = true, ProjectionExpression = "a" },
             "{\"ConsumedCapacity\":" + ConsumedCapacityJson + "}",
@@ -108,9 +112,8 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 ["aws.dynamodb.consistent_read"] = true,
                 ["aws.dynamodb.projection"] = "a",
                 ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity },
-            }
-        },
-        {
+            }),
+        new(
             "BatchGetItem",
             new BatchGetItemRequest
             {
@@ -125,9 +128,8 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
             {
                 ["aws.dynamodb.table_names"] = new[] { "A", "B" },
                 ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity, ExpectedConsumedCapacity },
-            }
-        },
-        {
+            }),
+        new(
             "BatchWriteItem",
             new BatchWriteItemRequest
             {
@@ -137,19 +139,17 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                     ["B"] = [new() { DeleteRequest = new() }],
                 },
             },
-            "{\"ConsumedCapacity\":[" + ConsumedCapacityJson + "],"
-                + "\"ItemCollectionMetrics\":{\"A\":[" + ItemCollectionMetricsJson + "]}}",
+            BatchWriteItemResponseJson,
             new()
             {
                 ["aws.dynamodb.table_names"] = new[] { "A", "B" },
                 ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity },
                 ["aws.dynamodb.item_collection_metrics"] = "{\"A\":[" + ExpectedItemCollectionMetrics + "]}",
-            }
-        },
-        { "PutItem", new PutItemRequest { TableName = "T" }, ItemResponseJson, ItemTags() },
-        { "UpdateItem", new UpdateItemRequest { TableName = "T" }, ItemResponseJson, ItemTags() },
-        { "DeleteItem", new DeleteItemRequest { TableName = "T" }, ItemResponseJson, ItemTags() },
-        {
+            }),
+        new("PutItem", new PutItemRequest { TableName = "T" }, ItemResponseJson, ItemTags()),
+        new("UpdateItem", new UpdateItemRequest { TableName = "T" }, ItemResponseJson, ItemTags()),
+        new("DeleteItem", new DeleteItemRequest { TableName = "T" }, ItemResponseJson, ItemTags()),
+        new(
             "CreateTable",
             new CreateTableRequest
             {
@@ -192,9 +192,8 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 },
                 ["aws.dynamodb.provisioned_read_capacity"] = 5.0,
                 ["aws.dynamodb.provisioned_write_capacity"] = 7.0,
-            }
-        },
-        {
+            }),
+        new(
             "UpdateTable",
             new UpdateTableRequest
             {
@@ -211,9 +210,8 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 ["aws.dynamodb.global_secondary_index_updates"] = new[] { "{\"Delete\":{\"IndexName\":\"Gsi1\"}}" },
                 ["aws.dynamodb.provisioned_read_capacity"] = 1.0,
                 ["aws.dynamodb.provisioned_write_capacity"] = 2.0,
-            }
-        },
-        {
+            }),
+        new(
             "ListTables",
             new ListTablesRequest { ExclusiveStartTableName = "Xyz", Limit = 3 },
             "{\"TableNames\":[\"a\",\"b\"]}",
@@ -222,69 +220,24 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
                 ["aws.dynamodb.exclusive_start_table"] = "Xyz",
                 ["aws.dynamodb.limit"] = 3L,
                 ["aws.dynamodb.table_count"] = 2L,
-            }
-        },
-        {
-            // Not defined by the semantic conventions, so the response's consumed capacity is not recorded.
+            }),
+
+        // Not defined by the semantic conventions, so the response's consumed capacity is not recorded.
+        new(
             "TransactGetItems",
             new TransactGetItemsRequest(),
             "{\"ConsumedCapacity\":[" + ConsumedCapacityJson + "]}",
-            new()
-        },
-    };
+            new()),
+    ];
 
     [Theory]
-    [MemberData(nameof(Operations), DisableDiscoveryEnumeration = true)]
+    [MemberData(nameof(Operations))]
 #if NETFRAMEWORK
-    public void EmitsSemanticConventionAttributes(
+    public void EmitsSemanticConventionAttributes(string name)
 #else
-    public async Task EmitsSemanticConventionAttributes(
+    public Task EmitsSemanticConventionAttributes(string name)
 #endif
-        string operation,
-        AmazonDynamoDBRequest request,
-        string responseJson,
-        Dictionary<string, object> expected,
-        SemanticConventionVersion version = SemanticConventionVersion.Latest)
-    {
-        var exportedItems = new List<Activity>();
-
-        using (Sdk.CreateTracerProviderBuilder()
-                   .SetSampler(new AlwaysOnSampler())
-                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = version)
-                   .AddInMemoryExporter(exportedItems)
-                   .Build())
-        {
-            var ddb = new AmazonDynamoDBClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
-            CustomResponses.SetResponse(ddb, responseJson, "requestId", string.Empty, true);
-#if NETFRAMEWORK
-            Send(ddb, request);
-#else
-            await Send(ddb, request);
-#endif
-        }
-
-        var activity = Assert.Single(exportedItems, a => a.DisplayName == "DynamoDB." + operation);
-
-        var actual = activity.TagObjects
-            .Where(t => t.Key.StartsWith("aws.dynamodb.", StringComparison.Ordinal))
-            .ToDictionary(t => t.Key, t => t.Value);
-
-        Assert.Equal(
-            expected.Keys.OrderBy(k => k, StringComparer.Ordinal),
-            actual.Keys.OrderBy(k => k, StringComparer.Ordinal));
-
-        foreach (var pair in expected)
-        {
-            if (pair.Value is string[] expectedArray)
-            {
-                Assert.Equal(expectedArray, Assert.IsType<string[]>(actual[pair.Key]));
-            }
-            else
-            {
-                Assert.Equal(pair.Value, actual[pair.Key]);
-            }
-        }
-    }
+        => Run(Cases.Single(c => c.Name == name), SemanticConventionVersion.Latest);
 
     [Fact]
 #if NETFRAMEWORK
@@ -292,11 +245,12 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
 #else
     public Task EmitsSemanticConventionAttributesOnV1_28_0()
 #endif
-        => this.EmitsSemanticConventionAttributes(
-            "Query",
-            new QueryRequest { TableName = "T", Limit = 10 },
-            "{}",
-            new() { ["aws.dynamodb.table_names"] = TableNames, ["aws.dynamodb.limit"] = 10L },
+        => Run(
+            new(
+                "Query",
+                new QueryRequest { TableName = "T", Limit = 10 },
+                "{}",
+                new() { ["aws.dynamodb.table_names"] = TableNames, ["aws.dynamodb.limit"] = 10L }),
             SemanticConventionVersion.V1_28_0);
 
     public void Dispose() =>
@@ -308,6 +262,52 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
         ["aws.dynamodb.consumed_capacity"] = new[] { ExpectedConsumedCapacity },
         ["aws.dynamodb.item_collection_metrics"] = ExpectedItemCollectionMetrics,
     };
+
+#if NETFRAMEWORK
+    private static void Run(DynamoDbCase testCase, SemanticConventionVersion version)
+#else
+    private static async Task Run(DynamoDbCase testCase, SemanticConventionVersion version)
+#endif
+    {
+        var exportedItems = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = version)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build())
+        {
+            var ddb = new AmazonDynamoDBClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(ddb, testCase.ResponseJson, "requestId", string.Empty, true);
+#if NETFRAMEWORK
+            Send(ddb, testCase.Request);
+#else
+            await Send(ddb, testCase.Request);
+#endif
+        }
+
+        var activity = Assert.Single(exportedItems, a => a.DisplayName == "DynamoDB." + testCase.Operation);
+
+        var actual = activity.TagObjects
+            .Where(t => t.Key.StartsWith("aws.dynamodb.", StringComparison.Ordinal))
+            .ToDictionary(t => t.Key, t => t.Value);
+
+        Assert.Equal(
+            testCase.Expected.Keys.OrderBy(k => k, StringComparer.Ordinal),
+            actual.Keys.OrderBy(k => k, StringComparer.Ordinal));
+
+        foreach (var pair in testCase.Expected)
+        {
+            if (pair.Value is string[] expectedArray)
+            {
+                Assert.Equal(expectedArray, Assert.IsType<string[]>(actual[pair.Key]));
+            }
+            else
+            {
+                Assert.Equal(pair.Value, actual[pair.Key]);
+            }
+        }
+    }
 
 #if NETFRAMEWORK
     private static void Send(AmazonDynamoDBClient ddb, AmazonDynamoDBRequest request)
@@ -347,4 +347,22 @@ public sealed class TestAWSClientDynamoDbAttributes : IDisposable
         _ => throw new NotSupportedException(request.GetType().Name),
     };
 #endif
+
+    private sealed class DynamoDbCase(
+        string operation,
+        AmazonDynamoDBRequest request,
+        string responseJson,
+        Dictionary<string, object> expected,
+        string? name = null)
+    {
+        public string Name { get; } = name ?? operation;
+
+        public string Operation { get; } = operation;
+
+        public AmazonDynamoDBRequest Request { get; } = request;
+
+        public string ResponseJson { get; } = responseJson;
+
+        public Dictionary<string, object> Expected { get; } = expected;
+    }
 }
