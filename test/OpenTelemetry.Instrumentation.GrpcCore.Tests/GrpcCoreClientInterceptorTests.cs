@@ -387,6 +387,7 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     [InlineData("ipv6:2001:db8::1", "2001:db8::1", null)]
     [InlineData("dns:///[2001:db8::1]:50051", "2001:db8::1", 50051)]
     [InlineData("[2001:db8::1]:50051", "2001:db8::1", 50051)]
+    [InlineData("unix-abstract:50051", "unix-abstract:50051", null)]
     public void BlockingUnaryCallSetsServerAttributesFromChannelTarget(string channelTarget, string expectedServerAddress, int? expectedServerPort)
     {
         var activity = MakeBlockingUnaryCall(null, new ClientTracingInterceptorOptions { ChannelTarget = channelTarget });

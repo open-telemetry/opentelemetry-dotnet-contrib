@@ -285,6 +285,9 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
                 tags.Add(new(SemanticConventions.AttributeServerAddress, rest.StartsWith("//", StringComparison.Ordinal) ? rest.Substring(2) : rest));
                 return;
 
+            case "unix-abstract":
+                break;
+
             case "ipv4":
             case "ipv6":
                 if (string.Equals(scheme, "ipv6", StringComparison.Ordinal) &&
