@@ -181,6 +181,28 @@ public class KustoQueryParserTests
             ".ingest inline into table T <| ?"
         },
 
+        // The lexer ends the raw data at a comment marker, but everything after the "<|" is still data.
+        {
+            ".ingest inline into table T <| 1,https://host/p,SECRETDATA",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <|//SECRETDATA",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <|\n//SECRETDATA\n1,2",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <| 1,2//SECRETDATA\n3,4//MORE",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+
         // A literal token held directly by a command node (not wrapped in a literal expression) must be
         // redacted too.
         {

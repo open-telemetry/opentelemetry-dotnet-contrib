@@ -6,6 +6,10 @@
   `RecordQueryText` is enabled.
   ([#6144](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6144))
 
+* Fix inline data in the query text of control commands, such as
+  `.ingest inline`, not being fully redacted when it contains `//`.
+  ([#6144](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6144))
+
 ## 0.1.0-alpha.10
 
 Released 2026-Nov-13

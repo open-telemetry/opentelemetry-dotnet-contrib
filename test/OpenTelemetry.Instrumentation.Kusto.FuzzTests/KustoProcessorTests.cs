@@ -132,6 +132,28 @@ public static class KustoProcessorTests
         }
     }
 
+    [Theory]
+    [InlineData("1,https://host/p,{0}")]
+    [InlineData("//{0}")]
+    [InlineData(" // {0},1")]
+    [InlineData("\n//{0}\n1,2")]
+    [InlineData("1,2//{0}\n3,4//{0}")]
+    [InlineData("1,https://host/p\n{0}")]
+    public static void Process_Inline_Data_Island_With_Comment_Marker_Is_Sanitized_Or_Omitted(string data)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // The lexer ends the raw data at a comment marker, and the rest of the data becomes trivia.
+        var query = $".ingest inline into table T <| {string.Format(CultureInfo.InvariantCulture, data, secret)}";
+
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+
+        if (info.Sanitized is not null)
+        {
+            Assert.DoesNotContain(secret, info.Sanitized);
+        }
+    }
+
     [Property(MaxTest = MaxTest)]
     public static void Process_Unknown_Command_Literal_Is_Sanitized_Or_Omitted(NonEmptyString input)
     {
