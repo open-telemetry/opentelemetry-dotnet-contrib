@@ -13,7 +13,6 @@ namespace OpenTelemetry.Resources.AWS;
 /// </summary>
 internal sealed partial class AWSECSDetector : IResourceDetector
 {
-    private const string AWSECSMetadataPath = "/proc/self/cgroup";
     private const string AWSECSMetadataURLKey = "ECS_CONTAINER_METADATA_URI";
     private const string AWSECSMetadataURLV4Key = "ECS_CONTAINER_METADATA_URI_V4";
 
@@ -22,12 +21,7 @@ internal sealed partial class AWSECSDetector : IResourceDetector
     private readonly AWSSemanticConventions semanticConventionBuilder;
     private readonly string cgroupPath;
 
-    public AWSECSDetector(AWSSemanticConventions semanticConventionBuilder)
-        : this(semanticConventionBuilder, AWSECSMetadataPath)
-    {
-    }
-
-    internal AWSECSDetector(AWSSemanticConventions semanticConventionBuilder, string cgroupPath)
+    public AWSECSDetector(AWSSemanticConventions semanticConventionBuilder, string cgroupPath = "/proc/self/cgroup")
     {
         this.semanticConventionBuilder = semanticConventionBuilder;
         this.cgroupPath = cgroupPath;

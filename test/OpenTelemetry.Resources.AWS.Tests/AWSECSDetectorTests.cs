@@ -135,7 +135,7 @@ public class AWSECSDetectorTests
         using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
         {
             // A Fargate-style cgroup line, which carries no 64-hex container ID.
-            using var cgroupFile = new TempCgroupFile("11:cpu:/ecs/cd189a933e5849daa93386466019ab50/cd189a933e5849daa93386466019ab50-2495160603");
+            using var cgroupFile = new TempFile("11:cpu:/ecs/cd189a933e5849daa93386466019ab50/cd189a933e5849daa93386466019ab50-2495160603");
 
             var ecsResourceDetector = new AWSECSDetector(
                 new OpenTelemetry.AWS.AWSSemanticConventions(
@@ -207,7 +207,7 @@ public class AWSECSDetectorTests
             "ecs_metadata/metadatav4-response-container-fargate.json",
             "ecs_metadata/metadatav4-response-task-fargate.json");
 
-        using var cgroupFile = new TempCgroupFile("13:name=systemd:/docker/a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856");
+        using var cgroupFile = new TempFile("13:name=systemd:/docker/a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856");
 
         using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
         {
@@ -336,9 +336,9 @@ public class AWSECSDetectorTests
         public const string AttributeLogStreamNames = "aws.log.stream.names";
     }
 
-    private sealed class TempCgroupFile : IDisposable
+    private sealed class TempFile : IDisposable
     {
-        public TempCgroupFile(string contents)
+        public TempFile(string contents)
         {
             this.FilePath = Path.GetTempFileName();
             File.WriteAllText(this.FilePath, contents);
