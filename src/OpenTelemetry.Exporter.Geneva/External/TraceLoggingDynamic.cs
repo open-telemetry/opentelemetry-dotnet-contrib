@@ -451,14 +451,23 @@ internal sealed class EventProvider
 
 #if NET
         // The provider metadata and the event builder's buffers are allocated on the pinned object heap,
-        // so their addresses can be given to the native API directly.
-        dd3.ProviderMeta = unchecked((ulong)PinnedBuffer.AddressOf(this.providerMeta));
-        dd3.EventMeta = unchecked((ulong)PinnedBuffer.AddressOf(rawInfo.Meta));
+        // so their addresses can be given to the native API directly. The addresses are widened via
+        // nuint so that, on 32-bit processes, they are zero-extended rather than sign-extended.
+        dd3.ProviderMeta = unchecked((ulong)(nuint)PinnedBuffer.AddressOf(this.providerMeta));
+        dd3.EventMeta = unchecked((ulong)(nuint)PinnedBuffer.AddressOf(rawInfo.Meta));
         dd3.EventData = rawInfo.Data != null
-            ? unchecked((ulong)PinnedBuffer.AddressOf(rawInfo.Data))
+            ? unchecked((ulong)(nuint)PinnedBuffer.AddressOf(rawInfo.Data))
             : 0;
 
-        return this.WriteTransfer(in descriptor, activityId, relatedActivityId, in dd3);
+        var result = this.WriteTransfer(in descriptor, activityId, relatedActivityId, in dd3);
+
+        // Pinned objects cannot move, but are still collected if nothing references them, and the
+        // native code only has their addresses, so keep them alive until the call has returned.
+        GC.KeepAlive(this.providerMeta);
+        GC.KeepAlive(rawInfo.Meta);
+        GC.KeepAlive(rawInfo.Data);
+
+        return result;
 #else
         // Without the pinned object heap, pin the buffers for the duration of the call.
         unsafe
