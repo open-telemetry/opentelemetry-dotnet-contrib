@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Fixed unbounded memory growth when `AttachLogsToActivityEvent` is used and a
+  large number of log messages are written while an `Activity` is running. At
+  most 128 events are now attached to each `Activity`.
+  ([#PR_NUMBER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PR_NUMBER))
+
+* Fixed `AttachLogsToActivityEvent` attaching log messages to an `Activity`
+  which has already stopped.
+  ([#PR_NUMBER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PR_NUMBER))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11

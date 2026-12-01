@@ -20,6 +20,15 @@ future.
 Adds a log processor which will convert log messages into events and attach them
 to the currently running `Activity`.
 
+At most 128 events are attached to each `Activity`, which is the default limit
+for the number of events of a span. Any further log messages written while the
+`Activity` is running are not attached to it. They are still processed by the
+rest of the logging pipeline.
+
+Log messages written after the `Activity` has stopped, for example from a
+long-lived flow that captured the activity while it was running, are not
+attached to it.
+
 ### AddBaggageProcessor
 
 Adds a log processor which will copy baggage entries to log records.

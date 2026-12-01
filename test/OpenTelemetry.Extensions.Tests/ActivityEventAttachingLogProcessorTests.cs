@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry.Logs;
+using OpenTelemetry.Tests;
 
 namespace OpenTelemetry.Extensions.Tests;
 
@@ -235,5 +237,177 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
         {
             Assert.Empty(activity.Events);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AttachLogsToActivityEventTest_EventLimit(bool recordException)
+    {
+        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
+
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent());
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+
+        // The event source is shared, so use names which identify the activities of this test.
+        var activityName = $"EventLimit-{recordException}";
+        var nextActivityName = $"EventLimit-{recordException}-Next";
+
+        using var eventListener = new InMemoryEventListener(OpenTelemetryExtensionsEventSource.Log, EventLevel.Warning);
+
+        using (var activity = this.activitySource.StartActivity(activityName))
+        {
+            Assert.NotNull(activity);
+
+            for (var i = 0; i < Limit * 2; i++)
+            {
+                if (recordException)
+                {
+                    logger.LogError(new InvalidOperationException("Goodbye OpenTelemetry."), "Exception event {Index}.", i);
+                }
+                else
+                {
+                    logger.LogInformation("Hello OpenTelemetry {Index}!", i);
+                }
+            }
+
+            Assert.Equal(Limit, activity.Events.Count());
+
+            // The events attached are the first ones, and each exception takes one of them.
+            var logEvents = activity.Events.Where(e => e.Name == "log").ToArray();
+            Assert.Equal(recordException ? Limit / 2 : Limit, logEvents.Length);
+            Assert.Equal(Enumerable.Range(0, logEvents.Length).Cast<object?>(), logEvents.Select(e => e.Tags.Single(t => t.Key == "state.Index").Value));
+            Assert.Equal(recordException ? Limit / 2 : 0, activity.Events.Count(e => e.Name == "exception"));
+        }
+
+        Assert.Single(eventListener.Events, e => e.EventId == 8 && (string?)e.Payload?[1] == activityName);
+
+        // The limit applies to each activity.
+        using (var activity = this.activitySource.StartActivity(nextActivityName))
+        {
+            Assert.NotNull(activity);
+
+            logger.LogInformation("Hello OpenTelemetry!");
+
+            Assert.Single(activity.Events);
+        }
+
+        Assert.DoesNotContain(eventListener.Events, e => e.EventId == 8 && (string?)e.Payload?[1] == nextActivityName);
+    }
+
+    [Fact]
+    public void AttachLogsToActivityEventTest_EventLimit_FilteredLogsAreNotCounted()
+    {
+        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
+
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent(x => x.Filter = record => record.EventId.Id != 0));
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+
+        using var activity = this.activitySource.StartActivity("Test");
+        Assert.NotNull(activity);
+
+        for (var i = 0; i < Limit * 2; i++)
+        {
+            logger.LogInformation("Hello OpenTelemetry {Index}!", i);
+        }
+
+        Assert.Empty(activity.Events);
+
+        for (var i = 0; i < Limit; i++)
+        {
+            logger.LogInformation(18, "Hello OpenTelemetry {Index}!", i);
+        }
+
+        Assert.Equal(Limit, activity.Events.Count());
+    }
+
+    [Fact]
+    public void AttachLogsToActivityEventTest_EventLimit_ConcurrentLogs()
+    {
+        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
+
+        // The event source is shared, so use a name which identifies the activity of this test.
+        const string ActivityName = "EventLimit-ConcurrentLogs";
+
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent());
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+
+        using var eventListener = new InMemoryEventListener(OpenTelemetryExtensionsEventSource.Log, EventLevel.Warning);
+        using var activity = this.activitySource.StartActivity(ActivityName);
+        Assert.NotNull(activity);
+
+        // Log records can be written concurrently while the same activity is current.
+        Parallel.For(
+            0,
+            Limit * 20,
+            i =>
+            {
+                Assert.Same(activity, Activity.Current);
+                logger.LogInformation("Hello OpenTelemetry {Index}!", i);
+            });
+
+        Assert.Equal(Limit, activity.Events.Count());
+        Assert.Single(eventListener.Events, e => e.EventId == 8 && (string?)e.Payload?[1] == ActivityName);
+    }
+
+    [Fact]
+    public void AttachLogsToActivityEventTest_StoppedActivityIsNotAttached()
+    {
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent());
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+
+        var activity = this.activitySource.StartActivity("Test");
+        Assert.NotNull(activity);
+
+        logger.LogInformation("Hello OpenTelemetry while running!");
+
+        // Capture the context while the activity is current, as a long-lived flow started in a request would.
+        var context = ExecutionContext.Capture();
+        Assert.NotNull(context);
+
+        activity.Stop();
+
+        Assert.True(activity.IsStopped);
+
+        ExecutionContext.Run(
+            context,
+            _ =>
+            {
+                Assert.Same(activity, Activity.Current);
+                logger.LogInformation("Hello OpenTelemetry after stopping!");
+            },
+            null);
+
+        var activityEvent = Assert.Single(activity.Events);
+        Assert.Equal("log", activityEvent.Name);
+        Assert.Contains(activityEvent.Tags, t => t.Key == "FormattedMessage" || t.Key == "state.{OriginalFormat}");
     }
 }
