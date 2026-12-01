@@ -77,7 +77,12 @@ internal static class KustoProcessor
 
         if (shouldSanitize)
         {
-            if (TrySanitize(code, out var sanitizedText))
+            // Like the summary, the query text can't be confidently sanitized when the query has syntax errors.
+            // The parser recovers by guessing where a token ends (for example, a string literal that is still
+            // open at a line break ends there), so the rest of what was written as a literal value is parsed as
+            // query syntax, where it is not redacted or can even change how the rest of the query is treated.
+            // Omit the query text rather than emit a partially-redacted value.
+            if (!code.Syntax.ContainsSyntaxDiagnostics && TrySanitize(code, out var sanitizedText))
             {
                 sanitized = sanitizedText;
             }

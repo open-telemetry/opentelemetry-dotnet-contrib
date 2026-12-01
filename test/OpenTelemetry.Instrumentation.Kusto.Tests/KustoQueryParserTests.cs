@@ -12,7 +12,8 @@ public class KustoQueryParserTests
     {
         // Null / empty / invalid
         // NOTE: There's no objectively correct summary here. Queries with syntax errors omit the summary
-        // (null) so we never emit unclassified tokens; sanitization still runs on the raw text.
+        // (null) so we never emit unclassified tokens, and omit the query text (null) as well, because the
+        // literal values in a query that did not parse cannot be reliably told apart from the rest of the query.
         {
             string.Empty,
             string.Empty,
@@ -26,28 +27,62 @@ public class KustoQueryParserTests
         {
             "this is not a valid query @#$%",
             null,
-            "this is not a valid query @#$%"
+            null
         },
         {
             "StormEvents |",
             null,
-            "StormEvents |"
+            null
         },
 
-        // Malformed query: literal values can land in skipped tokens. They must still be redacted, while the
-        // recognized structure around them is preserved.
+        // Malformed query: literal values can land in skipped tokens, where they cannot be told apart from
+        // the barewords around them.
         {
             "print x = {\"k\":\"SECRET\", \"n\":12345}",
             null,
-            "print x = {?:?, ?:?}"
+            null
         },
-
-        // Malformed query with unquoted values: barewords parse as identifiers (not literals) inside the skipped
-        // region, but are indistinguishable from values there, so they must be redacted too.
         {
             "print x = {k:SECRET, n:12345}",
             null,
-            "print x = {?:?, ?:?}"
+            null
+        },
+
+        // Malformed query: a string literal ends at a line break, so a value containing a raw line break leaves
+        // the rest of that line, including the content of the literals that follow, to be parsed as query syntax
+        // (as a name, a comment or a statement) instead of being redacted.
+        {
+            "Orders | where Note has 'gift\nwrap' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
+        },
+        {
+            "Orders | where Note has \"gift\r\nwrap\" and PartnerKey == \"SECRET\" | take 20",
+            null,
+            null
+        },
+        {
+            "Orders | where Note has 'gift\n// wrap' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
+        },
+        {
+            ".set-or-append Matches <| Orders | where Note has 'gift\nwrap' and PartnerKey == 'SECRET'",
+            null,
+            null
+        },
+        {
+            ".list blobs (h'https://account.blob.core.windows.net/container\n//;SECRET') MaxFiles=10",
+            null,
+            null
+        },
+
+        // The rest of the line can also parse as a query_parameters declaration, which must not cause the
+        // query to be treated as parameterized and returned as it is.
+        {
+            "Orders | where Note has 'gift\ndeclare query_parameters(p:long)' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
         },
 
         // Simple table reference
@@ -680,7 +715,7 @@ public class KustoQueryParserTests
         // Warm up so that one-off initialization (JIT, caches) is not counted.
         _ = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, prefix + string.Concat(Enumerable.Repeat(repeated, 200)));
 
-        // Sanitization only walks the syntax tree once the query is parsed, so it is the baseline for
+        // Sanitization does nothing more than parse a query with syntax errors, so it is the baseline for
         // how long processing the query takes on this machine and runtime, which parsing dominates.
         var stopwatch = Stopwatch.StartNew();
         _ = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);

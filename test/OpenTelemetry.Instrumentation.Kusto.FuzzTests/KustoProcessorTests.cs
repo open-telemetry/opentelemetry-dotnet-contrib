@@ -155,9 +155,32 @@ public static class KustoProcessorTests
         var secret = "secret_" + Alphanumeric(input.Get);
 
         // The "{...}" object syntax is not valid KQL here, so the parser drops it into a SkippedTokens region.
-        // The secret is an unquoted bareword (an identifier, not a literal) inside that region and must still be
-        // redacted, since in an unparsable region a bareword cannot be told apart from a value.
+        // The secret is an unquoted bareword (an identifier, not a literal) inside that region and must not be
+        // emitted, since in an unparsable region a bareword cannot be told apart from a value.
         var query = $"print x = {{k:{secret}}}";
+
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+
+        if (info.Sanitized is not null)
+        {
+            Assert.DoesNotContain(secret, info.Sanitized);
+        }
+    }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    [InlineData("\ndeclare query_parameters(p:long)")]
+    [InlineData("\n//")]
+    [InlineData("\n#")]
+    public static void Process_Literal_After_Line_Break_In_Literal_Is_Sanitized_Or_Omitted(string lineBreak)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // A string literal ends at a line break, so the quote written to close the first literal opens one
+        // instead, and the secret is parsed as a name, a comment or a directive rather than as a literal.
+        var query = $"StormEvents | where Note has 'first{lineBreak}second' and State == '{secret}' | take 10";
 
         var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
 

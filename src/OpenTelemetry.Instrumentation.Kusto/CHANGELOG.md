@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* The query text is no longer recorded for queries with syntax errors when
+  `RecordQueryText` is enabled.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 0.1.0-alpha.10
 
 Released 2026-Nov-13
