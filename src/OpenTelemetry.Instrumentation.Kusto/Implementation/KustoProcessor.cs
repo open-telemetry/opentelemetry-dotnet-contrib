@@ -276,6 +276,19 @@ internal static class KustoProcessor
             return false;
         }
 
+        private static int GetCloseBracketStart(SyntaxNode node, int index, int defaultValue)
+        {
+            for (var i = index + 1; i < node.ChildCount; i++)
+            {
+                if (node.GetChild(i) is SyntaxToken { Kind: SyntaxKind.CloseBracketToken } close)
+                {
+                    return close.TextStart;
+                }
+            }
+
+            return defaultValue;
+        }
+
         private void VisitChildren(SyntaxNode node)
         {
             if (node != null)
@@ -295,10 +308,17 @@ internal static class KustoProcessor
                             // rows), not a query. It runs to the end of the text, but the lexer ends the data token at
                             // a comment marker (such as the "//" in a URL) and turns the rest into trivia, which no
                             // token holds. Redact everything after the "<|" rather than only the data token.
-                            this.RedactRawText(token.TextStart + token.Width);
+                            this.RedactRawText(token.TextStart + token.Width, this.text.Length, " ?");
+                        }
+                        else if (token.Kind == SyntaxKind.OpenBracketToken && !HasChildNodeAfter(node, i))
+                        {
+                            // The same applies to raw inline data in brackets, which ends at the closing bracket. A
+                            // comment inside the brackets is trivia of the closing bracket, so it is not in the data
+                            // token either.
+                            this.RedactRawText(token.TextStart + token.Width, GetCloseBracketStart(node, i, this.text.Length), "?");
                         }
                         else if ((token.Kind == SyntaxKind.InputTextToken || LiteralTokenKinds.Contains(token.Kind))
-                            && token.TextStart >= this.redactedUntil)
+                            && token.TextStart + token.Width > this.redactedUntil)
                         {
                             // Raw inline data is a single token, not a parsed expression, so the literal visitors
                             // never see it. Redact the whole payload. The same applies to a literal token a node
@@ -311,15 +331,10 @@ internal static class KustoProcessor
             }
         }
 
-        private void RedactRawText(int start)
+        private void RedactRawText(int start, int end, string placeholder)
         {
-            if (start >= this.text.Length || this.text.Substring(start).Trim().Length == 0)
-            {
-                return;
-            }
-
-            this.edits.Add(TextEdit.Replacement(start, this.text.Length - start, " ?"));
-            this.redactedUntil = this.text.Length;
+            this.edits.Add(TextEdit.Replacement(start, end - start, placeholder));
+            this.redactedUntil = end;
         }
 
         private void RedactSkippedTokens(SyntaxNode node)

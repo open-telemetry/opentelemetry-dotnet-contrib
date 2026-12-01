@@ -146,12 +146,22 @@ public static class KustoProcessorTests
         // The lexer ends the raw data at a comment marker, and the rest of the data becomes trivia.
         var query = $".ingest inline into table T <| {string.Format(CultureInfo.InvariantCulture, data, secret)}";
 
-        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+        AssertNotEmitted(query, secret);
+    }
 
-        if (info.Sanitized is not null)
-        {
-            Assert.DoesNotContain(secret, info.Sanitized);
-        }
+    [Theory]
+    [InlineData("1,https://host/p,{0}\n")]
+    [InlineData("//{0}\n")]
+    [InlineData("\n//{0}\n1,2\n")]
+    [InlineData("1,2//{0}\n3,4//{0}\n")]
+    public static void Process_Bracketed_Inline_Data_Island_With_Comment_Marker_Is_Sanitized_Or_Omitted(string data)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // The comment is trivia of the closing bracket, which is outside the raw data token.
+        var query = $".ingest inline into table T [{string.Format(CultureInfo.InvariantCulture, data, secret)}]";
+
+        AssertNotEmitted(query, secret);
     }
 
     [Property(MaxTest = MaxTest)]
@@ -283,6 +293,16 @@ public static class KustoProcessorTests
         var secret = "secret_\uD83D\uDE00_" + Alphanumeric(input.Get);
         var query = $"StormEvents | where State == \"{secret}\"";
 
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+
+        if (info.Sanitized is not null)
+        {
+            Assert.DoesNotContain(secret, info.Sanitized);
+        }
+    }
+
+    private static void AssertNotEmitted(string query, string secret)
+    {
         var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
 
         if (info.Sanitized is not null)

@@ -202,6 +202,50 @@ public class KustoQueryParserTests
             ".ingest",
             ".ingest inline into table T <| ?"
         },
+        {
+            ".ingest inline into table T [1,https://host/p,SECRETDATA\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T [//SECRETDATA\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T [\n//SECRETDATA\n1,2\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+
+        // Empty data is replaced too, so that the output does not depend on whether there is any data.
+        {
+            ".ingest inline into table T <|",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T []",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T <| ",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T [ ]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+
+        // A control command that takes a query after the "<|" keeps the structure of the query.
+        {
+            ".set-or-append T <| Orders | where State == 'SECRET'",
+            ".set-or-append",
+            ".set-or-append T <| Orders | where State == ?"
+        },
 
         // A literal token held directly by a command node (not wrapped in a literal expression) must be
         // redacted too.
