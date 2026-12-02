@@ -373,7 +373,7 @@ jobs:
           NUGET_API_KEY: ${{ secrets.MYGET_TOKEN }}
           SOURCE: https://www.myget.org/F/opentelemetry/api/v3/index.json
         if: env.MYGET_TOKEN_EXISTS == 'true' # Skip MyGet publish if run on a fork without the secret
-        run: dotnet nuget push *.nupkg --skip-duplicate --source ${env:SOURCE}
+        run: dotnet nuget push *.nupkg --skip-duplicate --source ${env:SOURCE} # zizmor: ignore[use-trusted-publishing] MyGet requires an API key
 
   publish-nuget:
     name: Publish to NuGet
