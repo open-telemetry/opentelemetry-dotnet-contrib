@@ -22,6 +22,7 @@
   ([#5916](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5916))
 
 * Non-finite floating-point attribute values are serialized as JSON `null`.
+  ([#6146](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6146))
 
 ## 1.20.1
 
