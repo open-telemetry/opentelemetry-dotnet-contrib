@@ -43,11 +43,9 @@ public class TelemetryEndpointBehaviorTests
             contractName: "Service",
             contractNamespace: "http://opentelemetry.io/");
 
-        endpointDispatcher.DispatchRuntime.Operations.Add(
-            new DispatchOperation(
-                endpointDispatcher.DispatchRuntime,
-                name: "NullActionOperation",
-                action: null));
+        var runtime = endpointDispatcher.DispatchRuntime;
+        var operation = new DispatchOperation(runtime, name: "NullActionOperation", action: null);
+        runtime.Operations.Add(operation);
 
         // Act
         var exception = Record.Exception(() => TelemetryEndpointBehavior.ApplyDispatchBehaviorToEndpoint(endpointDispatcher));
@@ -55,7 +53,9 @@ public class TelemetryEndpointBehaviorTests
 
         // Assert
         Assert.Null(exception);
-        Assert.Single(endpointDispatcher.DispatchRuntime.MessageInspectors);
+        var inspector = Assert.Single(runtime.MessageInspectors);
+        Assert.Same(inspector, Assert.Single(operation.CallContextInitializers));
+        Assert.Same(inspector, Assert.Single(runtime.UnhandledDispatchOperation.CallContextInitializers));
     }
 #endif
 
