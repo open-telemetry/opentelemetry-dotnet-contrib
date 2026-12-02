@@ -164,6 +164,7 @@ public class TestAWSClientInstrumentation : IDisposable
             {
                 TableName = "SampleProduct",
                 AttributesToGet = ["Id", "Name"],
+                Limit = 1,
             };
 
             try
@@ -189,6 +190,7 @@ public class TestAWSClientInstrumentation : IDisposable
         this.ValidateDynamoActivityTags(awssdk_activity);
 
         Assert.Equal(requestId, Utils.GetTagValue(awssdk_activity, "aws.request_id"));
+        Assert.Equal(1L, Utils.GetTagValue(awssdk_activity, "aws.dynamodb.limit"));
         Assert.Equal(ActivityStatusCode.Error, awssdk_activity.Status);
         Assert.Null(awssdk_activity.StatusDescription);
         Assert.Equal(typeof(AmazonServiceException).FullName, Utils.GetTagValue(awssdk_activity, "error.type"));
