@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.21.0-beta.2
+
+Released 2026-Dec-02
+
 * Isolated WCF server activities and baggage to their request execution contexts.
   ([#6142](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6142))
 
