@@ -29,7 +29,6 @@
   ([#6102](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6102))
 
 * **Breaking Change**: Message events no longer have `message.compressed_size`.
-  Its value was the size before compression.
   ([#6102](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6102))
 
 ## 1.0.0-beta.20

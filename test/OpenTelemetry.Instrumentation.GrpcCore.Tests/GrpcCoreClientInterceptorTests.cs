@@ -357,6 +357,8 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     /// <param name="expectedServerPort">The expected server port, if any.</param>
     [Theory]
     [InlineData("example.com:80", "example.com", 80)]
+    [InlineData("example.com:443", "example.com", 443)]
+    [InlineData("example.com:8080", "example.com", 8080)]
     [InlineData("example.com", "example.com", null)]
     [InlineData("[2001:db8::1]:50051", "2001:db8::1", 50051)]
     public void BlockingUnaryCallSetsServerAttributesFromHost(string host, string expectedServerAddress, int? expectedServerPort)
