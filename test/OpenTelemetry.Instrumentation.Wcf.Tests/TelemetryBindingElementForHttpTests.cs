@@ -114,8 +114,10 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         using var scope = SemanticConventionScope.Get(emitOldAttributes, emitNewAttributes);
 
         List<Activity> stoppedActivities = [];
+        var sampler = new WcfTestSampler();
 
         var builder = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(sampler)
             .AddInMemoryExporter(stoppedActivities);
 
         if (instrument)
@@ -205,6 +207,14 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
                         emitOldAttributes,
                         emitNewAttributes);
 
+                    var outgoingRequestTags = Assert.IsType<KeyValuePair<string, object?>[]>(sampler.OutgoingRequestTags);
+                    WcfSamplerTestHelpers.AssertOutgoingRequestSamplingTags(
+                        emitOldAttributes,
+                        emitNewAttributes,
+                        outgoingRequestTags,
+                        this.serviceBaseUri,
+                        emptyOrNullAction);
+
                     if (emitNewAttributes && !emitOldAttributes && !enrich && DockerHelper.IsAvailable(DockerPlatform.Linux))
                     {
                         await WeaverTelemetryVerifier.VerifyAsync(
@@ -225,6 +235,23 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         else
         {
             Assert.Empty(stoppedActivities);
+        }
+    }
+
+    private sealed class WcfTestSampler : Sampler
+    {
+        public KeyValuePair<string, object?>[]? OutgoingRequestTags { get; private set; }
+
+        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
+        {
+            if (samplingParameters.Name == WcfInstrumentationActivitySource.OutgoingRequestActivityName)
+            {
+                this.OutgoingRequestTags = samplingParameters.Tags?
+                    .Select(tag => new KeyValuePair<string, object?>(tag.Key, tag.Value))
+                    .ToArray();
+            }
+
+            return new SamplingResult(SamplingDecision.RecordAndSample);
         }
     }
 
