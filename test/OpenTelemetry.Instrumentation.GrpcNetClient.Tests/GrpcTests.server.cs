@@ -11,6 +11,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Grpc.Services.Tests;
+using OpenTelemetry.Instrumentation.Grpc.Tests.GrpcTestHelpers;
 using OpenTelemetry.Instrumentation.GrpcNetClient.Implementation;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
@@ -243,6 +244,50 @@ public partial class GrpcTests : IAsyncLifetime
         Assert.Equal("greet.SecondGreeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
         Assert.Equal("UNIMPLEMENTED", activity.GetTagValue(SemanticConventions.AttributeRpcStatusCode));
         Assert.Contains("{unimplementedMethod", activity.GetTagValue(SemanticConventions.AttributeHttpRoute) as string);
+    }
+
+    [Fact]
+    public async Task GrpcAspNetCoreInstrumentationAddsOtherRpcMethodForUnimplementedServiceWithPathBase()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = "true",
+            })
+            .Build();
+
+        var exportedItems = new List<Activity>();
+        using var tracerProviderBuilder = Sdk.CreateTracerProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        await using var pathBaseServer = new GrpcServer<GreeterService>("/grpc");
+        await pathBaseServer.StartAsync();
+
+        // UsePathBase restores Request.Path before the server span stops.
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler());
+        var handler = TestHttpMessageHandler.Create((request, cancellationToken) =>
+        {
+            request.RequestUri = new Uri(pathBaseServer.Address, "/grpc" + request.RequestUri!.AbsolutePath);
+            return invoker.SendAsync(request, cancellationToken);
+        });
+
+        using var channel = GrpcChannel.ForAddress(pathBaseServer.Address, new GrpcChannelOptions { HttpHandler = handler });
+        var client = new SecondGreeter.SecondGreeterClient(channel);
+        var exception = Assert.Throws<RpcException>(() => client.SayHello(new HelloRequest(), cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Equal(global::Grpc.Core.StatusCode.Unimplemented, exception.StatusCode);
+
+        WaitForExporterToReceiveItems(exportedItems, 1);
+
+        var activity = Assert.Single(exportedItems);
+
+        Assert.Equal(ActivityKind.Server, activity.Kind);
+        Assert.Equal("grpc", activity.DisplayName);
+        Assert.Equal("_OTHER", activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
+        Assert.Equal("greet.SecondGreeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
     }
 
     private static void WaitForExporterToReceiveItems(List<Activity> itemsReceived, int itemCount)

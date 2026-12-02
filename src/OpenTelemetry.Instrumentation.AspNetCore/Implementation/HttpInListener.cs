@@ -427,11 +427,16 @@ internal class HttpInListener : ListenerHandler
                     activity.SetTag(SemanticConventions.AttributeHttpResponseStatusCode, TelemetryHelper.GetBoxedStatusCode(response.StatusCode));
                 }
 
+                // UsePathBase and Map restore their prefix to Request.Path, so keep the two route segments.
+                var path = context.Request.Path.Value ?? string.Empty;
+                var methodSeparator = path.AsSpan().TrimEnd('/').LastIndexOf('/');
+                var serviceStart = path.AsSpan(0, Math.Max(methodSeparator, 0)).LastIndexOf('/') + 1;
+
                 activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
                 activity.SetTag(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther);
                 activity.SetTag(
                     SemanticConventions.AttributeRpcMethodOriginal,
-                    GrpcTagHelper.RemoveLeadingSlash(context.Request.Path.Value ?? string.Empty));
+                    GrpcTagHelper.RemoveLeadingSlash(path[serviceStart..]));
                 AddGrpcAttributes(activity, context, grpcStatusCode, validStatusCode: true);
             }
 #endif

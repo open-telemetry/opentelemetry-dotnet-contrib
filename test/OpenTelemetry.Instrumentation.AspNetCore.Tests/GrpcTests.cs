@@ -84,6 +84,8 @@ public class GrpcTests
     [InlineData("/com.myservice.EchoService/unknownMethod", "unknownMethod", "com.myservice.EchoService/unknownMethod")]
     [InlineData("/missing.Service/Method", "Method", "missing.Service/Method")]
     [InlineData("/com.myservice.EchoService/unknownMethod/", "unknownMethod", "com.myservice.EchoService/unknownMethod/")]
+    [InlineData("/grpc/package.Service/Missing", "Missing", "package.Service/Missing")]
+    [InlineData("/a/b/package.Service/Missing/", "Missing", "package.Service/Missing/")]
     public void OnStopActivityAddsGrpcAttributesForUnimplementedMethod(string path, string unimplementedMethod, string expectedRpcMethodOriginal)
     {
         // Arrange

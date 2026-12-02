@@ -14,7 +14,13 @@ namespace OpenTelemetry.Instrumentation.Grpc.Tests;
 internal sealed class GrpcServer<TService> : IAsyncDisposable
     where TService : class
 {
+    private readonly string? pathBase;
     private IHost? host;
+
+    public GrpcServer(string? pathBase = null)
+    {
+        this.pathBase = pathBase;
+    }
 
     public Uri Address
     {
@@ -89,7 +95,7 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
                 // Setup a HTTP/2 endpoint without TLS
                 webBuilder
                     .ConfigureKestrel(options => options.ListenLocalhost(port, o => o.Protocols = HttpProtocols.Http2))
-                    .UseStartup<Startup>();
+                    .UseStartup(_ => new Startup(this.pathBase));
             });
 
         return hostBuilder.Build();
@@ -97,10 +103,22 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
 
     private class Startup
     {
+        private readonly string? pathBase;
+
+        public Startup(string? pathBase)
+        {
+            this.pathBase = pathBase;
+        }
+
         public void ConfigureServices(IServiceCollection services) => services.AddGrpc();
 
         public void Configure(IApplicationBuilder app)
         {
+            if (this.pathBase != null)
+            {
+                app.UsePathBase(this.pathBase);
+            }
+
             app.UseRouting();
 
             app.UseEndpoints(endpoints =>
