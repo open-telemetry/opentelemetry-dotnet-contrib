@@ -23,7 +23,7 @@
     of the storage directory are now created one at a time, once the directory
     above has passed the checks, instead of before the directory they are
     created in is checked.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
 
 ## 1.2.0
 
