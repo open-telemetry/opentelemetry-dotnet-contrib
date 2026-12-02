@@ -71,7 +71,7 @@ on:
     - opened
     - edited
 
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] Permissions are checked
     types:
     - created
 
@@ -121,7 +121,7 @@ jobs:
 
     steps:
     - name: Generate GitHub App token
-      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      uses: actions/create-github-app-token@v3.4.0
       id: otelbot-token
       with:
         client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -130,7 +130,7 @@ jobs:
         permission-pull-requests: write
 
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: true # zizmor: ignore[artipacked] Needed to push commits
         show-progress: false
@@ -175,7 +175,7 @@ jobs:
 
     steps:
     - name: Generate GitHub App token
-      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      uses: actions/create-github-app-token@v3.4.0
       id: otelbot-token
       with:
         client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -184,7 +184,7 @@ jobs:
         permission-pull-requests: write
 
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: true # zizmor: ignore[artipacked] Needed to push commits
         show-progress: false
@@ -222,7 +222,7 @@ jobs:
 
     steps:
     - name: Generate GitHub App token
-      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      uses: actions/create-github-app-token@v3.4.0
       id: otelbot-token
       with:
         client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -231,7 +231,7 @@ jobs:
         permission-pull-requests: write
 
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         # Note: By default GitHub only fetches 1 commit which fails the git tag operation below
         fetch-depth: 0
@@ -276,7 +276,7 @@ jobs:
 
     steps:
     - name: Generate GitHub App token
-      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      uses: actions/create-github-app-token@v3.4.0
       id: otelbot-token
       with:
         client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -285,7 +285,7 @@ jobs:
         permission-pull-requests: write
 
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         # Note: By default GitHub only fetches 1 commit which fails the git tag operation below
         fetch-depth: 0
@@ -335,7 +335,7 @@ jobs:
 
     steps:
     - name: Generate GitHub App token
-      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      uses: actions/create-github-app-token@v3.4.0
       id: otelbot-token
       with:
         client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -345,7 +345,7 @@ jobs:
         permission-pull-requests: write
 
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       with:
         persist-credentials: true # zizmor: ignore[artipacked] Needed to push commits
         show-progress: false

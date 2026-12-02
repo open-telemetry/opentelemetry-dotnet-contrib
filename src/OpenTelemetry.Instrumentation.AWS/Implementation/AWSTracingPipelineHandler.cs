@@ -64,7 +64,7 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
         "IL2080",
         Justification = "The reflected properties were already used by the AWS SDK's marshallers so the properties could not have been trimmed.")]
 #endif
-    private static PropertyInfo? GetCachedProperty(Type type, string propertyName)
+    internal static PropertyInfo? GetCachedProperty(Type type, string propertyName)
         => PropertyCache.GetOrAdd((type, propertyName), static key => key.Type.GetProperty(key.PropertyName));
 
     private static void AddPropagationDataToRequest(Activity? activity, IRequestContext requestContext)
@@ -157,6 +157,23 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
                 }
             }
         }
+
+        if (AWSServiceType.IsDynamoDbService(service))
+        {
+            DynamoDbAttributeHelper.AddAttributes(
+                activity,
+                AWSServiceHelper.DynamoDbResponseParameterMap,
+                AWSServiceHelper.GetAWSOperationName(executionContext.RequestContext),
+                responseContext.Response,
+                this.awsServiceHelper.ParameterAttributeMap);
+        }
+
+        // The number of messages received is only known once the response has been received.
+        // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/sqs.md#receive-span
+        if (responseContext.Response is Amazon.SQS.Model.ReceiveMessageResponse receiveMessageResponse)
+        {
+            this.awsSemanticConventions.TagBuilder.SetTagAttributeMessagingBatchMessageCount(activity, receiveMessageResponse.Messages?.Count ?? 0);
+        }
     }
 
 #if NET
@@ -246,6 +263,12 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
         if (AWSServiceType.IsDynamoDbService(service))
         {
             this.awsSemanticConventions.TagBuilder.SetTagAttributeDbSystemToDynamoDb(activity);
+            DynamoDbAttributeHelper.AddAttributes(
+                activity,
+                AWSServiceHelper.DynamoDbRequestParameterMap,
+                AWSServiceHelper.GetAWSOperationName(requestContext),
+                requestContext.OriginalRequest,
+                this.awsServiceHelper.ParameterAttributeMap);
         }
         else if (AWSServiceType.IsBedrockRuntimeService(service))
         {
@@ -274,6 +297,11 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
                 map.TryGetValue(operationName, out var operationType))
             {
                 this.awsSemanticConventions.TagBuilder.SetTagAttributeMessagingOperationType(activity, operationType);
+            }
+
+            if (requestContext.OriginalRequest is Amazon.SimpleNotificationService.Model.PublishBatchRequest { PublishBatchRequestEntries: { } entries })
+            {
+                this.awsSemanticConventions.TagBuilder.SetTagAttributeMessagingBatchMessageCount(activity, entries.Count);
             }
         }
         else if (AWSServiceType.IsSqsService(service))
@@ -305,6 +333,11 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
             {
                 this.awsSemanticConventions.TagBuilder.SetTagAttributeMessagingOperationType(activity, operationType);
             }
+
+            if (requestContext.OriginalRequest is Amazon.SQS.Model.SendMessageBatchRequest { Entries: { } entries })
+            {
+                this.awsSemanticConventions.TagBuilder.SetTagAttributeMessagingBatchMessageCount(activity, entries.Count);
+            }
         }
 
         var region = requestContext.ClientConfig?.RegionEndpoint?.SystemName;
@@ -326,7 +359,11 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
             lastItem = null;
             var result = false;
 
+#if NET11_0_OR_GREATER
+            var index = value.LastIndexOf(delimiter, StringComparison.Ordinal);
+#else
             var index = value.LastIndexOf(delimiter);
+#endif
 
             if (index > -1 && index < value.Length - 1)
             {

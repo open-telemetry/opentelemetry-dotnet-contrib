@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+* Updated Semantic Conventions version to `1.45.0`.
+  ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
+
+* Fixed the span name that samplers see. Spans now start with `{rpc.method}`
+  when the fully qualified method name is available. When it is unavailable,
+  spans start with `dotnet.remoting` and carry `rpc.system.name`.
+  ([#6104](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6104))
+
+* Fixed spans that omit `server.port` when the URI uses the default port of its
+  scheme (`80` for `http` and `443` for `https`).
+  ([#6104](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6104))
+
+* Fixed an outer span that stops early when a sampler drops or a filter
+  rejects a nested synchronous call.
+  ([#6104](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6104))
+
+## 0.1.0-alpha.8
+
+Released 2026-Nov-11
+
+* **Breaking Change** Dropped support for `net8.0` and `net9.0`.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
+
+* Add support for .NET 11.0.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
+
+* Updated OpenTelemetry core component version(s) to `1.21.0`.
+  ([#5969](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5969))
+
 ## 0.1.0-alpha.7
 
 Released 2026-Oct-21

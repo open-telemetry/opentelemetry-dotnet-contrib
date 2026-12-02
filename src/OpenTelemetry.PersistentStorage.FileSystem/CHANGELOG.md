@@ -3,6 +3,33 @@
 ## Unreleased
 
 * Hardened `FileBlobProvider`.
+  * **Breaking:** When running on .NET on non-Windows platforms, a directory in
+    the path of the storage directory which is writable by its group or by
+    other users is no longer accepted even if it has the sticky bit set (such
+    as `/tmp`), and a directory or symbolic link whose owner cannot be
+    determined is no longer accepted. Use a directory which only the
+    application's user can write to, or disable the checks by using the
+    `FileBlobProvider(string path, bool checkPermissions)` constructor with
+    `checkPermissions` set to `false`.
+  * When running on .NET on non-Windows platforms, the storage directory and
+    any directory in its path that does not exist are now created accessible
+    to the current user only, instead of the missing parent directories being
+    created with the default permissions. This could also cause creating the
+    `FileBlobProvider` to fail when the umask of the process left them
+    writable by other users. Directories that already exist are not changed,
+    so those created by earlier versions need their permissions restricted
+    manually.
+  * When running on .NET on non-Windows platforms, the directories in the path
+    of the storage directory are now created one at a time, once the directory
+    above has passed the checks, instead of before the directory they are
+    created in is checked.
+  ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
+
+## 1.2.0
+
+Released 2026-Nov-11
+
+* Hardened `FileBlobProvider`.
   * **Breaking:** When running on .NET on non-Windows platforms, creating a
     `FileBlobProvider` now throws an `UnauthorizedAccessException` if its
     storage directory could be changed by another user. The directory must be
@@ -27,6 +54,12 @@
     `FileBlob` is now rejected, instead of replacing its existing content with
     content that cannot be read.
   ([#5949](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5949))
+
+* **Breaking Change** Dropped support for `net8.0` and `net9.0`.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
+
+* Add support for .NET 11.0.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
 
 ## 1.1.3
 

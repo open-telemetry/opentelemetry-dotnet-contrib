@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+* **Breaking Change**: Update Semantic Conventions for RPC/gRPC to version
+  [1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/README.md).
+  When the experimental gRPC support is on, the `rpc.response.status_code`
+  attribute is renamed to `rpc.status_code`.
+  ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
+
+## 1.21.0
+
+Released 2026-Nov-11
+
+* **Breaking Change** Dropped support for `net8.0` and `net9.0`.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
+
+* Add support for .NET 11.0.
+  ([#3867](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/3867))
+
+* Updated OpenTelemetry core component version(s) to `1.21.0`.
+  ([#5969](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5969))
+
 ## 1.20.2
 
 Released 2026-Nov-06
