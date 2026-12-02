@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #if NETFRAMEWORK
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
@@ -744,6 +745,77 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
             WcfInstrumentationActivitySource.Options = null;
             client.Abort();
             host.Abort();
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentHostedOperationsKeepTheirOwnActivityAndBaggage()
+    {
+        var bothStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOperations = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observations = new ConcurrentBag<(
+            Activity? Started,
+            Activity? Resumed,
+            Baggage InitialBaggage,
+            Baggage OperationBaggage,
+            Baggage ResumedBaggage)>();
+        var started = 0;
+        var service = Assert.IsType<Service>(this.serviceHost.SingletonInstance);
+        service.OnExecuteAsync = async () =>
+        {
+            var activity = Activity.Current;
+            var initialBaggage = Baggage.Current;
+            var baggage = initialBaggage.SetBaggage("operation", Guid.NewGuid().ToString("N"));
+            Baggage.Current = baggage;
+
+            if (Interlocked.Increment(ref started) == 2)
+            {
+                bothStarted.SetResult(true);
+            }
+
+            await releaseOperations.Task.ConfigureAwait(false);
+            await Task.Yield();
+            observations.Add((activity, Activity.Current, initialBaggage, baggage, Baggage.Current));
+        };
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddWcfInstrumentation()
+            .Build();
+
+        var address = new EndpointAddress(new Uri(this.serviceBaseUri, "/Service"));
+        var binding = new NetTcpBinding { SendTimeout = TimeSpan.FromSeconds(10) };
+        var firstClient = new ServiceClient(binding, address);
+        var secondClient = new ServiceClient(binding, address);
+        try
+        {
+            var calls = Task.WhenAll(
+                firstClient.ExecuteAsync(new ServiceRequest(payload: "first")),
+                secondClient.ExecuteAsync(new ServiceRequest(payload: "second")));
+
+            var timeout = Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Same(bothStarted.Task, await Task.WhenAny(bothStarted.Task, calls, timeout));
+            releaseOperations.SetResult(true);
+            await calls;
+
+            Assert.Equal(2, observations.Count);
+            var traceIds = new HashSet<ActivityTraceId>();
+            foreach (var observation in observations)
+            {
+                Assert.NotNull(observation.Started);
+                Assert.Equal(ActivityKind.Server, observation.Started.Kind);
+                Assert.Same(observation.Started, observation.Resumed);
+                Assert.Equal(0, observation.InitialBaggage.Count);
+                Assert.Equal(observation.OperationBaggage, observation.ResumedBaggage);
+                Assert.True(traceIds.Add(observation.Started.TraceId));
+            }
+        }
+        finally
+        {
+            releaseOperations.TrySetResult(true);
+            firstClient.Abort();
+            secondClient.Abort();
+            service.OnExecuteAsync = null;
+            WcfInstrumentationActivitySource.Options = null;
         }
     }
 }
