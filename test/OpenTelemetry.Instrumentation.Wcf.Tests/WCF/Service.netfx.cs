@@ -14,6 +14,8 @@ namespace OpenTelemetry.Instrumentation.Wcf.Tests;
     Name = "Service")]
 public class Service : IServiceContract
 {
+    internal Func<Task>? OnExecuteAsync { get; set; }
+
     public Task ErrorAsync()
     {
         throw new Exception();
@@ -24,11 +26,14 @@ public class Service : IServiceContract
         throw new Exception();
     }
 
-    public Task<ServiceResponse> ExecuteAsync(ServiceRequest request)
+    public async Task<ServiceResponse> ExecuteAsync(ServiceRequest request)
     {
-        return Task.FromResult(
-            new ServiceResponse(
-                payload: $"RSP: {request.Payload}"));
+        if (this.OnExecuteAsync is { } onExecuteAsync)
+        {
+            await onExecuteAsync().ConfigureAwait(false);
+        }
+
+        return new ServiceResponse(payload: $"RSP: {request.Payload}");
     }
 
     public ServiceResponse ExecuteSynchronous(ServiceRequest request)
