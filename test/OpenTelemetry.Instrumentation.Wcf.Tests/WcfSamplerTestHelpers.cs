@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using OpenTelemetry.Trace;
+
 namespace OpenTelemetry.Instrumentation.Wcf.Tests;
 
 internal static class WcfSamplerTestHelpers

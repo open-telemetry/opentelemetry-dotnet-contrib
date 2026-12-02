@@ -238,23 +238,6 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         }
     }
 
-    private sealed class WcfTestSampler : Sampler
-    {
-        public KeyValuePair<string, object?>[]? OutgoingRequestTags { get; private set; }
-
-        public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
-        {
-            if (samplingParameters.Name == WcfInstrumentationActivitySource.OutgoingRequestActivityName)
-            {
-                this.OutgoingRequestTags = samplingParameters.Tags?
-                    .Select(tag => new KeyValuePair<string, object?>(tag.Key, tag.Value))
-                    .ToArray();
-            }
-
-            return new SamplingResult(SamplingDecision.RecordAndSample);
-        }
-    }
-
     [Fact]
     public async Task ActivitiesHaveCorrectParentTest()
     {
