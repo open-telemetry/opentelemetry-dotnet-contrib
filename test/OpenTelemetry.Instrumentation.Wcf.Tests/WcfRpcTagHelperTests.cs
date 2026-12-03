@@ -8,51 +8,22 @@ namespace OpenTelemetry.Instrumentation.Wcf.Tests;
 public class WcfRpcTagHelperTests
 {
     [Theory]
-    [InlineData(false, false, false, 0)]
-    [InlineData(true, false, false, 3)]
-    [InlineData(false, true, false, 2)]
-    [InlineData(true, true, false, 4)]
-    [InlineData(false, false, true, 2)]
-    [InlineData(true, false, true, 7)]
-    [InlineData(false, true, true, 8)]
-    [InlineData(true, true, true, 12)]
-    public void GetClientTagCountReturnsExpectedCount(
-        bool emitOldRpcAttributes,
-        bool emitNewRpcAttributes,
-        bool hasRemoteAddress,
-        int expectedCount)
+    [InlineData(false, false, 0)]
+    [InlineData(true, false, 3)]
+    [InlineData(false, true, 2)]
+    [InlineData(true, true, 4)]
+    public void AddRpcTagsAddsExpectedTags(bool emitOld, bool emitNew, int expectedCount)
     {
         var options = new WcfInstrumentationOptions
         {
-            EmitOldRpcAttributes = emitOldRpcAttributes,
-            EmitNewRpcAttributes = emitNewRpcAttributes,
+            EmitOldRpcAttributes = emitOld,
+            EmitNewRpcAttributes = emitNew,
         };
+        var tags = new List<KeyValuePair<string, object?>>();
 
-        Assert.Equal(expectedCount, WcfRpcTagHelper.GetClientTagCount(options, hasRemoteAddress));
-    }
+        WcfRpcTagHelper.AddRpcTags(tags, options, new ActionMetadata("Example.Contract", "ExampleOperation"));
 
-    [Theory]
-    [InlineData(false, false, false, 0)]
-    [InlineData(true, false, false, 3)]
-    [InlineData(false, true, false, 4)]
-    [InlineData(true, true, false, 6)]
-    [InlineData(false, false, true, 2)]
-    [InlineData(true, false, true, 7)]
-    [InlineData(false, true, true, 8)]
-    [InlineData(true, true, true, 12)]
-    public void GetServerTagCountReturnsExpectedCount(
-        bool emitOldRpcAttributes,
-        bool emitNewRpcAttributes,
-        bool hasLocalAddress,
-        int expectedCount)
-    {
-        var options = new WcfInstrumentationOptions
-        {
-            EmitOldRpcAttributes = emitOldRpcAttributes,
-            EmitNewRpcAttributes = emitNewRpcAttributes,
-        };
-
-        Assert.Equal(expectedCount, WcfRpcTagHelper.GetServerTagCount(options, hasLocalAddress));
+        Assert.Equal(expectedCount, tags.Count);
     }
 
     [Fact]

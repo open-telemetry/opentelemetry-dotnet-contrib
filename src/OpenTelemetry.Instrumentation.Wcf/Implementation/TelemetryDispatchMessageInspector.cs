@@ -215,8 +215,7 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
         IClientChannel channel)
     {
         var localAddressUri = channel.LocalAddress?.Uri;
-        var count = WcfRpcTagHelper.GetServerTagCount(options, hasLocalAddress: localAddressUri != null);
-        var tags = new List<KeyValuePair<string, object?>>(count);
+        var tags = new List<KeyValuePair<string, object?>>(WcfRpcTagHelper.DefaultTagCapacity);
         WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
 
         if (localAddressUri != null)

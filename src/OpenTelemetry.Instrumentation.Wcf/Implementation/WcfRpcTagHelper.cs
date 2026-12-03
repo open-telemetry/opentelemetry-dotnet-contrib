@@ -7,76 +7,9 @@ namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
 
 internal static class WcfRpcTagHelper
 {
-    public static int GetClientTagCount(WcfInstrumentationOptions? options, bool hasRemoteAddress)
-    {
-        var tagCount = GetRpcTagCount(options);
-        if (hasRemoteAddress)
-        {
-            tagCount += 2;
-
-            if (options?.EmitOldRpcAttributes is true)
-            {
-                tagCount += 2;
-            }
-
-            if (options?.EmitNewRpcAttributes is true)
-            {
-                // Includes network.peer.* when the target host is an IP literal.
-                tagCount += 4;
-            }
-        }
-
-        return tagCount;
-    }
-
-    public static int GetServerTagCount(WcfInstrumentationOptions options, bool hasLocalAddress)
-    {
-        var tagCount = GetRpcTagCount(options);
-        if (hasLocalAddress)
-        {
-            tagCount += 2;
-
-            if (options.EmitOldRpcAttributes)
-            {
-                tagCount += 2;
-            }
-
-            if (options.EmitNewRpcAttributes)
-            {
-                tagCount += 2;
-            }
-        }
-
-        if (options.EmitNewRpcAttributes)
-        {
-            // network.peer.* is added when the transport exposes the remote endpoint.
-            tagCount += 2;
-        }
-
-        return tagCount;
-    }
-
-    public static int GetRpcTagCount(WcfInstrumentationOptions? options)
-    {
-        var tagCount = 0;
-
-        if (options?.EmitOldRpcAttributes is true)
-        {
-            tagCount += 2;
-
-            if (options.EmitNewRpcAttributes is not true)
-            {
-                tagCount++;
-            }
-        }
-
-        if (options?.EmitNewRpcAttributes is true)
-        {
-            tagCount += 2;
-        }
-
-        return tagCount;
-    }
+    // Upper bound of tags emitted per span today (rpc + network/server attributes).
+    // A slight over-allocation is cheaper than computing the exact count.
+    public const int DefaultTagCapacity = 12;
 
     public static void AddRpcTags(
         List<KeyValuePair<string, object?>> tags,

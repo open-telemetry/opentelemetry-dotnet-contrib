@@ -173,8 +173,7 @@ internal static class ClientChannelInstrumentation
         ActionMetadata actionMetadata,
         Uri? remoteAddressUri)
     {
-        var count = WcfRpcTagHelper.GetClientTagCount(options, hasRemoteAddress: remoteAddressUri != null);
-        var tags = new List<KeyValuePair<string, object?>>(count);
+        var tags = new List<KeyValuePair<string, object?>>(WcfRpcTagHelper.DefaultTagCapacity);
         WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
 
         if (remoteAddressUri != null)
