@@ -35,8 +35,10 @@ internal class TraceRecordParser
     {
         var uri = ExtractValueBetween(message, "Uri=").ToString();
         _ = Uri.TryCreate(uri, UriKind.Absolute, out var parsed);
-        var database = ExtractValueBetween(message, "DatabaseName=");
         var queryText = ExtractQueryText(message, clientRequestId, requestBodyTraced);
+
+        // The query text, when it is returned, is the end of the message, so no other field is within it.
+        var database = ExtractDatabase(message.Slice(0, message.Length - queryText.Length));
 
         // The port is only recorded when it is not the default port for the scheme.
         var port = parsed is { IsDefaultPort: false } ? parsed.Port : (int?)null;
@@ -49,6 +51,19 @@ internal class TraceRecordParser
         var errorMessage = ExtractValueBetween(message, "ErrorMessage=", newlineOnly: true);
         var errorType = ExtractValueBetween(message, "Exception object created: ", newlineOnly: true);
         return new ParsedException(errorMessage, errorType);
+    }
+
+    private static ReadOnlySpan<char> ExtractDatabase(ReadOnlySpan<char> message)
+    {
+        const string Field = ", DatabaseName=";
+
+        // The URI is written unescaped ahead of the database name and can contain values supplied by callers of
+        // the application (e.g. the table and mapping names of a streaming ingestion), as can the fields written
+        // after it (e.g. ClientRequestId), so any of them could contain the text of the DatabaseName field.
+        // The client always writes the genuine field, so if there is more than one candidate it is ambiguous
+        // which one is genuine, so return nothing.
+        var remaining = message.SliceAfter(Field);
+        return remaining.Contains(Field, StringComparison.Ordinal) ? [] : ExtractValueBetween(message, Field);
     }
 
     private static ReadOnlySpan<char> ExtractQueryText(ReadOnlySpan<char> message, ReadOnlySpan<char> clientRequestId, bool requestBodyTraced)

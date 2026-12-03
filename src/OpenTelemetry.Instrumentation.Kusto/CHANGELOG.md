@@ -8,6 +8,11 @@
   recorded for it.
   ([#6143](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6143))
 
+* Fix `db.namespace` being taken from the wrong part of the request, such as the
+  mapping name of a streaming ingestion. It is no longer recorded if the
+  database name cannot be determined unambiguously.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 0.1.0-alpha.10
 
 Released 2026-Nov-13

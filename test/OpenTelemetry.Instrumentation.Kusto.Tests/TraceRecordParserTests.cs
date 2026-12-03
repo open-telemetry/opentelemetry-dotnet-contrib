@@ -76,6 +76,42 @@ public class TraceRecordParserTests
     }
 
     [Theory]
+    [InlineData("Events", "EventsCsv", "web;1", "", "Acme")]
+    [InlineData("Events", "DatabaseName=Contoso", "web;1", "", "Acme")]
+    [InlineData("DatabaseName=Contoso", "EventsCsv", "web;1", "", "Acme")]
+    [InlineData("Events", "x, DatabaseName=Contoso", "web;1", "", "")]
+    [InlineData("Events", "x, DatabaseName=Contoso, App=x", "web;1", "", "")]
+    [InlineData("x, DatabaseName=Contoso", "EventsCsv", "web;1", "", "")]
+    [InlineData("Events", "EventsCsv", "web;1, DatabaseName=Contoso", "", "")]
+    [InlineData("Events", "EventsCsv", "web;1", ", text=print s=', DatabaseName=Contoso'", "Acme")]
+    [InlineData("Events", "EventsCsv", "web;1", ", text=print s=', DatabaseName=Contoso, ClientRequestId=web;1'", "")]
+    public void ParseRequestStartDatabaseIsNotTakenFromOtherFields(string table, string mappingName, string clientRequestId, string suffix, string expectedDatabase)
+    {
+        // The URI is written unescaped ahead of the database name and the client request id after it. Both may
+        // hold values supplied by callers of the application (e.g. the table and mapping names of a streaming
+        // ingestion), so a "DatabaseName=" inside them must not be mistaken for the database name of the request.
+        var message = $"$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=http://localhost/v1/rest/ingest/Acme/{table}?streamFormat=csv&mappingName={mappingName}, DatabaseName=Acme, App=testhost, User=user, ClientVersion=Kusto.Dotnet.Client:{{14.2.4}}, ClientRequestId={clientRequestId}{suffix}";
+
+        var result = TraceRecordParser.ParseRequestStart(message, clientRequestId);
+
+        Assert.Equal("localhost", result.ServerAddress);
+        Assert.Equal(expectedDatabase, result.Database.ToString());
+    }
+
+    [Theory]
+    [InlineData("inner;2, text=print s=', DatabaseName=Contoso'", true, "TestDB")]
+    [InlineData("inner;2, text=print s=', DatabaseName=Contoso', text=b", true, "")]
+    [InlineData("inner;2, DatabaseName=Contoso", false, "")]
+    public void ParseRequestStartDatabaseWithUnknownClientRequestId(string suffix, bool requestBodyTraced, string expectedDatabase)
+    {
+        var message = $"$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=http://localhost/v1/rest/query, DatabaseName=TestDB, App=testhost, User=user, ClientVersion=Kusto.Dotnet.Client:{{14.2.4}}, ClientRequestId={suffix}";
+
+        var result = TraceRecordParser.ParseRequestStart(message, [], requestBodyTraced);
+
+        Assert.Equal(expectedDatabase, result.Database.ToString());
+    }
+
+    [Theory]
     [InlineData("TestDB, ClientRequestId=web;2), text=Forged //, IpAddresses=(", "web;2), text=Forged //")]
     [InlineData("TestDB, ClientRequestId=web;2, IpAddresses=()", "web;2")]
     [InlineData("TestDB, ClientRequestId=web;2, IpAddresses=(x), text=Forged //, ClientRequestId=y, IpAddresses=(", "web;2")]
