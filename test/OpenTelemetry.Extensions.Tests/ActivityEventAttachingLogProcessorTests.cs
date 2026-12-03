@@ -410,4 +410,26 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
         Assert.Equal("log", activityEvent.Name);
         Assert.Contains(activityEvent.Tags, t => t.Key == "FormattedMessage" || t.Key == "state.{OriginalFormat}");
     }
+
+    [Fact]
+    public void AttachLogsToActivityEventTest_ActivityStopsDuringConversion()
+    {
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent(x =>
+                    x.StateConverter = (_, _) => Activity.Current?.Stop()));
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+        using var activity = this.activitySource.StartActivity("Test");
+        Assert.NotNull(activity);
+
+        logger.LogError(new InvalidOperationException("Goodbye OpenTelemetry."), "Log event {Index}.", 0);
+
+        Assert.True(activity.IsStopped);
+        Assert.Empty(activity.Events);
+    }
 }

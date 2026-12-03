@@ -102,10 +102,15 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
                 tags[nameof(data.FormattedMessage)] = data.FormattedMessage;
             }
 
-            var activityEvent = new ActivityEvent("log", data.Timestamp, tags);
-            activity.AddEvent(activityEvent);
+            // The activity can stop while a conversion callback is running.
+            if (activity.IsStopped)
+            {
+                return;
+            }
 
-            if (data.Exception != null && TryReserveEvent(activity))
+            activity.AddEvent(new ActivityEvent("log", data.Timestamp, tags));
+
+            if (data.Exception != null && TryReserveEvent(activity) && !activity.IsStopped)
             {
                 activity.AddException(data.Exception);
             }
@@ -119,6 +124,11 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
     /// <returns>Returns <c>true</c> if an event may be attached.</returns>
     private static bool TryReserveEvent(Activity activity)
     {
+        if (activity.IsStopped)
+        {
+            return false;
+        }
+
         var counter = GetAttachedEventCounter(activity);
 
         if (counter.TryReserve())

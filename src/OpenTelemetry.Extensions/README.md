@@ -27,7 +27,9 @@ rest of the logging pipeline.
 
 Log messages written after the `Activity` has stopped, for example from a
 long-lived flow that captured the activity while it was running, are not
-attached to it.
+attached to it. The processor also checks for a stop after conversion. If a
+stop overlaps the event append, a log already being processed may still add
+an event.
 
 ### AddBaggageProcessor
 

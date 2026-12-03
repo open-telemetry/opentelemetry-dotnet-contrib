@@ -7,8 +7,8 @@
   most 128 events are now attached to each `Activity`.
   ([#6145](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6145))
 
-* Fixed `AttachLogsToActivityEvent` attaching log messages to an `Activity`
-  which has already stopped.
+* Fixed `AttachLogsToActivityEvent` attaching log messages when an `Activity`
+  has already stopped or stops during log conversion.
   ([#6145](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6145))
 
 ## 1.21.0-beta.1
