@@ -13,6 +13,8 @@ namespace OpenTelemetry.Extensions.Tests;
 
 public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
 {
+    private const int Limit = 128;
+
     private readonly ActivitySource activitySource = new("Test");
     private readonly ActivityListener activityListener = new()
     {
@@ -244,8 +246,6 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
     [InlineData(true)]
     public void AttachLogsToActivityEventTest_EventLimit(bool recordException)
     {
-        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
-
         this.sampled = true;
 
         using var loggerFactory = LoggerFactory.Create(builder =>
@@ -303,10 +303,44 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
     }
 
     [Fact]
+    public void AttachLogsToActivityEventTest_EventLimit_LogTakesLastSlotBeforeException()
+    {
+        const string ActivityName = "EventLimit-FinalSlot";
+
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent());
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+        using var eventListener = new InMemoryEventListener(OpenTelemetryExtensionsEventSource.Log, EventLevel.Warning);
+        using var activity = this.activitySource.StartActivity(ActivityName);
+        Assert.NotNull(activity);
+
+        for (var i = 0; i < Limit - 1; i++)
+        {
+            logger.LogInformation("Hello OpenTelemetry {Index}!", i);
+        }
+
+        Assert.Equal(Limit - 1, activity.Events.Count());
+        Assert.DoesNotContain(eventListener.Events, e => e.EventId == 8 && (string?)e.Payload?[1] == ActivityName);
+
+        logger.LogError(new InvalidOperationException("Goodbye OpenTelemetry."), "Log event {Index}.", Limit - 1);
+
+        Assert.Equal(Limit, activity.Events.Count());
+        var lastEvent = activity.Events.Last();
+        Assert.Equal("log", lastEvent.Name);
+        Assert.Equal(Limit - 1, lastEvent.Tags.Single(t => t.Key == "state.Index").Value);
+        Assert.DoesNotContain(activity.Events, e => e.Name == "exception");
+        Assert.Single(eventListener.Events, e => e.EventId == 8 && (string?)e.Payload?[1] == ActivityName);
+    }
+
+    [Fact]
     public void AttachLogsToActivityEventTest_EventLimit_FilteredLogsAreNotCounted()
     {
-        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
-
         this.sampled = true;
 
         using var loggerFactory = LoggerFactory.Create(builder =>
@@ -338,8 +372,6 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
     [Fact]
     public void AttachLogsToActivityEventTest_EventLimit_ConcurrentLogs()
     {
-        const int Limit = ActivityEventAttachingLogProcessor.MaxEventsPerActivity;
-
         // The event source is shared, so use a name which identifies the activity of this test.
         const string ActivityName = "EventLimit-ConcurrentLogs";
 
