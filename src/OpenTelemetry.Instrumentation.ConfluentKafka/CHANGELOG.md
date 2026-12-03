@@ -16,7 +16,7 @@
 
 * A cluster id reported by the broker that is longer than 256 characters is now
   omitted from the `messaging.kafka.cluster.id` span attribute.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6171](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6171))
 
 ## 0.6.0-alpha.1
 
