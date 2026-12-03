@@ -37,8 +37,11 @@ internal class TraceRecordParser
         _ = Uri.TryCreate(uri, UriKind.Absolute, out var parsed);
         var queryText = ExtractQueryText(message, clientRequestId, requestBodyTraced);
 
-        // The query text, when it is returned, is the end of the message, so no other field is within it.
-        var database = ExtractDatabase(message.Slice(0, message.Length - queryText.Length));
+        // The query text, when it is returned, is the end of the message. When the client request id is known it
+        // is only returned if it follows that field, so no other field is within it and it can be left out of the
+        // search. When the id is not known, the query text is inferred and so may include the genuine database
+        // name, so the whole message must be searched.
+        var database = ExtractDatabase(clientRequestId.IsEmpty ? message : message.Slice(0, message.Length - queryText.Length));
 
         // The port is only recorded when it is not the default port for the scheme.
         var port = parsed is { IsDefaultPort: false } ? parsed.Port : (int?)null;

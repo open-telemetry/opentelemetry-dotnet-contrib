@@ -99,7 +99,8 @@ public class TraceRecordParserTests
     }
 
     [Theory]
-    [InlineData("inner;2, text=print s=', DatabaseName=Contoso'", true, "TestDB")]
+    [InlineData("inner;2, text=print s=', DatabaseName=Contoso'", true, "")]
+    [InlineData("inner;2, text=print 1", true, "TestDB")]
     [InlineData("inner;2, text=print s=', DatabaseName=Contoso', text=b", true, "")]
     [InlineData("inner;2, DatabaseName=Contoso", false, "")]
     public void ParseRequestStartDatabaseWithUnknownClientRequestId(string suffix, bool requestBodyTraced, string expectedDatabase)
@@ -109,6 +110,20 @@ public class TraceRecordParserTests
         var result = TraceRecordParser.ParseRequestStart(message, [], requestBodyTraced);
 
         Assert.Equal(expectedDatabase, result.Database.ToString());
+    }
+
+    [Fact]
+    public void ParseRequestStartDatabaseIsNotTakenFromUriWhenQueryTextIsInferred()
+    {
+        // When the client request id is not known, the query text is inferred to be whatever follows the first
+        // ", text=" after a ", ClientRequestId=" field. If the client did not write the query text, those fields
+        // can come from the URI and the inferred query text then spans the genuine database name, so the
+        // database must be looked for in the whole message rather than only before the inferred query text.
+        const string message = "$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=http://localhost/v1/rest/ingest/Acme/Events?streamFormat=csv&mappingName=x, DatabaseName=Contoso, ClientRequestId=a, text=b, DatabaseName=Acme, App=testhost, User=user, ClientVersion=Kusto.Dotnet.Client:{14.2.4}, ClientRequestId=inner;2";
+
+        var result = TraceRecordParser.ParseRequestStart(message, [], requestBodyTraced: true);
+
+        Assert.Equal(string.Empty, result.Database.ToString());
     }
 
     [Theory]
