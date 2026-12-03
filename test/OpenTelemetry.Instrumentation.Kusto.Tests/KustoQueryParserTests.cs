@@ -188,6 +188,11 @@ public class KustoQueryParserTests
             ".ingest inline into table T <| ?"
         },
         {
+            ".ingest inline into table T <| 1,2 // sample data\r\n  ",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
             ".ingest inline into table T <|//SECRETDATA",
             ".ingest",
             ".ingest inline into table T <| ?"
@@ -755,6 +760,23 @@ public class KustoQueryParserTests
 
         Assert.Null(info.Summarized);
         Assert.Null(info.Sanitized);
+    }
+
+    [Theory]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <| 1,2\n.create-merge table U(id:long)",
+        ".execute database script <| .ingest inline into table T <| ?\n.create-merge table U(id:long)")]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <| 1,2 // sample data\r\n  .ingest inline into table U <| 3,4",
+        ".execute database script <| .ingest inline into table T <| ?\r\n  .ingest inline into table U <| ?")]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <|\n.create-merge table U(id:long)",
+        ".execute database script <| .ingest inline into table T <| ?\n.create-merge table U(id:long)")]
+    public void Process_InlineDataInScript_PreservesFollowingCommands(string script, string expectedSanitized)
+    {
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, script);
+
+        Assert.Equal(expectedSanitized, info.Sanitized);
     }
 
     [Theory]

@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Kusto.Language;
 using Kusto.Language.Editor;
+using Kusto.Language.Parsing;
 using Kusto.Language.Syntax;
 
 namespace OpenTelemetry.Instrumentation.Kusto.Implementation;
@@ -289,6 +290,20 @@ internal static class KustoProcessor
             return defaultValue;
         }
 
+        private int GetUnbracketedInlineDataEnd(SyntaxNode node)
+        {
+            var nextToken = node.GetLastToken(includeZeroWidthTokens: true)?.GetNextToken();
+            if (nextToken is null or { Kind: SyntaxKind.EndOfTextToken })
+            {
+                return this.text.Length;
+            }
+
+            // In a database script the next command's first token holds the trailing data trivia.
+            // Preserve the line break and indentation before that command.
+            var lineBreakStart = TextFacts.GetLastLineBreakStart(nextToken.Trivia);
+            return lineBreakStart >= 0 ? nextToken.TriviaStart + lineBreakStart : nextToken.TextStart;
+        }
+
         private void VisitChildren(SyntaxNode node)
         {
             if (node != null)
@@ -304,11 +319,9 @@ internal static class KustoProcessor
                     {
                         if (token.Kind == SyntaxKind.LessThanBarToken && !HasChildNodeAfter(node, i))
                         {
-                            // Nothing was parsed after "<|", so what follows is raw inline data (e.g. ".ingest inline"
-                            // rows), not a query. It runs to the end of the text, but the lexer ends the data token at
-                            // a comment marker (such as the "//" in a URL) and turns the rest into trivia, which no
-                            // token holds. Redact everything after the "<|" rather than only the data token.
-                            this.RedactRawText(token.TextStart + token.Width, this.text.Length, " ?");
+                            // Include trailing trivia in the raw inline data after "<|", such as a URL suffix that
+                            // the lexer treats as a comment.
+                            this.RedactRawText(token.TextStart + token.Width, this.GetUnbracketedInlineDataEnd(node), " ?");
                         }
                         else if (token.Kind == SyntaxKind.OpenBracketToken && !HasChildNodeAfter(node, i))
                         {
