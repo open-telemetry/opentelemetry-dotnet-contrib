@@ -15,11 +15,13 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
     where TService : class
 {
     private readonly string? pathBase;
+    private readonly string? routeGroup;
     private IHost? host;
 
-    public GrpcServer(string? pathBase = null)
+    public GrpcServer(string? pathBase = null, string? routeGroup = null)
     {
         this.pathBase = pathBase;
+        this.routeGroup = routeGroup;
     }
 
     public Uri Address
@@ -95,7 +97,7 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
                 // Setup a HTTP/2 endpoint without TLS
                 webBuilder
                     .ConfigureKestrel(options => options.ListenLocalhost(port, o => o.Protocols = HttpProtocols.Http2))
-                    .UseStartup(_ => new Startup(this.pathBase));
+                    .UseStartup(_ => new Startup(this.pathBase, this.routeGroup));
             });
 
         return hostBuilder.Build();
@@ -104,10 +106,12 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
     private class Startup
     {
         private readonly string? pathBase;
+        private readonly string? routeGroup;
 
-        public Startup(string? pathBase)
+        public Startup(string? pathBase, string? routeGroup)
         {
             this.pathBase = pathBase;
+            this.routeGroup = routeGroup;
         }
 
         public void ConfigureServices(IServiceCollection services) => services.AddGrpc();
@@ -123,7 +127,14 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
 
             app.UseEndpoints(endpoints =>
             {
-                endpoints.MapGrpcService<TService>();
+                if (this.routeGroup != null)
+                {
+                    endpoints.MapGroup(this.routeGroup).MapGrpcService<TService>();
+                }
+                else
+                {
+                    endpoints.MapGrpcService<TService>();
+                }
             });
         }
     }

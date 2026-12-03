@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using Microsoft.AspNetCore.Http;
 #if NET
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Routing.Patterns;
 #endif
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Internal;
@@ -403,11 +404,11 @@ internal class HttpInListener : ListenerHandler
                     }
 
 #if NET
-                    // Routing ignores a trailing '/' that grpc.method keeps, so prefer a literal route pattern.
-                    if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern is { Parameters: [] } routePattern &&
-                        GrpcTagHelper.GetRecognizedGrpcMethod(GrpcTagHelper.RemoveLeadingSlash(routePattern.RawText ?? string.Empty)) is { } routeMethod)
+                    // grpc.method keeps a trailing '/' and any route group prefix, so prefer the literal route segments.
+                    if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern.PathSegments is
+                        [.., { Parts: [RoutePatternLiteralPart service] }, { Parts: [RoutePatternLiteralPart method] }])
                     {
-                        grpcMethod = routeMethod;
+                        grpcMethod = $"{service.Content}/{method.Content}";
                     }
 #endif
 

@@ -80,14 +80,17 @@ public class GrpcTests
         AssertTag(activity, SemanticConventions.AttributeErrorType, null);
     }
 
-    [Fact]
-    public void OnStopActivityUsesRoutePatternOfImplementedMethod()
+    [Theory]
+    [InlineData("/package.Service/Method/", "/package.Service/Method")]
+    [InlineData("/grpc/package.Service/Method", "/grpc/package.Service/Method")]
+    [InlineData("/t1/package.Service/Method", "/{tenant}/package.Service/Method")]
+    public void OnStopActivityUsesRoutePatternOfImplementedMethod(string grpcMethod, string routePattern)
     {
         // Arrange
         var listener = CreateListener();
-        using var activity = CreateActivity("/package.Service/Method/", "0");
+        using var activity = CreateActivity(grpcMethod, "0");
         var context = CreateContext(IPAddress.Loopback, remotePort: 4317);
-        context.SetEndpoint(CreateEndpoint("/package.Service/Method"));
+        context.SetEndpoint(CreateEndpoint(routePattern));
 
         // Act
         listener.OnStopActivity(activity, context);
@@ -103,6 +106,7 @@ public class GrpcTests
     [Theory]
     [InlineData(null)]
     [InlineData("{**catchAll}")]
+    [InlineData("/package.Service/{method}")]
     public void OnStopActivityUsesGrpcMethodTagWhenRoutePatternIsNotGrpcMethod(string? routePattern)
     {
         // Arrange
