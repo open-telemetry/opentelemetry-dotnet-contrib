@@ -67,12 +67,22 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
     internal static PropertyInfo? GetCachedProperty(Type type, string propertyName)
         => PropertyCache.GetOrAdd((type, propertyName), static key => key.Type.GetProperty(key.PropertyName));
 
-    private static void AddPropagationDataToRequest(Activity? activity, IRequestContext requestContext)
+    private void AddPropagationDataToRequest(Activity? activity, IRequestContext requestContext)
     {
         var service = requestContext.ServiceMetaData.ServiceId;
         var isSqs = AWSServiceType.IsSqsService(service);
 
         if (!isSqs && !AWSServiceType.IsSnsService(service))
+        {
+            return;
+        }
+
+        // The SQS and SNS conventions cover batches in the send span only since v1.44.0,
+        // so older ones leave batches unchanged.
+        // See https://github.com/open-telemetry/semantic-conventions/blob/v1.44.0/docs/messaging/sqs.md#send-span-producer.
+        if (requestContext.OriginalRequest is Amazon.SQS.Model.SendMessageBatchRequest
+                or Amazon.SimpleNotificationService.Model.PublishBatchRequest
+            && !AWSServiceHelper.UsesProducerSpansForMessageSend(this.options.SemanticConventionVersion))
         {
             return;
         }
@@ -396,7 +406,7 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
 
         if (currentActivity == null)
         {
-            AddPropagationDataToRequest(null, executionContext.RequestContext);
+            this.AddPropagationDataToRequest(null, executionContext.RequestContext);
             return null;
         }
 
@@ -408,7 +418,7 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
 
         // Context propagation should always happen regardless of sampling decision (which affects Activity.IsAllDataRequested and Activity.Source).
         // Otherwise, downstream services can make inconsistent sampling decisions and create incomplete traces.
-        AddPropagationDataToRequest(currentActivity, executionContext.RequestContext);
+        this.AddPropagationDataToRequest(currentActivity, executionContext.RequestContext);
 
         return currentActivity;
     }

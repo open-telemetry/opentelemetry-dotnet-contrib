@@ -58,16 +58,17 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
             : base.InvokeAsync<T>(executionContext); // Requests that do not send a message have nothing to make available.
 
     /// <summary>
-    /// Gets the context for the message that is sent by a request.
+    /// Gets the context for the messages that are sent by a request.
     /// </summary>
     /// <param name="request">The request.</param>
-    /// <param name="sendContext">When this method returns, the context if the request sends a message.</param>
+    /// <param name="sendContext">When this method returns, the context if the request sends messages.</param>
     /// <returns>
-    /// <see langword="true"/> if the request sends a single message; otherwise <see langword="false"/>.
+    /// <see langword="true"/> if the request sends one or more messages; otherwise <see langword="false"/>.
     /// </returns>
     internal static bool TryGetSendContext(AmazonWebServiceRequest request, out MessageSendContext sendContext)
     {
-        if (request is not (SQS.SendMessageRequest or SNS.PublishRequest))
+        if (request is not (SQS.SendMessageRequest or SQS.SendMessageBatchRequest
+            or SNS.PublishRequest or SNS.PublishBatchRequest))
         {
             sendContext = default;
             return false;
@@ -87,37 +88,97 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         return true;
     }
 
-    internal static ActivityContext ExtractCreationContext(AmazonWebServiceRequest request)
-        => request switch
-        {
-            SQS.SendMessageRequest { MessageAttributes: { } attributes } => Propagators.DefaultTextMapPropagator.Extract(
+    internal static ActivityContext ExtractCreationContext(Dictionary<string, SQS.MessageAttributeValue>? attributes)
+        => attributes is null
+            ? default
+            : Propagators.DefaultTextMapPropagator.Extract(
                 default,
                 attributes,
-                static (carrier, key) => carrier.TryGetValue(key, out var value) && value?.StringValue is { } stringValue && !SqsRequestContextHelper.IsInjectedByInstrumentation(value) ? [stringValue] : []).ActivityContext,
-            SNS.PublishRequest { MessageAttributes: { } attributes } => Propagators.DefaultTextMapPropagator.Extract(
+                static (carrier, key) => carrier.TryGetValue(key, out var value) && value?.StringValue is { } stringValue && !SqsRequestContextHelper.IsInjectedByInstrumentation(value) ? [stringValue] : []).ActivityContext;
+
+    internal static ActivityContext ExtractCreationContext(Dictionary<string, SNS.MessageAttributeValue>? attributes)
+        => attributes is null
+            ? default
+            : Propagators.DefaultTextMapPropagator.Extract(
                 default,
                 attributes,
-                static (carrier, key) => carrier.TryGetValue(key, out var value) && value?.StringValue is { } stringValue && !SnsRequestContextHelper.IsInjectedByInstrumentation(value) ? [stringValue] : []).ActivityContext,
-            _ => default,
-        };
+                static (carrier, key) => carrier.TryGetValue(key, out var value) && value?.StringValue is { } stringValue && !SnsRequestContextHelper.IsInjectedByInstrumentation(value) ? [stringValue] : []).ActivityContext;
 
     private static MessageSendContext GetSendContext(AmazonWebServiceRequest request)
     {
-        var creationContext = ExtractCreationContext(request);
+        // Messages keep a creation context supplied by the application; only the others can take the span's context.
+        List<ActivityContext>? creationContexts = null;
+        var canInjectContext = false;
+        Dictionary<string, string>? attributesToInject = null;
 
-        if (creationContext != default)
+        switch (request)
         {
-            return new(creationContext, canInjectContext: false);
+            case SQS.SendMessageRequest sendRequest:
+                AddSqsMessage(sendRequest.MessageAttributes);
+                break;
+            case SQS.SendMessageBatchRequest { Entries: { } entries }:
+                foreach (var entry in entries)
+                {
+                    if (entry != null)
+                    {
+                        AddSqsMessage(entry.MessageAttributes);
+                    }
+                }
+
+                break;
+            case SNS.PublishRequest publishRequest:
+                AddSnsMessage(publishRequest.MessageAttributes);
+                break;
+            case SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries }:
+                foreach (var entry in entries)
+                {
+                    if (entry != null)
+                    {
+                        AddSnsMessage(entry.MessageAttributes);
+                    }
+                }
+
+                break;
         }
 
-        var canInjectContext = request switch
-        {
-            SQS.SendMessageRequest sqsRequest => SqsRequestContextHelper.CanInjectContext(sqsRequest.MessageAttributes, GetAttributesToInject()),
-            SNS.PublishRequest snsRequest => SnsRequestContextHelper.CanInjectContext(snsRequest.MessageAttributes, GetAttributesToInject()),
-            _ => false,
-        };
+        return new(creationContexts, canInjectContext);
 
-        return new(creationContext, canInjectContext);
+        void AddSqsMessage(Dictionary<string, SQS.MessageAttributeValue>? attributes)
+        {
+            var creationContext = ExtractCreationContext(attributes);
+            if (creationContext != default)
+            {
+                AddCreationContext(creationContext);
+            }
+            else
+            {
+                attributesToInject ??= GetAttributesToInject();
+                canInjectContext |= SqsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
+            }
+        }
+
+        void AddSnsMessage(Dictionary<string, SNS.MessageAttributeValue>? attributes)
+        {
+            var creationContext = ExtractCreationContext(attributes);
+            if (creationContext != default)
+            {
+                AddCreationContext(creationContext);
+            }
+            else
+            {
+                attributesToInject ??= GetAttributesToInject();
+                canInjectContext |= SnsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
+            }
+        }
+
+        void AddCreationContext(ActivityContext creationContext)
+        {
+            creationContexts ??= [];
+            if (!creationContexts.Contains(creationContext))
+            {
+                creationContexts.Add(creationContext);
+            }
+        }
     }
 
     private static Dictionary<string, string> GetAttributesToInject()
@@ -176,30 +237,33 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
     }
 
     /// <summary>
-    /// The context of a message that is being sent, which determines how the span for sending it is created.
+    /// The context of the messages that are being sent, which determines how the span for sending them is created.
     /// </summary>
     internal readonly struct MessageSendContext
     {
+        private readonly IReadOnlyList<ActivityContext>? creationContexts;
+
         /// <summary>
         /// Initializes a new instance of the <see cref="MessageSendContext"/> struct.
         /// </summary>
-        /// <param name="creationContext">The creation context that already exists for the message.</param>
-        /// <param name="canInjectContext">Whether the context of the span for sending the message will be injected into it.</param>
-        public MessageSendContext(ActivityContext creationContext, bool canInjectContext)
+        /// <param name="creationContexts">
+        /// The distinct creation contexts supplied by the application, or <see langword="null"/> if none.
+        /// </param>
+        /// <param name="canInjectContext">Whether at least one message will take the span's context.</param>
+        public MessageSendContext(IReadOnlyList<ActivityContext>? creationContexts, bool canInjectContext)
         {
-            this.CreationContext = creationContext;
+            this.creationContexts = creationContexts;
             this.CanInjectContext = canInjectContext;
         }
 
         /// <summary>
-        /// Gets the creation context that already exists for the message, which was supplied by the application,
-        /// or <see langword="default"/> if there is none.
+        /// Gets the distinct creation contexts supplied by the application, which the span links to.
         /// </summary>
-        public ActivityContext CreationContext { get; }
+        public IReadOnlyList<ActivityContext> CreationContexts => this.creationContexts ?? [];
 
         /// <summary>
-        /// Gets a value indicating whether the context of the span for sending the message
-        /// will be injected into it as its creation context.
+        /// Gets a value indicating whether the span's context will be injected into at least one message
+        /// as its creation context.
         /// </summary>
         public bool CanInjectContext { get; }
     }
