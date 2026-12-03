@@ -207,14 +207,6 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
                         emitOldAttributes,
                         emitNewAttributes);
 
-                    var outgoingRequestTags = Assert.IsType<KeyValuePair<string, object?>[]>(sampler.OutgoingRequestTags);
-                    WcfSamplerTestHelpers.AssertOutgoingRequestSamplingTags(
-                        emitOldAttributes,
-                        emitNewAttributes,
-                        outgoingRequestTags,
-                        this.serviceBaseUri,
-                        emptyOrNullAction);
-
                     if (emitNewAttributes && !emitOldAttributes && !enrich && DockerHelper.IsAvailable(DockerPlatform.Linux))
                     {
                         await WeaverTelemetryVerifier.VerifyAsync(
@@ -235,6 +227,21 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         else
         {
             Assert.Empty(stoppedActivities);
+        }
+
+        if (instrument && !filter)
+        {
+            var outgoingRequestTags = Assert.IsType<KeyValuePair<string, object?>[]>(sampler.OutgoingRequestTags);
+            WcfSamplerTestHelpers.AssertOutgoingRequestSamplingTags(
+                emitOldAttributes,
+                emitNewAttributes,
+                outgoingRequestTags,
+                this.serviceBaseUri,
+                emptyOrNullAction);
+        }
+        else
+        {
+            Assert.Null(sampler.OutgoingRequestTags);
         }
     }
 

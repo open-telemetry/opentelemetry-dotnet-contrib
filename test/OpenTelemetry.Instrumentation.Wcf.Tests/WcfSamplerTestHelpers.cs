@@ -21,8 +21,8 @@ internal static class WcfSamplerTestHelpers
             expectedRpcMethod = "http://opentelemetry.io/Service/" + expectedRpcMethod;
         }
 
-        Assert.Equal(expectedRpcMethod, tagArray.FirstOrDefault(t => t.Key == SemanticConventions.AttributeRpcMethod).Value);
-        Assert.Contains(tagArray, t => t.Key == SemanticConventions.AttributeRpcMethod);
+        var rpcMethod = Assert.Single(tagArray, t => t.Key == SemanticConventions.AttributeRpcMethod);
+        Assert.Equal(expectedRpcMethod, rpcMethod.Value);
         AssertTag(tagArray, WcfInstrumentationConstants.AttributeWcfChannelScheme, serviceBaseUri.Scheme);
         AssertTag(tagArray, WcfInstrumentationConstants.AttributeWcfChannelPath, "/Service");
 
