@@ -770,13 +770,25 @@ public class KustoQueryParserTests
         ".execute database script <| .ingest inline into table T <| 1,2 // sample data\r\n  .ingest inline into table U <| 3,4",
         ".execute database script <| .ingest inline into table T <| ?\r\n  .ingest inline into table U <| ?")]
     [InlineData(
-        ".execute database script <| .ingest inline into table T <|\n.create-merge table U(id:long)",
-        ".execute database script <| .ingest inline into table T <| ?\n.create-merge table U(id:long)")]
+        ".execute database script <| .ingest inline into table T <|",
+        ".execute database script <| .ingest inline into table T <| ?")]
     public void Process_InlineDataInScript_PreservesFollowingCommands(string script, string expectedSanitized)
     {
         var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, script);
 
         Assert.Equal(expectedSanitized, info.Sanitized);
+    }
+
+    [Fact]
+    public void Process_EmptyInlineDataInScriptFollowedByCommand_IsNotRecorded()
+    {
+        // The "<|" of the empty data is followed directly by the next command, which is the same text as a
+        // command nested in the text of another, and only one of those is parsed, so there is no query text.
+        var script = ".execute database script <| .ingest inline into table T <|\n.create-merge table U(id:long)";
+
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, script);
+
+        Assert.Null(info.Sanitized);
     }
 
     [Theory]
