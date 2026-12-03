@@ -49,11 +49,7 @@ internal static class GrpcTagHelper
     /// <param name="grpcMethod">The gRPC method name.</param>
     /// <returns>The gRPC method name without its leading <c>/</c> character.</returns>
     public static string RemoveLeadingSlash(string grpcMethod)
-#if NET || NETSTANDARD2_1_OR_GREATER
-        => grpcMethod is ['/', ..] ? grpcMethod.Substring(1) : grpcMethod;
-#else
         => grpcMethod.Length > 0 && grpcMethod[0] == '/' ? grpcMethod.Substring(1) : grpcMethod;
-#endif
 
     public static string? GetRecognizedGrpcMethod(string grpcMethod)
     {
