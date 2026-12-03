@@ -99,7 +99,12 @@ internal static class KustoProcessor
 
         if (shouldSanitize)
         {
-            if (TrySanitize(code, out var sanitizedText))
+            // Like the summary, the query text can't be confidently sanitized when the query has syntax errors.
+            // The parser recovers by guessing where a token ends (for example, a string literal that is still
+            // open at a line break ends there), so the rest of what was written as a literal value is parsed as
+            // query syntax, where it is not redacted or can even change how the rest of the query is treated.
+            // Omit the query text rather than emit a partially-redacted value.
+            if (!code.Syntax.ContainsSyntaxDiagnostics && TrySanitize(code, out var sanitizedText))
             {
                 sanitized = sanitizedText;
             }
@@ -209,7 +214,7 @@ internal static class KustoProcessor
     private static bool TrySanitize(KustoCode code, [NotNullWhen(true)] out string? sanitized)
     {
         // Collect nodes that need replacements
-        var collector = new SanitizerVisitor();
+        var collector = new SanitizerVisitor(code.Text);
         try
         {
             code.Syntax.Accept(collector);
@@ -295,6 +300,15 @@ internal static class KustoProcessor
 #endif
 
         private readonly List<TextEdit> edits = [];
+        private readonly string text;
+
+        // The end of the text that has already been redacted as raw data, so nothing in it is redacted again.
+        private int redactedUntil;
+
+        public SanitizerVisitor(string text)
+        {
+            this.text = text;
+        }
 
         public IReadOnlyList<TextEdit> Edits => this.edits;
 
@@ -369,6 +383,46 @@ internal static class KustoProcessor
 #endif
         }
 
+        private static bool HasChildNodeAfter(SyntaxNode node, int index)
+        {
+            for (var i = index + 1; i < node.ChildCount; i++)
+            {
+                if (node.GetChild(i) is SyntaxNode)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static int GetCloseBracketStart(SyntaxNode node, int index, int defaultValue)
+        {
+            for (var i = index + 1; i < node.ChildCount; i++)
+            {
+                if (node.GetChild(i) is SyntaxToken { Kind: SyntaxKind.CloseBracketToken } close)
+                {
+                    return close.TextStart;
+                }
+            }
+
+            return defaultValue;
+        }
+
+        private int GetUnbracketedInlineDataEnd(SyntaxNode node)
+        {
+            var nextToken = node.GetLastToken(includeZeroWidthTokens: true)?.GetNextToken();
+            if (nextToken is null or { Kind: SyntaxKind.EndOfTextToken })
+            {
+                return this.text.Length;
+            }
+
+            // In a database script the next command's first token holds the trailing data trivia.
+            // Preserve the line break and indentation before that command.
+            var lineBreakStart = TextFacts.GetLastLineBreakStart(nextToken.Trivia);
+            return lineBreakStart >= 0 ? nextToken.TriviaStart + lineBreakStart : nextToken.TextStart;
+        }
+
         private void VisitChildren(SyntaxNode node)
         {
             if (node != null)
@@ -380,17 +434,39 @@ internal static class KustoProcessor
                     {
                         childNode.Accept(this);
                     }
-                    else if (child is SyntaxToken token
-                        && (token.Kind == SyntaxKind.InputTextToken || LiteralTokenKinds.Contains(token.Kind)))
+                    else if (child is SyntaxToken token)
                     {
-                        // Raw inline data after "<|" (e.g. ".ingest inline" rows) is a single token, not a
-                        // parsed expression, so the literal visitors never see it. Redact the whole payload.
-                        // The same applies to a literal token a node holds directly (e.g. the boolean in a
-                        // control command) rather than wrapped in a literal expression.
-                        this.edits.Add(CreatePlaceholder(token));
+                        if (token.Kind == SyntaxKind.LessThanBarToken && !HasChildNodeAfter(node, i))
+                        {
+                            // Include trailing trivia in the raw inline data after "<|", such as a URL suffix that
+                            // the lexer treats as a comment.
+                            this.RedactRawText(token.TextStart + token.Width, this.GetUnbracketedInlineDataEnd(node), " ?");
+                        }
+                        else if (token.Kind == SyntaxKind.OpenBracketToken && !HasChildNodeAfter(node, i))
+                        {
+                            // The same applies to raw inline data in brackets, which ends at the closing bracket. A
+                            // comment inside the brackets is trivia of the closing bracket, so it is not in the data
+                            // token either.
+                            this.RedactRawText(token.TextStart + token.Width, GetCloseBracketStart(node, i, this.text.Length), "?");
+                        }
+                        else if ((token.Kind == SyntaxKind.InputTextToken || LiteralTokenKinds.Contains(token.Kind))
+                            && token.TextStart + token.Width > this.redactedUntil)
+                        {
+                            // Raw inline data is a single token, not a parsed expression, so the literal visitors
+                            // never see it. Redact the whole payload. The same applies to a literal token a node
+                            // holds directly (e.g. the boolean in a control command) rather than wrapped in a
+                            // literal expression.
+                            this.edits.Add(CreatePlaceholder(token));
+                        }
                     }
                 }
             }
+        }
+
+        private void RedactRawText(int start, int end, string placeholder)
+        {
+            this.edits.Add(TextEdit.Replacement(start, end - start, placeholder));
+            this.redactedUntil = end;
         }
 
         private void RedactSkippedTokens(SyntaxNode node)
