@@ -402,6 +402,15 @@ internal class HttpInListener : ListenerHandler
                         activity.SetTag(SemanticConventions.AttributeHttpResponseStatusCode, TelemetryHelper.GetBoxedStatusCode(response.StatusCode));
                     }
 
+#if NET
+                    // Routing ignores a trailing '/' that grpc.method keeps, so prefer a literal route pattern.
+                    if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern is { Parameters: [] } routePattern &&
+                        GrpcTagHelper.GetRecognizedGrpcMethod(GrpcTagHelper.RemoveLeadingSlash(routePattern.RawText ?? string.Empty)) is { } routeMethod)
+                    {
+                        grpcMethod = routeMethod;
+                    }
+#endif
+
                     GrpcTagHelper.SetGrpcMethodAndDisplayNameFromActivity(activity, grpcMethod);
                     AddGrpcAttributes(
                         activity,

@@ -80,6 +80,51 @@ public class GrpcTests
         AssertTag(activity, SemanticConventions.AttributeErrorType, null);
     }
 
+    [Fact]
+    public void OnStopActivityUsesRoutePatternOfImplementedMethod()
+    {
+        // Arrange
+        var listener = CreateListener();
+        using var activity = CreateActivity("/package.Service/Method/", "0");
+        var context = CreateContext(IPAddress.Loopback, remotePort: 4317);
+        context.SetEndpoint(CreateEndpoint("/package.Service/Method"));
+
+        // Act
+        listener.OnStopActivity(activity, context);
+
+        // Assert
+        Assert.Equal("package.Service/Method", activity.DisplayName);
+
+        AssertTag(activity, GrpcTagHelper.GrpcMethodTagName, null);
+        AssertTag(activity, SemanticConventions.AttributeRpcMethod, "package.Service/Method");
+        AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, null);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{**catchAll}")]
+    public void OnStopActivityUsesGrpcMethodTagWhenRoutePatternIsNotGrpcMethod(string? routePattern)
+    {
+        // Arrange
+        var listener = CreateListener();
+        using var activity = CreateActivity("/package.Service/Method/", "0");
+        var context = CreateContext(IPAddress.Loopback, remotePort: 4317);
+
+        if (routePattern != null)
+        {
+            context.SetEndpoint(CreateEndpoint(routePattern));
+        }
+
+        // Act
+        listener.OnStopActivity(activity, context);
+
+        // Assert
+        Assert.Equal("grpc", activity.DisplayName);
+
+        AssertTag(activity, SemanticConventions.AttributeRpcMethod, "_OTHER");
+        AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, "package.Service/Method/");
+    }
+
     [Theory]
     [InlineData("/com.myservice.EchoService/unknownMethod", "unknownMethod", "com.myservice.EchoService/unknownMethod")]
     [InlineData("/missing.Service/Method", "Method", "missing.Service/Method")]

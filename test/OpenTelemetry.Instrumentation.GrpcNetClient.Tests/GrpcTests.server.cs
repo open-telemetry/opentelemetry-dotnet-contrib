@@ -210,6 +210,48 @@ public partial class GrpcTests : IAsyncLifetime
     }
 
     [Fact]
+    public void GrpcAspNetCoreInstrumentationAddsRpcMethodForImplementedMethodWithTrailingSlash()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = "true",
+            })
+            .Build();
+
+        var exportedItems = new List<Activity>();
+        using var tracerProviderBuilder = Sdk.CreateTracerProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        // Routing ignores the trailing slash, but grpc-dotnet copies the request path into grpc.method.
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler());
+        var handler = TestHttpMessageHandler.Create((request, cancellationToken) =>
+        {
+            request.RequestUri = new Uri(this.server.Address, request.RequestUri!.AbsolutePath + "/");
+            return invoker.SendAsync(request, cancellationToken);
+        });
+
+        using var channel = GrpcChannel.ForAddress(this.server.Address, new GrpcChannelOptions { HttpHandler = handler });
+        var client = new Greeter.GreeterClient(channel);
+        client.SayHello(new HelloRequest(), cancellationToken: TestContext.Current.CancellationToken);
+
+        WaitForExporterToReceiveItems(exportedItems, 1);
+
+        var activity = Assert.Single(exportedItems);
+
+        Assert.Equal(ActivityKind.Server, activity.Kind);
+        Assert.Equal("greet.Greeter/SayHello", activity.DisplayName);
+        Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+        Assert.Equal("greet.Greeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
+        Assert.Equal("OK", activity.GetTagValue(SemanticConventions.AttributeRpcStatusCode));
+        Assert.Equal("/greet.Greeter/SayHello/", activity.GetTagValue(SemanticConventions.AttributeUrlPath));
+    }
+
+    [Fact]
     public void GrpcAspNetCoreInstrumentationAddsOtherRpcMethodForUnimplementedService()
     {
         var configuration = new ConfigurationBuilder()
