@@ -8,6 +8,14 @@
   recorded for it.
   ([#6143](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6143))
 
+* The query text is no longer recorded for queries with syntax errors when
+  `RecordQueryText` is enabled.
+  ([#6144](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6144))
+
+* Redact inline data containing `//` in control commands and preserve
+  subsequent commands in database scripts.
+  ([#6144](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6144))
+
 ## 0.1.0-alpha.10
 
 Released 2026-Nov-13
