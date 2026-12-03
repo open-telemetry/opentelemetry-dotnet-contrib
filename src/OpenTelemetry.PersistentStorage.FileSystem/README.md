@@ -220,14 +220,18 @@ changed by another user:
   its group or by other users.
 * Each directory and symbolic link in the path of the directory must be owned
   by the current user or by root. Each of those directories must not be
-  writable by its group or by other users, unless it has the sticky bit set
+  writable by its group or by other users, even if it has the sticky bit set
   (such as `/tmp`).
+* The owner of each directory and symbolic link in the path must be able to be
+  determined.
 
 The directory is verified again before blobs are listed, created or removed, and
 no blobs are returned or read from it if it can no longer be trusted. A
-directory that does not exist is created so that it can only be accessed by the
-current user. A relative path is resolved when the `FileBlobProvider` is
-created.
+directory that does not exist, and any directory in its path that does not
+exist, is created so that it can only be accessed by the current user. They are
+created one at a time, once the directory above has passed the checks. The
+permissions of directories that already exist are not changed. A relative path
+is resolved when the `FileBlobProvider` is created.
 
 The verification can be disabled by passing `checkPermissions: false` to the
 `FileBlobProvider(string path, bool checkPermissions)` constructor. This may be
