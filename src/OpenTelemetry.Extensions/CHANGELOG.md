@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Fixed unbounded memory growth when `AttachLogsToActivityEvent` is used. Each
+  loaded copy of the assembly now adds at most 128 log and exception events
+  combined to an `Activity`.
+  ([#6145](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6145))
+
+* Fixed `AttachLogsToActivityEvent` attaching log messages when an `Activity`
+  has already stopped or stops during log conversion.
+  ([#6145](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6145))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11
