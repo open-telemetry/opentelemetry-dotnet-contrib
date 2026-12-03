@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-* Made WCF propagation tests deterministic by initializing the SDK before
-  capturing and restoring the default propagator.
-  ([#6163](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6163))
-
 ## 1.21.0-beta.2
 
 Released 2026-Dec-02
