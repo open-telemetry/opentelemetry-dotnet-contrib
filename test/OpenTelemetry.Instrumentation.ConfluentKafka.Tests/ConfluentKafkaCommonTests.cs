@@ -55,6 +55,21 @@ public class ConfluentKafkaCommonTests
         Assert.Equal(new string('a', ConfluentKafkaCommon.MaxMessageKeyLength), actual);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(0, false)]
+    [InlineData(ConfluentKafkaCommon.MaxTopicNameLength, false)]
+    [InlineData(ConfluentKafkaCommon.MaxTopicNameLength + 1, true)]
+    [InlineData(900_000, true)]
+    public void IsTopicNameTooLong_ReturnsExpectedValue(int? length, bool expected)
+    {
+        var topic = length is { } value ? new string('a', value) : null;
+
+        var actual = ConfluentKafkaCommon.IsTopicNameTooLong(topic);
+
+        Assert.Equal(expected, actual);
+    }
+
     [Fact]
     public void FormatMessageKey_DoesNotSplitSurrogatePairWhenTruncating()
     {
