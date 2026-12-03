@@ -38,7 +38,7 @@ internal static class ConfluentKafkaCommon
 
     /// <summary>
     /// The maximum number of characters of a cluster id recorded in the
-    /// <c>messaging.kafka.cluster.id</c> attribute. Longer cluster ids are ignored.
+    /// <c>kafka.cluster.id</c> attribute. Longer cluster ids are ignored.
     /// </summary>
     internal const int MaxClusterIdLength = 256;
 
