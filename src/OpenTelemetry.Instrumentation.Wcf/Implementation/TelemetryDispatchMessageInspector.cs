@@ -214,26 +214,11 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
         Message request,
         IClientChannel channel)
     {
-        var tags = new List<KeyValuePair<string, object?>>();
-
-        if (options.EmitOldRpcAttributes)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcSystem, WcfInstrumentationConstants.WcfSystemValue));
-            tags.Add(new(SemanticConventions.AttributeRpcService, actionMetadata.ContractName));
-
-            if (!options.EmitNewRpcAttributes)
-            {
-                tags.Add(new(SemanticConventions.AttributeRpcMethod, actionMetadata.OperationName));
-            }
-        }
-
-        if (options.EmitNewRpcAttributes)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcMethod, WcfInstrumentationConstants.GetRpcMethod(actionMetadata.ContractName, actionMetadata.OperationName)));
-            tags.Add(new(SemanticConventions.AttributeRpcSystemName, WcfInstrumentationConstants.WcfSystemValue));
-        }
-
         var localAddressUri = channel.LocalAddress?.Uri;
+        var count = WcfRpcTagHelper.GetServerTagCount(options, hasLocalAddress: localAddressUri != null);
+        var tags = new List<KeyValuePair<string, object?>>(count);
+        WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
+
         if (localAddressUri != null)
         {
             var port = PortTelemetryHelper.GetBoxedPort(localAddressUri.Port, cacheValue: true);
