@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Added the `aws.dynamodb.*` span attributes that the semantic conventions
+  defined for DynamoDB operations, such as `aws.dynamodb.limit`.
+  `BatchGetItem` and `BatchWriteItem` spans now also set
+  `aws.dynamodb.table_names`.
+  ([#6140](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6140))
+
 * Add the `aws.step_functions.state_machine.arn` and
   `aws.step_functions.activity.arn` attributes to Step Functions spans when
   `SemanticConventionVersion.V1_40_0` or later is used.

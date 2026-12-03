@@ -20,6 +20,18 @@ future.
 Adds a log processor which will convert log messages into events and attach them
 to the currently running `Activity`.
 
+The processor adds up to 128 log and exception events combined to each
+`Activity`. Any further log messages still go through the rest of the logging
+pipeline. Events from other sources do not use this budget. The OTLP exporter
+applies `OTEL_SPAN_EVENT_COUNT_LIMIT` separately at export. If the application
+loads multiple copies of `OpenTelemetry.Extensions`, each copy has its own cap.
+
+Log messages written after the `Activity` has stopped, for example from a
+long-lived flow that captured the activity while it was running, are not
+attached to it. The processor also checks for a stop after conversion. If a
+stop overlaps the event append, a log already being processed may still add
+an event.
+
 ### AddBaggageProcessor
 
 Adds a log processor which will copy baggage entries to log records.

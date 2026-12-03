@@ -8,6 +8,12 @@
   `InstrumentedConsumer<TKey, TValue>`.
   ([#5918](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5918))
 
+* Fixed unbounded memory growth when a producer is called with topic names
+  which are too long to be valid. A topic name longer than 249 characters,
+  the maximum length Kafka allows, is now omitted from the producer metrics
+  and spans.
+  ([#6151](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6151))
+
 ## 0.6.0-alpha.1
 
 Released 2026-Nov-11
