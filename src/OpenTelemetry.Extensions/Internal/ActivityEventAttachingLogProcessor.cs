@@ -2,12 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Logs;
 
 internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogRecord>
 {
+    /// <summary>
+    /// The maximum number of log and exception events this assembly attaches to a single <see cref="Activity"/>.
+    /// The number of log records written while an activity is running can be controlled
+    /// by a caller, e.g. one record for each rejected item of a request, so the events are
+    /// capped to stop them growing the activity without bound until it is exported.
+    /// This matches the default span event count limit of the OpenTelemetry specification.
+    /// </summary>
+    internal const int MaxEventsPerActivity = 128;
+
+    private static readonly ConditionalWeakTable<Activity, AttachedEventCounter> AttachedEventCounters = new();
+
     private static readonly Action<LogRecordScope, State> ProcessScope = (scope, state) =>
     {
         try
@@ -33,7 +45,7 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
     {
         var activity = Activity.Current;
 
-        if (activity?.IsAllDataRequested == true)
+        if (activity is { IsAllDataRequested: true, IsStopped: false })
         {
             try
             {
@@ -47,6 +59,11 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
 #pragma warning restore CA1031 // Do not catch general exception types
             {
                 OpenTelemetryExtensionsEventSource.Log.LogRecordFilterException(data.CategoryName, ex);
+                return;
+            }
+
+            if (!TryReserveEvent(activity))
+            {
                 return;
             }
 
@@ -84,14 +101,74 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
                 tags[nameof(data.FormattedMessage)] = data.FormattedMessage;
             }
 
-            var activityEvent = new ActivityEvent("log", data.Timestamp, tags);
-            activity.AddEvent(activityEvent);
+            // The activity can stop while a conversion callback is running.
+            if (activity.IsStopped)
+            {
+                return;
+            }
 
-            if (data.Exception != null)
+            activity.AddEvent(new ActivityEvent("log", data.Timestamp, tags));
+
+            if (data.Exception != null && TryReserveEvent(activity) && !activity.IsStopped)
             {
                 activity.AddException(data.Exception);
             }
         }
+    }
+
+    /// <summary>
+    /// Atomically reserves one of the events allowed for the activity.
+    /// </summary>
+    /// <param name="activity">The activity to attach an event to.</param>
+    /// <returns>Returns <c>true</c> if an event may be attached.</returns>
+    private static bool TryReserveEvent(Activity activity)
+    {
+        if (activity.IsStopped)
+        {
+            return false;
+        }
+
+        var counter = AttachedEventCounters.GetValue(activity, static _ => new AttachedEventCounter());
+
+        if (counter.TryReserve())
+        {
+            return true;
+        }
+
+        // Only log once for this activity's counter.
+        if (counter.TryMarkLimitLogged())
+        {
+            OpenTelemetryExtensionsEventSource.Log.ActivityEventLimitExceeded(MaxEventsPerActivity, activity.DisplayName);
+        }
+
+        return false;
+    }
+
+    private sealed class AttachedEventCounter
+    {
+        private int count;
+        private int limitLogged;
+
+        public bool TryReserve()
+        {
+            var current = Volatile.Read(ref this.count);
+
+            while (current < MaxEventsPerActivity)
+            {
+                var observed = Interlocked.CompareExchange(ref this.count, current + 1, current);
+                if (observed == current)
+                {
+                    return true;
+                }
+
+                current = observed;
+            }
+
+            return false;
+        }
+
+        public bool TryMarkLimitLogged()
+            => Interlocked.Exchange(ref this.limitLogged, 1) == 0;
     }
 
     private sealed class State

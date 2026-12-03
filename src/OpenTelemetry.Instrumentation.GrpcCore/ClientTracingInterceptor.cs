@@ -326,7 +326,7 @@ public class ClientTracingInterceptor : Interceptor
                 GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
                 ActivityKind.Client,
                 parentContext,
-                tags: options.AdditionalTags);
+                tags: this.CreateActivityTags(options.AdditionalTags, options.ChannelTarget));
 
             if (rpcActivity == null)
             {

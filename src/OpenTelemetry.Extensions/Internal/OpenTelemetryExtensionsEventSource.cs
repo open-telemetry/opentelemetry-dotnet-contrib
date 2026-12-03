@@ -58,4 +58,8 @@ internal sealed class OpenTelemetryExtensionsEventSource : EventSource
     [Event(7, Message = "AutoFlushActivityProcessor called ForceFlush on the TracerProvider, but the call did not complete within the {0} millisecond timeout.", Level = EventLevel.Warning)]
     public void AutoFlushActivityProcessorForceFlushFailed(int timeoutMilliseconds)
         => this.WriteEvent(7, timeoutMilliseconds);
+
+    [Event(8, Message = "The limit of {0} events was reached for activity '{1}'. Further log records written while the activity is running will not be attached to it.", Level = EventLevel.Warning)]
+    public void ActivityEventLimitExceeded(int limit, string activityName)
+        => this.WriteEvent(8, limit, activityName);
 }

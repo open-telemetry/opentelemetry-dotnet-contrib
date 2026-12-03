@@ -72,10 +72,11 @@ public class RpcScopeTests
         Assert.NotNull(activity);
 
         using var scope = new TestRpcScope(activity, fullServiceName);
+        var tags = scope.CreateActivityTags();
 
         Assert.Equal(GrpcTagHelper.RpcSystemGrpc, activity.DisplayName);
-        Assert.Equal(GrpcTagHelper.RpcMethodOther, activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
-        Assert.Equal(expectedRpcMethodOriginal, activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
+        Assert.Equal(GrpcTagHelper.RpcMethodOther, Assert.Single(tags, t => t.Key == SemanticConventions.AttributeRpcMethod).Value);
+        Assert.Equal(expectedRpcMethodOriginal, tags.SingleOrDefault(t => t.Key == SemanticConventions.AttributeRpcMethodOriginal).Value);
     }
 
     [Theory]
@@ -115,5 +116,7 @@ public class RpcScopeTests
         {
             this.SetActivity(activity);
         }
+
+        public List<KeyValuePair<string, object?>> CreateActivityTags() => this.CreateActivityTags(null);
     }
 }

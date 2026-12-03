@@ -30,6 +30,12 @@ internal static class ConfluentKafkaCommon
     /// </summary>
     internal const int MaxMessageKeyLength = 256;
 
+    /// <summary>
+    /// The maximum number of characters of a Kafka topic name. Longer names are not recorded
+    /// in the <c>messaging.destination.name</c> attribute or in the span name.
+    /// </summary>
+    internal const int MaxTopicNameLength = 249;
+
     // messaging.operation.name values (system-specific operation names).
     internal const string SendOperationName = "send";
     internal const string PollOperationName = "poll";
@@ -123,6 +129,23 @@ internal static class ConfluentKafkaCommon
         TimeSpan value => value.ToString("c", CultureInfo.InvariantCulture),
         _ => null,
     };
+
+    /// <summary>
+    /// Determines whether a topic name passed to a producer is too long to be the name of a Kafka topic.
+    /// </summary>
+    /// <param name="topic">The topic name, which may be <see langword="null"/>.</param>
+    /// <remarks>
+    /// The topic is chosen by the caller and is seen by the instrumentation before the Kafka
+    /// client has validated it, so it is untrusted input: without a bound, every metric point
+    /// and span would pin the full-size string in memory, even though Kafka rejects the name.
+    /// Such a name is omitted rather than truncated, so that each rejected name does not
+    /// create a new metric point.
+    /// </remarks>
+    /// <returns>
+    /// <see langword="true"/> when <paramref name="topic"/> is longer than
+    /// <see cref="MaxTopicNameLength"/> and must not be recorded; otherwise, <see langword="false"/>.
+    /// </returns>
+    internal static bool IsTopicNameTooLong(string? topic) => topic?.Length > MaxTopicNameLength;
 
     private static string TruncateMessageKey(string value)
     {
