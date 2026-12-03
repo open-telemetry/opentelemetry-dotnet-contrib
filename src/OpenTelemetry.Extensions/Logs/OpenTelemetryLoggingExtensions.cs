@@ -20,8 +20,8 @@ public static class OpenTelemetryLoggingExtensions
     /// into <see cref="ActivityEvent"/>s attached to the active <see
     /// cref="Activity"/> when the message is written.
     /// <para/>
-    /// At most 128 events are attached to each <see cref="Activity"/>; any
-    /// further log messages written while it is running are not attached.
+    /// Each loaded copy of this assembly attaches at most 128 log and exception
+    /// events combined to each <see cref="Activity"/>.
     /// </summary>
     /// <param name="loggerOptions"><see cref="OpenTelemetryLoggerOptions"/> options to use.</param>
     /// <param name="configure"><see cref="LogToActivityEventConversionOptions"/>.</param>

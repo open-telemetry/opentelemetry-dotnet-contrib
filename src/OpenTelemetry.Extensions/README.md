@@ -20,10 +20,11 @@ future.
 Adds a log processor which will convert log messages into events and attach them
 to the currently running `Activity`.
 
-At most 128 events are attached to each `Activity`, which is the default limit
-for the number of events of a span. Any further log messages written while the
-`Activity` is running are not attached to it. They are still processed by the
-rest of the logging pipeline.
+The processor adds up to 128 log and exception events combined to each
+`Activity`. Any further log messages still go through the rest of the logging
+pipeline. Events from other sources do not use this budget. The OTLP exporter
+applies `OTEL_SPAN_EVENT_COUNT_LIMIT` separately at export. If the application
+loads multiple copies of `OpenTelemetry.Extensions`, each copy has its own cap.
 
 Log messages written after the `Activity` has stopped, for example from a
 long-lived flow that captured the activity while it was running, are not

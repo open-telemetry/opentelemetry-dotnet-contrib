@@ -372,6 +372,33 @@ public sealed class ActivityEventAttachingLogProcessorTests : IDisposable
     }
 
     [Fact]
+    public void AttachLogsToActivityEventTest_PreservesExistingActivityProperty()
+    {
+        // The original counter property name is shared across loaded copies of the assembly.
+        const string PropertyName = "OpenTelemetry.Extensions.ActivityEventAttachingLogProcessor.AttachedEventCounter";
+
+        this.sampled = true;
+
+        using var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                builder.AddOpenTelemetry(options => options.AttachLogsToActivityEvent());
+                builder.AddFilter(typeof(ActivityEventAttachingLogProcessorTests).FullName, LogLevel.Trace);
+            });
+
+        ILogger logger = loggerFactory.CreateLogger<ActivityEventAttachingLogProcessorTests>();
+        using var activity = this.activitySource.StartActivity("Test");
+        Assert.NotNull(activity);
+
+        var existingValue = new object();
+        activity.SetCustomProperty(PropertyName, existingValue);
+
+        logger.LogInformation("Hello OpenTelemetry!");
+
+        Assert.Single(activity.Events);
+        Assert.Same(existingValue, activity.GetCustomProperty(PropertyName));
+    }
+
+    [Fact]
     public void AttachLogsToActivityEventTest_StoppedActivityIsNotAttached()
     {
         this.sampled = true;

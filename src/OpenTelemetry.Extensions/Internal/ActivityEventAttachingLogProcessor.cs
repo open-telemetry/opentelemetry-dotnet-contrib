@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Logs;
@@ -9,7 +10,7 @@ namespace OpenTelemetry.Logs;
 internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogRecord>
 {
     /// <summary>
-    /// The maximum number of events attached to a single <see cref="Activity"/>.
+    /// The maximum number of log and exception events this assembly attaches to a single <see cref="Activity"/>.
     /// The number of log records written while an activity is running can be controlled
     /// by a caller, e.g. one record for each rejected item of a request, so the events are
     /// capped to stop them growing the activity without bound until it is exported.
@@ -17,9 +18,7 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
     /// </summary>
     internal const int MaxEventsPerActivity = 128;
 
-    private const string AttachedEventCounterPropertyName = "OpenTelemetry.Extensions.ActivityEventAttachingLogProcessor.AttachedEventCounter";
-
-    private static readonly Lock AttachedEventCounterLock = new();
+    private static readonly ConditionalWeakTable<Activity, AttachedEventCounter> AttachedEventCounters = new();
 
     private static readonly Action<LogRecordScope, State> ProcessScope = (scope, state) =>
     {
@@ -129,41 +128,20 @@ internal sealed class ActivityEventAttachingLogProcessor : BaseProcessor<LogReco
             return false;
         }
 
-        var counter = GetAttachedEventCounter(activity);
+        var counter = AttachedEventCounters.GetValue(activity, static _ => new AttachedEventCounter());
 
         if (counter.TryReserve())
         {
             return true;
         }
 
-        // Only log once per activity so a caller cannot also flood the log.
+        // Only log once for this activity's counter.
         if (counter.TryMarkLimitLogged())
         {
             OpenTelemetryExtensionsEventSource.Log.ActivityEventLimitExceeded(MaxEventsPerActivity, activity.DisplayName);
         }
 
         return false;
-    }
-
-    private static AttachedEventCounter GetAttachedEventCounter(Activity activity)
-    {
-        if (activity.GetCustomProperty(AttachedEventCounterPropertyName) is not AttachedEventCounter counter)
-        {
-            // Log records can be written concurrently while the same activity is
-            // current, so make sure they all end up sharing a single counter.
-            lock (AttachedEventCounterLock)
-            {
-                if (activity.GetCustomProperty(AttachedEventCounterPropertyName) is AttachedEventCounter existing)
-                {
-                    return existing;
-                }
-
-                counter = new AttachedEventCounter();
-                activity.SetCustomProperty(AttachedEventCounterPropertyName, counter);
-            }
-        }
-
-        return counter;
     }
 
     private sealed class AttachedEventCounter
