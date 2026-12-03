@@ -342,6 +342,27 @@ public class AWSMessageContextPipelineHandlerTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TryGetSendContext_BatchWithNullEntries_NullsSkipped(bool isSqs)
+    {
+        AmazonWebServiceRequest noEntries = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = null }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = null };
+        AmazonWebServiceRequest nullEntry = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = [null!, new()] }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = [null!, new()] };
+
+        Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(noEntries, out var noEntriesContext));
+        Assert.Empty(noEntriesContext.CreationContexts);
+        Assert.False(noEntriesContext.CanInjectContext);
+
+        Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(nullEntry, out var nullEntryContext));
+        Assert.Empty(nullEntryContext.CreationContexts);
+        Assert.True(nullEntryContext.CanInjectContext);
+    }
+
     [Fact]
     public void TryGetSendContext_OtherRequests_ReturnsFalse()
     {
