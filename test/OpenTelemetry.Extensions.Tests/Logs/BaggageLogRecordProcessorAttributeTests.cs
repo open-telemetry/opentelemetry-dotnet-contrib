@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry.Logs;
 
@@ -57,7 +59,106 @@ public class BaggageLogRecordProcessorAttributeTests
         Assert.Equal(["LEGIT-USER"], attributes.Where(kv => kv.Key == "UserId").Select(kv => (string?)kv.Value));
     }
 
-    private static LogRecord LogWithBaggage(Dictionary<string, string> baggage, Action<OpenTelemetryLoggerOptions> configure)
+    [Fact]
+    public void ScopeValueTakesPrecedenceOverBaggageEntryWithTheSameKey()
+    {
+        var logRecord = LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["enduser.id"] = "FROM-BAGGAGE",
+                ["tenant"] = "contoso",
+            },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            scope: new Dictionary<string, object>(StringComparer.Ordinal) { ["enduser.id"] = "LEGIT-USER" });
+
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(["UserId", "tenant"], logRecord.Attributes.Select(kv => kv.Key));
+    }
+
+    [Theory]
+    [InlineData(null, null, 128)]
+    [InlineData("16", null, 16)]
+    [InlineData(null, "32", 32)]
+    [InlineData("16", "32", 16)]
+    [InlineData("invalid", "32", 32)]
+    public void BaggageEntriesDoNotPushScopeValuesOverTheAttributeCountLimit(
+        string? logRecordAttributeCountLimit,
+        string? attributeCountLimit,
+        int expectedAttributeCountLimit)
+    {
+        var scope = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            ["enduser.id"] = "LEGIT-USER",
+            ["tenant"] = "contoso",
+        };
+
+        var logRecord = LogWithBaggage(
+            Enumerable.Range(0, 180).ToDictionary(i => $"allow{i}", _ => "1", StringComparer.Ordinal),
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            scope,
+            new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"] = logRecordAttributeCountLimit,
+                ["OTEL_ATTRIBUTE_COUNT_LIMIT"] = attributeCountLimit,
+            });
+
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal("UserId", logRecord.Attributes[0].Key);
+
+        // Exporters write the scope values after the attributes
+        Assert.Equal(expectedAttributeCountLimit - scope.Count, logRecord.Attributes.Count);
+    }
+
+    [Fact]
+    public void BaggageEntriesAreNotAddedWhenTheLogRecordIsAtTheAttributeCountLimit()
+    {
+        var logRecord = LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["tenant"] = "contoso",
+            },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            new Dictionary<string, object>(StringComparer.Ordinal) { ["enduser.id"] = "LEGIT-USER" },
+            new Dictionary<string, string?>(StringComparer.Ordinal) { ["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"] = "2" });
+
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(["UserId"], logRecord.Attributes.Select(kv => kv.Key));
+    }
+
+    [Fact]
+    public void BaggageEntriesLeaveRoomForTheExceptionAndEventIdAttributes()
+    {
+        var logRecord = LogWithBaggage(
+            Enumerable.Range(0, 180).ToDictionary(i => $"allow{i}", _ => "1", StringComparer.Ordinal),
+            options => options.AddBaggageProcessor(),
+            eventId: new EventId(1),
+            exception: new InvalidOperationException());
+
+        Assert.NotNull(logRecord.Attributes);
+
+        // Exporters add exception.type, exception.message, exception.stacktrace and logrecord.event.id
+        Assert.Equal(128 - 4, logRecord.Attributes.Count);
+    }
+
+    private static LogRecord LogWithBaggage(
+        Dictionary<string, string> baggage,
+        Action<OpenTelemetryLoggerOptions> configure,
+        Dictionary<string, object>? scope = null,
+        Dictionary<string, string?>? configuration = null,
+        EventId eventId = default,
+        Exception? exception = null)
     {
         var previousBaggage = Baggage.Current;
 
@@ -66,17 +167,29 @@ public class BaggageLogRecordProcessorAttributeTests
             Baggage.Current = Baggage.Create(baggage);
 
             var logRecords = new List<LogRecord>();
-            using (var loggerFactory = LoggerFactory.Create(builder => builder
-                .AddOpenTelemetry(options =>
+            using (var loggerFactory = LoggerFactory.Create(builder =>
+            {
+                if (configuration != null)
                 {
-                    configure(options);
-                    options.AddInMemoryExporter(logRecords);
-                })
-                .AddFilter("*", LogLevel.Trace)))
+                    builder.Services.AddSingleton<IConfiguration>(new ConfigurationBuilder().AddInMemoryCollection(configuration).Build());
+                }
+
+                builder
+                    .AddOpenTelemetry(options =>
+                    {
+                        configure(options);
+                        options.AddInMemoryExporter(logRecords);
+                    })
+                    .AddFilter("*", LogLevel.Trace);
+            }))
             {
                 var logger = loggerFactory.CreateLogger(nameof(BaggageLogRecordProcessorAttributeTests));
                 var state = new List<KeyValuePair<string, object?>> { new("UserId", "LEGIT-USER") };
-                logger.Log(LogLevel.Information, default, state, null, (_, _) => "user performed an action");
+
+                using (scope != null ? logger.BeginScope(scope) : null)
+                {
+                    logger.Log(LogLevel.Information, eventId, state, exception, (_, _) => "user performed an action");
+                }
             }
 
             return Assert.Single(logRecords);

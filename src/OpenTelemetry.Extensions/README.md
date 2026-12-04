@@ -38,6 +38,23 @@ Adds a log processor which will copy baggage entries to log records.
 The method takes an optional predicate to filter the copied baggage entries
 based on the entry key. If no predicate is provided, all entries are copied.
 
+Baggage can be set by callers, so baggage entries are added after the log
+record's own attributes, and entries whose keys are already present on the log
+record, as an attribute or as a value of one of its scopes (when
+`IncludeScopes` is enabled), are not added.
+
+Exporters write the scope values of a log record after its attributes, and can
+limit the number of attributes (for example the OTLP exporter, which keeps the
+first 128 by default). The processor therefore only adds as many baggage
+entries as fit within the log record attribute count limit together with the
+log record's own attributes. The limit is read from the
+`OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` environment variable, then from
+`OTEL_ATTRIBUTE_COUNT_LIMIT`, and is 128 by default.
+
+Processors run in the order they are added, so add this processor after any
+processors which add attributes to the log record and before any exporting
+processor.
+
 Example of AddBaggageProcessor usage with a predicate:
 
 ```csharp

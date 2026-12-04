@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry;
 using OpenTelemetry.Extensions.Internal;
 using OpenTelemetry.Internal;
@@ -78,7 +80,7 @@ public static class OpenTelemetryLoggingExtensions
         Guard.ThrowIfNull(loggerOptions);
         Guard.ThrowIfNull(baggageKeyPredicate);
 
-        return loggerOptions.AddProcessor(_ => SetupBaggageLogRecordProcessor(baggageKeyPredicate));
+        return loggerOptions.AddProcessor(serviceProvider => SetupBaggageLogRecordProcessor(serviceProvider, baggageKeyPredicate));
     }
 
     /// <summary>
@@ -119,22 +121,38 @@ public static class OpenTelemetryLoggingExtensions
         Guard.ThrowIfNull(builder);
         Guard.ThrowIfNull(baggageKeyPredicate);
 
-        return builder.AddProcessor(_ => SetupBaggageLogRecordProcessor(baggageKeyPredicate));
+        return builder.AddProcessor(serviceProvider => SetupBaggageLogRecordProcessor(serviceProvider, baggageKeyPredicate));
     }
 
-    private static BaggageLogRecordProcessor SetupBaggageLogRecordProcessor(Predicate<string> baggageKeyPredicate)
+    private static BaggageLogRecordProcessor SetupBaggageLogRecordProcessor(IServiceProvider serviceProvider, Predicate<string> baggageKeyPredicate)
     {
-        return new BaggageLogRecordProcessor(baggageKey =>
+        return new BaggageLogRecordProcessor(
+            baggageKey =>
+            {
+                try
+                {
+                    return baggageKeyPredicate(baggageKey);
+                }
+                catch (Exception exception)
+                {
+                    OpenTelemetryExtensionsEventSource.Log.BaggageKeyLogRecordPredicateException(baggageKey, exception.Message);
+                    return false;
+                }
+            },
+            GetLogRecordAttributeCountLimit(serviceProvider.GetService<IConfiguration>()));
+    }
+
+    private static int GetLogRecordAttributeCountLimit(IConfiguration? configuration)
+    {
+        // The limit which the OpenTelemetry SDK applies to the attributes of a log record when it is exported. See:
+        // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/configuration/sdk-environment-variables.md#logrecord-limits
+        if (configuration != null &&
+            (configuration.TryGetIntValue(OpenTelemetryExtensionsEventSource.Log, "OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", out var attributeCountLimit) ||
+             configuration.TryGetIntValue(OpenTelemetryExtensionsEventSource.Log, "OTEL_ATTRIBUTE_COUNT_LIMIT", out attributeCountLimit)))
         {
-            try
-            {
-                return baggageKeyPredicate(baggageKey);
-            }
-            catch (Exception exception)
-            {
-                OpenTelemetryExtensionsEventSource.Log.BaggageKeyLogRecordPredicateException(baggageKey, exception.Message);
-                return false;
-            }
-        });
+            return attributeCountLimit;
+        }
+
+        return BaggageLogRecordProcessor.DefaultAttributeCountLimit;
     }
 }
