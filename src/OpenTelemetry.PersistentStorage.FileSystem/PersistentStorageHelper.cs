@@ -29,6 +29,7 @@ internal static class PersistentStorageHelper
     private const int MaximumSymbolicLinks = 40;
     private const int MaximumEntryArchiveLength = 64 * 1024;
     private const int RootUserId = 0;
+    private const uint DefaultOverflowUserId = 65534;
     private const UnixFileMode GroupOrOtherWrite = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
@@ -441,6 +442,70 @@ internal static class PersistentStorageHelper
 
         return false;
     }
+
+    /// <summary>
+    /// Determines whether a user ID is also reported as the owner of file system entries that are owned by other users.
+    /// </summary>
+    /// <remarks>
+    /// In a Linux user namespace, such as the one of a container that uses one, the owner of an entry is reported as the
+    /// overflow user ID (65534 by default) if it is any user that is not mapped into the namespace, such as another user
+    /// of the host that shares a volume with the container. A process that has that user ID cannot tell its own entries
+    /// from those of such users by comparing user IDs.
+    /// </remarks>
+    /// <param name="userId">The user ID of the current user.</param>
+    /// <param name="overflowUserId">The overflow user ID.</param>
+    /// <param name="userIdMap">The contents of the <c>uid_map</c> file of the process, if it could be read.</param>
+    /// <returns>
+    /// <see langword="true"/> if the user ID is the overflow user ID and the user ID map might not map every user ID to
+    /// itself; otherwise <see langword="false"/>.
+    /// </returns>
+    internal static bool IsUserIdAmbiguous(int userId, int overflowUserId, string? userIdMap)
+        => userId == overflowUserId && (userIdMap is null || !IsIdentityUserIdMap(userIdMap));
+
+    /// <summary>
+    /// Determines whether the user ID map of a Linux user namespace maps every user ID to itself.
+    /// </summary>
+    /// <remarks>
+    /// Only the initial user namespace has such a map. Any other map leaves out users, which are all reported as the
+    /// overflow user ID.
+    /// </remarks>
+    /// <param name="map">The contents of the <c>uid_map</c> file of a process.</param>
+    /// <returns><see langword="true"/> if every user ID is mapped to itself; otherwise <see langword="false"/>.</returns>
+    internal static bool IsIdentityUserIdMap(string map)
+    {
+        // Each line is formatted as "{first ID in the namespace} {first ID outside the namespace} {count}"
+        var values = map.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+
+        return values.Length == 3 && values[0] == "0" && values[1] == "0" && values[2] == "4294967295";
+    }
+
+    /// <summary>
+    /// Determines whether the current user can change the permissions of a file system entry, which is only permitted to
+    /// its owner.
+    /// </summary>
+    /// <remarks>
+    /// The operating system decides that using the actual owner of the entry, and not the user ID that is reported for
+    /// it. The permissions are set to the value they already have, so that the entry is otherwise left as it is.
+    /// </remarks>
+    /// <param name="path">The path of the entry, which must not be a symbolic link.</param>
+    /// <returns><see langword="true"/> if the permissions could be changed; otherwise <see langword="false"/>.</returns>
+    internal static bool CanChangeMode(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            File.SetUnixFileMode(path, File.GetUnixFileMode(path));
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 #endif
 
     internal static DateTime GetDateTimeFromBlobName(string filePath)
@@ -738,6 +803,7 @@ internal static class PersistentStorageHelper
         }
 
         var userId = checkPermissions ? GetCurrentUserId() : RootUserId;
+        var verifyOwner = checkPermissions && IsCurrentUserIdAmbiguous(userId);
 
         foreach (var directory in missing)
         {
@@ -745,7 +811,7 @@ internal static class PersistentStorageHelper
             {
                 var links = 0;
 
-                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, ref links);
+                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, verifyOwner, ref links);
             }
 
             Directory.CreateDirectory(directory, OwnerOnly);
@@ -760,20 +826,25 @@ internal static class PersistentStorageHelper
     /// themselves, so the directory has to be the boundary. It must be owned by the current user and must not be writable
     /// by other users. Every directory and symbolic link that is traversed to reach it must also be owned by the current
     /// user or root, and must not be writable by other users, so that no other user can replace the directory, or any
-    /// directory it is in, after it has been verified, or replace any of them while it is being read.
+    /// directory it is in, after it has been verified, or replace any of them while it is being read.<para/>
+    /// Owners are compared by user ID, which is not enough to identify the current user where the user ID of the current
+    /// user is also reported for the owners that are not mapped into a Linux user namespace (see
+    /// <see cref="IsUserIdAmbiguous"/>). There, the current user must also be able to do something to each directory
+    /// that only its owner is permitted to do (see <see cref="CanChangeMode"/>).
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
     /// <exception cref="UnauthorizedAccessException">The directory could be changed by another user.</exception>
     private static void EnsureDirectoryIsPrivate(string path)
     {
         var userId = GetCurrentUserId();
+        var verifyOwner = IsCurrentUserIdAmbiguous(userId);
         var links = 0;
 
         // The path is normalized the same way that the file system APIs normalize it before they use it
-        var directory = ResolveDirectory(Path.GetFullPath(path), userId, ref links);
+        var directory = ResolveDirectory(Path.GetFullPath(path), userId, verifyOwner, ref links);
         var entry = GetFileSystemEntry(directory);
 
-        if (entry.Uid != userId)
+        if (!IsOwnedByCurrentUser(directory, entry, userId, verifyOwner))
         {
             throw new UnauthorizedAccessException($"The directory '{path}' is not owned by the current user.");
         }
@@ -784,11 +855,11 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static string ResolveDirectory(string path, int userId, ref int links)
+    private static string ResolveDirectory(string path, int userId, bool verifyOwner, ref int links)
     {
         var current = Path.GetPathRoot(path)!;
 
-        VerifyAncestor(current, GetFileSystemEntry(current), userId);
+        VerifyAncestor(current, GetFileSystemEntry(current), userId, verifyOwner);
 
         foreach (var name in path.Substring(current.Length).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -809,7 +880,7 @@ internal static class PersistentStorageHelper
             var candidate = Path.Combine(current, name);
             var entry = GetFileSystemEntry(candidate);
 
-            VerifyAncestor(candidate, entry, userId);
+            VerifyAncestor(candidate, entry, userId, verifyOwner);
 
             if (entry.EntryType == TarEntryType.SymbolicLink)
             {
@@ -826,7 +897,7 @@ internal static class PersistentStorageHelper
                 }
 
                 // A relative link target is relative to the directory that contains the link
-                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, ref links);
+                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, verifyOwner, ref links);
             }
             else
             {
@@ -837,9 +908,9 @@ internal static class PersistentStorageHelper
         return current;
     }
 
-    private static void VerifyAncestor(string path, PosixTarEntry entry, int userId)
+    private static void VerifyAncestor(string path, PosixTarEntry entry, int userId, bool verifyOwner)
     {
-        if (entry.Uid != userId && entry.Uid != RootUserId)
+        if (entry.Uid != RootUserId && !IsOwnedByCurrentUser(path, entry, userId, verifyOwner))
         {
             throw new UnauthorizedAccessException($"The path '{path}' is owned by another user.");
         }
@@ -861,6 +932,56 @@ internal static class PersistentStorageHelper
         if ((entry.Mode & GroupOrOtherWrite) != 0)
         {
             throw new UnauthorizedAccessException($"The directory '{path}' can be written to by other users.");
+        }
+    }
+
+    private static bool IsOwnedByCurrentUser(string path, PosixTarEntry entry, int userId, bool verifyOwner)
+    {
+        if (entry.Uid != userId)
+        {
+            return false;
+        }
+
+        // A symbolic link is not verified any further. Only the owner of the directory that contains it can replace it,
+        // and that directory is verified before the link is, so it is not one that another user can change.
+        return !verifyOwner || entry.EntryType == TarEntryType.SymbolicLink || CanChangeMode(path);
+    }
+
+    private static bool IsCurrentUserIdAmbiguous(int userId)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return false;
+        }
+
+        var overflowUserId = DefaultOverflowUserId;
+
+        try
+        {
+            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                overflowUserId = value;
+            }
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available, so the default is used
+        }
+
+        // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
+        if (userId != unchecked((int)overflowUserId))
+        {
+            return false;
+        }
+
+        try
+        {
+            return IsUserIdAmbiguous(userId, userId, File.ReadAllText("/proc/self/uid_map"));
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available, so users that are not mapped cannot be ruled out
+            return true;
         }
     }
 

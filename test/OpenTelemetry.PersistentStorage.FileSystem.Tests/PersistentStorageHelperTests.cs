@@ -6,6 +6,9 @@ using System.Formats.Tar;
 #endif
 using System.Globalization;
 using System.Runtime.InteropServices;
+#if NET
+using System.Runtime.Versioning;
+#endif
 using OpenTelemetry.Tests;
 
 namespace OpenTelemetry.PersistentStorage.FileSystem.Tests;
@@ -618,6 +621,64 @@ public class PersistentStorageHelperTests
     [Fact]
     public void IsUserIdRecorded_NoEntry_ReturnsFalse()
         => Assert.False(PersistentStorageHelper.IsUserIdRecorded(new byte[1024]));
+
+    [Theory]
+    [InlineData("         0          0 4294967295\n", true)]
+    [InlineData("0 0 4294967295", true)]
+    [InlineData("         0     100000      65536\n", false)]
+    [InlineData("     65534       1000          1\n", false)]
+    [InlineData("         0          0 4294967294\n", false)]
+    [InlineData("         0          0      65536\n     65536     165536      65536\n", false)]
+    [InlineData("", false)]
+    public void IsIdentityUserIdMap_OnlyAcceptsMapOfEveryUserIdToItself(string map, bool expected)
+        => Assert.Equal(expected, PersistentStorageHelper.IsIdentityUserIdMap(map));
+
+    [Theory]
+    [InlineData(65534, 65534, "         0     100000      65536\n", true)]
+    [InlineData(65534, 65534, "     65534       1000          1\n", true)]
+    [InlineData(65534, 65534, null, true)]
+    [InlineData(65534, 65534, "         0          0 4294967295\n", false)]
+    [InlineData(1000, 65534, "         0     100000      65536\n", false)]
+    [InlineData(1000, 65534, null, false)]
+    [InlineData(0, 65534, "         0     100000      65536\n", false)]
+    [InlineData(-2, -2, "         0     100000      65536\n", true)]
+    public void IsUserIdAmbiguous_OnlyTheOverflowUserIdOfANamespaceIsAmbiguous(int userId, int overflowUserId, string? map, bool expected)
+        => Assert.Equal(expected, PersistentStorageHelper.IsUserIdAmbiguous(userId, overflowUserId, map));
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void CanChangeMode_DirectoryOwnedByCurrentUser_ReturnsTrueAndLeavesModeUnchanged()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
+
+        using var temp = new TemporaryDirectory();
+        var mode = File.GetUnixFileMode(temp.Path);
+
+        Assert.True(PersistentStorageHelper.CanChangeMode(temp.Path));
+        Assert.Equal(mode, File.GetUnixFileMode(temp.Path));
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void CanChangeMode_DirectoryOwnedByAnotherUser_ReturnsFalse()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "A privileged process can change the permissions of any directory.");
+
+        // The root directory is not owned by the user the tests run as
+        Assert.False(PersistentStorageHelper.CanChangeMode(Path.GetPathRoot(Path.GetTempPath())!));
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void CanChangeMode_PathDoesNotExist_ReturnsFalse()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
+
+        using var temp = new TemporaryDirectory();
+
+        Assert.False(PersistentStorageHelper.CanChangeMode(Path.Combine(temp.Path, "missing")));
+    }
 #endif
 
     internal static string BlobName(DateTime timestamp)
