@@ -130,39 +130,56 @@ public class MsgPackLogExporterTests : IDisposable
         LoggerMessage.Define(LogLevel.Information, default, "test")(factory.CreateLogger("Reentrant"), null);
         using var outer = new Batch<LogRecord>([records[0]], 1);
         using var inner = new Batch<LogRecord>([records[0]], 1);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var workerReady = new ManualResetEventSlim();
+        using var startNested = new ManualResetEventSlim();
         using var completed = new ManualResetEventSlim();
-        Task<ExportResult>? nested = null;
         var completedInsideCallback = false;
         var callbacks = 0;
-        MsgPackLogExporter? exporter = null;
         Resource GetResource()
         {
             if (Interlocked.Increment(ref callbacks) == 1)
             {
-                nested = Task.Run(
-                    () =>
-                    {
-                        try
-                        {
-                            return exporter!.Export(inner);
-                        }
-                        finally
-                        {
-                            completed.Set();
-                        }
-                    },
-                    TestContext.Current.CancellationToken);
-                completedInsideCallback = completed.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+                startNested.Set();
+                completedInsideCallback = completed.Wait(TimeSpan.FromSeconds(5), cancellationToken);
             }
 
             return Resource.Empty;
         }
 
-        using var owner = exporter = new(new() { ConnectionString = this.connectionString }, GetResource);
+        using var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, GetResource);
         using var receiver = this.server?.Accept();
-        Assert.Equal(ExportResult.Success, owner.Export(outer));
-        Assert.NotNull(nested);
-        Assert.Equal(ExportResult.Success, await nested);
+        var nested = Task.Factory.StartNew(
+            () =>
+            {
+                workerReady.Set();
+                startNested.Wait(cancellationToken);
+                try
+                {
+                    return exporter.Export(inner);
+                }
+                finally
+                {
+                    completed.Set();
+                }
+            },
+            cancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+
+        ExportResult nestedResult;
+        try
+        {
+            workerReady.Wait(cancellationToken);
+            Assert.Equal(ExportResult.Success, exporter.Export(outer));
+        }
+        finally
+        {
+            startNested.Set();
+            nestedResult = await nested;
+        }
+
+        Assert.Equal(ExportResult.Success, nestedResult);
         Assert.True(completedInsideCallback, "Nested export could not finish until resource initialization returned.");
     }
 
