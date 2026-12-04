@@ -32,7 +32,7 @@
   not mapped into the namespace are also reported as `nobody`. A directory that
   cannot be changed, such as one on a read-only file system, is treated as owned
   by another user.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6187](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6187))
 
 ## 1.2.0
 
