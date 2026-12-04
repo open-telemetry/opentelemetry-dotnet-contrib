@@ -4,7 +4,7 @@
 
 * Fixed the OWIN middleware applying the baggage received with one request to
   other requests.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6181](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6181))
 
 ## 1.21.0-beta.1
 
