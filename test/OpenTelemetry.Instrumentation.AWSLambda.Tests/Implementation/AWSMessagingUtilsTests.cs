@@ -108,11 +108,14 @@ public class AWSMessagingUtilsTests : IDisposable
         Assert.Single(links!);
     }
 
-    [Fact]
-    public void ExtractParentContext_SetParentFromMessageBatchIsEnabled_BaggageIsSetWhenAllMessagesCarryTheSame()
+    [Theory]
+    [InlineData("tenant=same", "tenant=same")]
+    [InlineData("tenant=same,region=west", "tenant=same,region=west")]
+    [InlineData("tenant=same,region=west", "region=west,tenant=same")]
+    public void ExtractParentContext_SetParentFromMessageBatchIsEnabled_BaggageIsSetWhenAllMessagesCarryTheSame(string first, string last)
     {
         AWSMessagingUtils.SetParentFromMessageBatch = true;
-        var sqsEvent = CreateSqsEventWithMessages([SpanId1, SpanId2], ["tenant=same", "tenant=same"]);
+        var sqsEvent = CreateSqsEventWithMessages([SpanId1, SpanId2], [first, last]);
 
         (var parentContext, var links) = AWSMessagingUtils.ExtractParentContext(sqsEvent);
 

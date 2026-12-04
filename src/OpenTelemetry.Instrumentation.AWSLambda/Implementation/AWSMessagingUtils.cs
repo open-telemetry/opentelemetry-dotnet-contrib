@@ -46,7 +46,7 @@ internal class AWSMessagingUtils
                 links.Add(new ActivityLink(context.ActivityContext));
             }
 
-            baggageIsShared &= context.Baggage == parentContext.Baggage;
+            baggageIsShared = baggageIsShared && BaggageEquals(context.Baggage, parentContext.Baggage);
         }
 
         if (!baggageIsShared)
@@ -98,6 +98,25 @@ internal class AWSMessagingUtils
         => (message?.MessageAttributes != null)
             ? Propagators.DefaultTextMapPropagator.Extract(default, message.MessageAttributes, SnsMessageAttributeGetter)
             : default;
+
+    // Baggage equality depends on the order of the entries, which has no meaning here.
+    private static bool BaggageEquals(Baggage left, Baggage right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach (var entry in left)
+        {
+            if (!string.Equals(right.GetBaggage(entry.Key), entry.Value, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private static IEnumerable<string>? SqsMessageAttributeGetter(IDictionary<string, SQSEvent.MessageAttribute> attributes, string attributeName)
         => !attributes.TryGetValue(attributeName, out var attribute)
