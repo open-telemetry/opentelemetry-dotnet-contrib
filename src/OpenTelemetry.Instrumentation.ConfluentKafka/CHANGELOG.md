@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.6.0-alpha.2
+
+Released 2026-Dec-04
+
 * Allow `ConsumeAndProcessMessageAsync` to be used with any
   `IConsumer<TKey, TValue>` implementation (such as test doubles in unit tests)
   instead of throwing `ArgumentException` when the consumer is not an internal
