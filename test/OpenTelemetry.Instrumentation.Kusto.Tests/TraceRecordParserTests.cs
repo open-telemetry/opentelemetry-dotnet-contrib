@@ -83,7 +83,7 @@ public class TraceRecordParserTests
     [InlineData("Events", "x, DatabaseName=Contoso, App=x", "web;1", "", "")]
     [InlineData("x, DatabaseName=Contoso", "EventsCsv", "web;1", "", "")]
     [InlineData("Events", "EventsCsv", "web;1, DatabaseName=Contoso", "", "")]
-    [InlineData("Events", "EventsCsv", "web;1", ", text=print s=', DatabaseName=Contoso'", "Acme")]
+    [InlineData("Events", "EventsCsv", "web;1", ", text=print s=', DatabaseName=Contoso'", "")]
     [InlineData("Events", "EventsCsv", "web;1", ", text=print s=', DatabaseName=Contoso, ClientRequestId=web;1'", "")]
     public void ParseRequestStartDatabaseIsNotTakenFromOtherFields(string table, string mappingName, string clientRequestId, string suffix, string expectedDatabase)
     {
@@ -96,6 +96,20 @@ public class TraceRecordParserTests
 
         Assert.Equal("localhost", result.ServerAddress);
         Assert.Equal(expectedDatabase, result.Database.ToString());
+    }
+
+    [Fact]
+    public void ParseRequestStartKeepsQueryTextWhenDatabaseIsAmbiguous()
+    {
+        const string query = "print message='Connected, DatabaseName=Reporting'";
+        const string message = "$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=http://localhost/v1/rest/query, " +
+            "DatabaseName=TestDB, App=testhost, User=user, ClientVersion=Kusto.Dotnet.Client:{14.2.4}, " +
+            "ClientRequestId=web;1, text=" + query;
+
+        var result = TraceRecordParser.ParseRequestStart(message, "web;1");
+
+        Assert.Equal(query, result.QueryText.ToString());
+        Assert.Equal(string.Empty, result.Database.ToString());
     }
 
     [Theory]
