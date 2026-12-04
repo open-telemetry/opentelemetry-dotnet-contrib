@@ -51,7 +51,7 @@ internal static class PersistentStorageHelper
     /// The user IDs that are also reported as the owners of entries that are owned by other users.
     /// </summary>
     [Flags]
-    internal enum OwnerVerification
+    internal enum OwnerVerificationFlags
     {
         /// <summary>No user ID is ambiguous.</summary>
         None = 0,
@@ -523,61 +523,28 @@ internal static class PersistentStorageHelper
     /// <summary>
     /// Determines which user IDs are also reported as the owners of file system entries that are owned by other users.
     /// </summary>
+    /// <remarks>
+    /// Root is trusted unless its user ID is also the overflow user ID, which it is not by default. If the overflow user ID
+    /// is not known, root is only treated as ambiguous if the user ID map is known to leave users out, as otherwise
+    /// nothing is known about the user namespace (such as when the proc file system is not available) and every path would
+    /// be rejected.
+    /// </remarks>
     /// <param name="userId">The user ID of the current user.</param>
+    /// <param name="overflowUserId">The overflow user ID, if it could be determined.</param>
+    /// <param name="userIdMap">The contents of the <c>uid_map</c> file of the process, if it could be read.</param>
     /// <returns>The user IDs whose owners cannot be told apart by comparing user IDs.</returns>
-    internal static OwnerVerification GetOwnerVerification(int userId)
+    internal static OwnerVerificationFlags GetOwnerVerification(int userId, int? overflowUserId, string? userIdMap)
     {
-        if (!OperatingSystem.IsLinux())
-        {
-            return OwnerVerification.None;
-        }
-
-        int? overflowUserId = null;
-
-        try
-        {
-            // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
-            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
-            {
-                overflowUserId = unchecked((int)value);
-            }
-        }
-        catch (Exception)
-        {
-            // The proc file system is not available
-        }
-
-        // If the overflow user ID is not known, any user ID might be it, so only the user ID map can rule it out. Root is
-        // only treated as ambiguous if it is known to be, as it is not by default and every path would be rejected otherwise.
-        var currentUserIdIsPossible = overflowUserId is null || userId == overflowUserId;
-        var rootUserIdIsPossible = overflowUserId == RootUserId;
-
-        if (!currentUserIdIsPossible && !rootUserIdIsPossible)
-        {
-            return OwnerVerification.None;
-        }
-
-        string? userIdMap = null;
-
-        try
-        {
-            userIdMap = File.ReadAllText("/proc/self/uid_map");
-        }
-        catch (Exception)
-        {
-            // The proc file system is not available, so users that are not mapped cannot be ruled out
-        }
-
-        var result = OwnerVerification.None;
+        var result = OwnerVerificationFlags.None;
 
         if (IsUserIdAmbiguous(userId, overflowUserId, userIdMap))
         {
-            result |= OwnerVerification.CurrentUser;
+            result |= OwnerVerificationFlags.CurrentUser;
         }
 
-        if (rootUserIdIsPossible && IsUserIdAmbiguous(RootUserId, overflowUserId, userIdMap))
+        if (IsUserIdAmbiguous(RootUserId, overflowUserId, userIdMap) && (overflowUserId is not null || userIdMap is not null))
         {
-            result |= OwnerVerification.Root;
+            result |= OwnerVerificationFlags.Root;
         }
 
         return result;
@@ -592,12 +559,12 @@ internal static class PersistentStorageHelper
     /// <param name="userId">The user ID of the current user.</param>
     /// <param name="verify">The user IDs that cannot be told apart from those of other users by comparing them.</param>
     /// <exception cref="UnauthorizedAccessException">The entry could be changed by another user.</exception>
-    internal static void VerifyAncestor(string path, PosixTarEntry entry, int userId, OwnerVerification verify)
+    internal static void VerifyAncestor(string path, PosixTarEntry entry, int userId, OwnerVerificationFlags verify)
     {
         // Root is trusted, unless its user ID is also reported for the users that are not mapped into a user namespace
-        var isTrustedRoot = entry.Uid == RootUserId && !verify.HasFlag(OwnerVerification.Root);
+        var isTrustedRoot = entry.Uid == RootUserId && !verify.HasFlag(OwnerVerificationFlags.Root);
 
-        if (!isTrustedRoot && !IsOwnedByCurrentUser(path, entry, userId, verify.HasFlag(OwnerVerification.CurrentUser)))
+        if (!isTrustedRoot && !IsOwnedByCurrentUser(path, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser)))
         {
             throw new UnauthorizedAccessException($"The path '{path}' is owned by another user.");
         }
@@ -941,7 +908,7 @@ internal static class PersistentStorageHelper
         }
 
         var userId = checkPermissions ? GetCurrentUserId() : RootUserId;
-        var verify = checkPermissions ? GetOwnerVerification(userId) : OwnerVerification.None;
+        var verify = checkPermissions ? ReadOwnerVerification(userId) : OwnerVerificationFlags.None;
 
         foreach (var directory in missing)
         {
@@ -975,14 +942,14 @@ internal static class PersistentStorageHelper
     private static void EnsureDirectoryIsPrivate(string path)
     {
         var userId = GetCurrentUserId();
-        var verify = GetOwnerVerification(userId);
+        var verify = ReadOwnerVerification(userId);
         var links = 0;
 
         // The path is normalized the same way that the file system APIs normalize it before they use it
         var directory = ResolveDirectory(Path.GetFullPath(path), userId, verify, ref links);
         var entry = GetFileSystemEntry(directory);
 
-        if (!IsOwnedByCurrentUser(directory, entry, userId, verify.HasFlag(OwnerVerification.CurrentUser)))
+        if (!IsOwnedByCurrentUser(directory, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser)))
         {
             throw new UnauthorizedAccessException($"The directory '{path}' is not owned by the current user.");
         }
@@ -993,7 +960,7 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static string ResolveDirectory(string path, int userId, OwnerVerification verify, ref int links)
+    private static string ResolveDirectory(string path, int userId, OwnerVerificationFlags verify, ref int links)
     {
         var current = Path.GetPathRoot(path)!;
 
@@ -1044,6 +1011,48 @@ internal static class PersistentStorageHelper
         }
 
         return current;
+    }
+
+    private static OwnerVerificationFlags ReadOwnerVerification(int userId)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return OwnerVerificationFlags.None;
+        }
+
+        int? overflowUserId = null;
+
+        try
+        {
+            // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
+            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                overflowUserId = unchecked((int)value);
+            }
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available
+        }
+
+        // Only the overflow user ID, which is not known if it is not found, can be ambiguous, so nothing else needs to be read
+        if (overflowUserId is not null && userId != overflowUserId && overflowUserId != RootUserId)
+        {
+            return OwnerVerificationFlags.None;
+        }
+
+        string? userIdMap = null;
+
+        try
+        {
+            userIdMap = File.ReadAllText("/proc/self/uid_map");
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available, so users that are not mapped cannot be ruled out
+        }
+
+        return GetOwnerVerification(userId, overflowUserId, userIdMap);
     }
 
     private static int GetCurrentUserId()

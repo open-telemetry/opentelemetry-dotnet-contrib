@@ -725,6 +725,22 @@ public class PersistentStorageHelperTests
     }
 
     [Theory]
+    [InlineData(1000, 65534, "         0     100000      65536\n", 0)]
+    [InlineData(1000, 65534, null, 0)]
+    [InlineData(65534, 65534, "         0     100000      65536\n", 1)]
+    [InlineData(65534, 65534, null, 1)]
+    [InlineData(65534, 65534, "         0          0 4294967295\n", 0)]
+    [InlineData(1000, 0, "         0     100000      65536\n", 2)]
+    [InlineData(1000, 0, null, 2)]
+    [InlineData(1000, 0, "         0          0 4294967295\n", 0)]
+    [InlineData(0, 0, "         0     100000      65536\n", 3)]
+    [InlineData(1000, null, "         0     100000      65536\n", 3)]
+    [InlineData(1000, null, "         0          0 4294967295\n", 0)]
+    [InlineData(1000, null, null, 1)]
+    public void GetOwnerVerification_OnlyUserIdsThatCanBeTheOverflowUserIdAreAmbiguous(int userId, int? overflowUserId, string? map, int expected)
+        => Assert.Equal((PersistentStorageHelper.OwnerVerificationFlags)expected, PersistentStorageHelper.GetOwnerVerification(userId, overflowUserId, map));
+
+    [Theory]
     [InlineData(0, false)] // None
     [InlineData(1, false)] // CurrentUser
     [InlineData(2, true)] // Root
@@ -734,7 +750,7 @@ public class PersistentStorageHelperTests
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
 
-        var verify = (PersistentStorageHelper.OwnerVerification)ownerVerification;
+        var verify = (PersistentStorageHelper.OwnerVerificationFlags)ownerVerification;
         var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
         var entry = new PaxTarEntry(TarEntryType.Directory, "entry") { Uid = 0, Mode = mode };
 
