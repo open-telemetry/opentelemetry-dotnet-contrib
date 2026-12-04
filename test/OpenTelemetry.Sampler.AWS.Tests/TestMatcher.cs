@@ -28,6 +28,14 @@ public class TestMatcher
     [InlineData("Hello\nWorld", "Hello*")]
     [InlineData("/health", "/health*")]
     [InlineData("/health/ready", "/health*")]
+    [InlineData("HelloWorld", "*d")]
+    [InlineData("HelloWorld", "*?d")]
+    [InlineData("HelloWorld", "*o?l?")]
+    [InlineData("HelloWorld", "H*o*o?ld")]
+    [InlineData("HelloWorld", "*HelloWorld")]
+    [InlineData("HelloWorld", "Hello*World")]
+    [InlineData("aaaa", "*aaaa")]
+    [InlineData("abab", "*ab*ab")]
     public void TestWildcardMatch(string? input, string pattern)
     {
         Assert.True(Matcher.WildcardMatch(input, pattern));
@@ -48,6 +56,14 @@ public class TestMatcher
     [InlineData("/api/users/health/orders", "/health*")]
     [InlineData("/api/insurance/health-plans", "/health*")]
     [InlineData("/checkout", "?")]
+    [InlineData("HelloWorld", "*x")]
+    [InlineData("HelloWorld", "*?x")]
+    [InlineData("HelloWorld", "*HelloWorldd")]
+    [InlineData("HelloWorld", "Hello*Worldd")]
+    [InlineData("HelloWorld", "Hello*lWorld")]
+    [InlineData("aaa", "*aaaa")]
+    [InlineData("abab", "*abc*ab")]
+    [InlineData("ab", "ab*b")]
     public void TestWildcardDoesNotMatch(string? input, string? pattern)
     {
         Assert.False(Matcher.WildcardMatch(input, pattern));
@@ -177,6 +193,35 @@ public class TestMatcher
         stopwatch.Stop();
 
         Assert.False(result);
+
+        Assert.True(
+            stopwatch.Elapsed < TimeSpan.FromSeconds(1),
+            $"WildcardMatch took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public void WildcardMatchOfLongValueWithLongPatternIsFast()
+    {
+        var input = "/" + new string('a', 8000);
+
+        // The text after the last wildcard has to be matched only once, at the end of the value.
+        string[] globPatterns =
+        [
+            "*" + new string('a', 1000) + "b",
+            "*" + new string('?', 4000) + "#",
+            "*" + new string('a', 100) + "*" + new string('?', 4000) + "#",
+        ];
+
+        var stopwatch = Stopwatch.StartNew();
+        for (var i = 0; i < 100; i++)
+        {
+            foreach (var globPattern in globPatterns)
+            {
+                Assert.False(Matcher.WildcardMatch(input, globPattern));
+            }
+        }
+
+        stopwatch.Stop();
 
         Assert.True(
             stopwatch.Elapsed < TimeSpan.FromSeconds(1),
