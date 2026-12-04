@@ -131,6 +131,11 @@ The parent extraction is supported for the input types listed in the table below
 | `SQSEvent` | Attributes of the last `SQSMessage` (if `SetParentFromMessageBatch` is `true`) |
 | `SNSEvent` | Attributes of the last `SNSRecord` |
 
+Baggage is extracted from the same source as the parent. For `SQSEvent` it is
+only extracted when all messages of the batch carry the same baggage, and for
+`SNSEvent` when the event holds a single record, because the baggage of one
+record does not apply to the other records of a batch.
+
 ### Lambda Function
 
 1. Create a wrapper function with the same signature as the original Lambda

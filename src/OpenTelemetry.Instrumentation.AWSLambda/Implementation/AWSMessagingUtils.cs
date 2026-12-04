@@ -33,6 +33,10 @@ internal class AWSMessagingUtils
         var parentRecord = SetParentFromMessageBatch ? sqsEvent.Records.LastOrDefault() : null;
         var parentContext = (parentRecord != null) ? ExtractParentContext(parentRecord) : default;
 
+        // The parent is only one of the messages of the batch, but baggage is applied to the whole invocation,
+        // i.e. to the processing of the other messages as well. It is only kept when all messages carry the same baggage.
+        var baggageIsShared = true;
+
         var links = new List<ActivityLink>();
         foreach (var record in sqsEvent.Records)
         {
@@ -41,6 +45,13 @@ internal class AWSMessagingUtils
             {
                 links.Add(new ActivityLink(context.ActivityContext));
             }
+
+            baggageIsShared &= context.Baggage == parentContext.Baggage;
+        }
+
+        if (!baggageIsShared)
+        {
+            parentContext = new PropagationContext(parentContext.ActivityContext, default);
         }
 
         return (parentContext, links);
@@ -70,7 +81,12 @@ internal class AWSMessagingUtils
         // We assume there can be only a single SNS record (message) and records list is kept in the model consistency.
         // See https://aws.amazon.com/sns/faqs/#Reliability for details.
         var record = snsEvent?.Records?.LastOrDefault();
-        return ExtractParentContext(record);
+        var parentContext = ExtractParentContext(record);
+
+        // Should there be several records, baggage of one of them must not be applied to the others (see SQS above).
+        return snsEvent?.Records?.Count > 1
+            ? new PropagationContext(parentContext.ActivityContext, default)
+            : parentContext;
     }
 
     internal static PropagationContext ExtractParentContext(SNSEvent.SNSRecord? record)
