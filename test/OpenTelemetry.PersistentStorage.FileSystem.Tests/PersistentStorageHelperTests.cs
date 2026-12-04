@@ -637,6 +637,8 @@ public class PersistentStorageHelperTests
     [InlineData(65534, 65534, "         0     100000      65536\n", true)]
     [InlineData(65534, 65534, "     65534       1000          1\n", true)]
     [InlineData(65534, 65534, null, true)]
+    [InlineData(0, 0, "         0     100000      65536\n", true)]
+    [InlineData(0, 0, "         0          0 4294967295\n", false)]
     [InlineData(1000, null, "         0     100000      65536\n", true)]
     [InlineData(1000, null, null, true)]
     [InlineData(1000, null, "         0          0 4294967295\n", false)]
@@ -650,26 +652,32 @@ public class PersistentStorageHelperTests
 
     [Fact]
     [UnsupportedOSPlatform("windows")]
-    public void CanChangeMode_DirectoryOwnedByCurrentUser_ReturnsTrueAndLeavesModeUnchanged()
+    public void CanChangeTimestamps_DirectoryOwnedByCurrentUser_ReturnsTrueAndLeavesDirectoryUnchanged()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
 
         using var temp = new TemporaryDirectory();
-        var mode = File.GetUnixFileMode(temp.Path);
 
-        Assert.True(PersistentStorageHelper.CanChangeMode(temp.Path));
+        // The set-group-ID bit is cleared by setting the permissions of a directory of a group the user is not in
+        File.SetUnixFileMode(temp.Path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.SetGroup);
+
+        var mode = File.GetUnixFileMode(temp.Path);
+        var lastWrite = Directory.GetLastWriteTimeUtc(temp.Path);
+
+        Assert.True(PersistentStorageHelper.CanChangeTimestamps(temp.Path));
         Assert.Equal(mode, File.GetUnixFileMode(temp.Path));
+        Assert.Equal(lastWrite, Directory.GetLastWriteTimeUtc(temp.Path));
     }
 
     [Fact]
     [UnsupportedOSPlatform("windows")]
-    public void CanChangeMode_DirectoryOwnedByAnotherUser_ReturnsFalse()
+    public void CanChangeTimestamps_DirectoryOwnedByAnotherUser_ReturnsFalse()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
         Assert.SkipWhen(Environment.IsPrivilegedProcess, "A privileged process can change the permissions of any directory.");
 
         // The root directory is not owned by the user the tests run as
-        Assert.False(PersistentStorageHelper.CanChangeMode(Path.GetPathRoot(Path.GetTempPath())!));
+        Assert.False(PersistentStorageHelper.CanChangeTimestamps(Path.GetPathRoot(Path.GetTempPath())!));
     }
 
     [Theory]
@@ -716,15 +724,39 @@ public class PersistentStorageHelperTests
         Assert.True(PersistentStorageHelper.IsOwnedByCurrentUser(path, entry, userId: 0, verifyOwner: true));
     }
 
+    [Theory]
+    [InlineData(0, false)] // None
+    [InlineData(1, false)] // CurrentUser
+    [InlineData(2, true)] // Root
+    [InlineData(3, true)] // CurrentUser | Root
+    [UnsupportedOSPlatform("windows")]
+    public void VerifyAncestor_DirectoryReportedAsOwnedByRoot_IsOnlyTrustedWhenRootIsNotAmbiguous(int ownerVerification, bool throws)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
+
+        var verify = (PersistentStorageHelper.OwnerVerification)ownerVerification;
+        var mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+        var entry = new PaxTarEntry(TarEntryType.Directory, "entry") { Uid = 0, Mode = mode };
+
+        if (throws)
+        {
+            Assert.Throws<UnauthorizedAccessException>(() => PersistentStorageHelper.VerifyAncestor("/path", entry, userId: 1000, verify));
+        }
+        else
+        {
+            PersistentStorageHelper.VerifyAncestor("/path", entry, userId: 1000, verify);
+        }
+    }
+
     [Fact]
     [UnsupportedOSPlatform("windows")]
-    public void CanChangeMode_PathDoesNotExist_ReturnsFalse()
+    public void CanChangeTimestamps_PathDoesNotExist_ReturnsFalse()
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes are not supported on Windows.");
 
         using var temp = new TemporaryDirectory();
 
-        Assert.False(PersistentStorageHelper.CanChangeMode(Path.Combine(temp.Path, "missing")));
+        Assert.False(PersistentStorageHelper.CanChangeTimestamps(Path.Combine(temp.Path, "missing")));
     }
 #endif
 

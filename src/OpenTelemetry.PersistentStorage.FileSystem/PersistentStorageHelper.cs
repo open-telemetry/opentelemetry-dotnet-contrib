@@ -46,6 +46,24 @@ internal static class PersistentStorageHelper
     private static readonly TimeSpan MaximumPastTimestampOffset = TimeSpan.FromDays(100 * 365);
     private static readonly TimeSpan MaximumFutureTimestampOffset = TimeSpan.FromDays(365);
 
+#if NET
+    /// <summary>
+    /// The user IDs that are also reported as the owners of entries that are owned by other users.
+    /// </summary>
+    [Flags]
+    internal enum OwnerVerification
+    {
+        /// <summary>No user ID is ambiguous.</summary>
+        None = 0,
+
+        /// <summary>The user ID of the current user is ambiguous.</summary>
+        CurrentUser = 1,
+
+        /// <summary>The user ID of root is ambiguous.</summary>
+        Root = 2,
+    }
+#endif
+
     internal static void RemoveExpiredBlob(DateTime retentionDeadline, string filePath)
     {
         if (filePath.EndsWith(BlobExtension, StringComparison.Ordinal) && IsBlobFileName(Path.GetFileName(filePath)))
@@ -479,30 +497,128 @@ internal static class PersistentStorageHelper
     }
 
     /// <summary>
-    /// Determines whether the current user can change the permissions of a file system entry, which is only permitted to
-    /// its owner.
+    /// Determines whether the current user can change the timestamps of a directory, which is only permitted to its owner.
     /// </summary>
     /// <remarks>
-    /// The operating system decides that using the actual owner of the entry, and not the user ID that is reported for
-    /// it. The permissions are set to the value they already have, so that the entry is otherwise left as it is.
+    /// The operating system decides that using the actual owner of the directory, and not the user ID that is reported
+    /// for it. The time the directory was last accessed is set to the value it already has, so that the directory is
+    /// otherwise left as it is. The permissions are not used, as setting them can change them, such as by clearing the
+    /// set-group-ID bit of a directory that belongs to a group that the current user is not a member of.
     /// </remarks>
-    /// <param name="path">The path of the entry, which must not be a symbolic link.</param>
-    /// <returns><see langword="true"/> if the permissions could be changed; otherwise <see langword="false"/>.</returns>
-    internal static bool CanChangeMode(string path)
+    /// <param name="path">The path of the directory, which must not be a symbolic link.</param>
+    /// <returns><see langword="true"/> if the timestamps could be changed; otherwise <see langword="false"/>.</returns>
+    internal static bool CanChangeTimestamps(string path)
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
         try
         {
-            File.SetUnixFileMode(path, File.GetUnixFileMode(path));
+            Directory.SetLastAccessTimeUtc(path, Directory.GetLastAccessTimeUtc(path));
             return true;
         }
         catch (Exception)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Determines which user IDs are also reported as the owners of file system entries that are owned by other users.
+    /// </summary>
+    /// <param name="userId">The user ID of the current user.</param>
+    /// <returns>The user IDs whose owners cannot be told apart by comparing user IDs.</returns>
+    internal static OwnerVerification GetOwnerVerification(int userId)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return OwnerVerification.None;
+        }
+
+        int? overflowUserId = null;
+
+        try
+        {
+            // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
+            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            {
+                overflowUserId = unchecked((int)value);
+            }
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available
+        }
+
+        // If the overflow user ID is not known, any user ID might be it, so only the user ID map can rule it out. Root is
+        // only treated as ambiguous if it is known to be, as it is not by default and every path would be rejected otherwise.
+        var currentUserIdIsPossible = overflowUserId is null || userId == overflowUserId;
+        var rootUserIdIsPossible = overflowUserId == RootUserId;
+
+        if (!currentUserIdIsPossible && !rootUserIdIsPossible)
+        {
+            return OwnerVerification.None;
+        }
+
+        string? userIdMap = null;
+
+        try
+        {
+            userIdMap = File.ReadAllText("/proc/self/uid_map");
+        }
+        catch (Exception)
+        {
+            // The proc file system is not available, so users that are not mapped cannot be ruled out
+        }
+
+        var result = OwnerVerification.None;
+
+        if (IsUserIdAmbiguous(userId, overflowUserId, userIdMap))
+        {
+            result |= OwnerVerification.CurrentUser;
+        }
+
+        if (rootUserIdIsPossible && IsUserIdAmbiguous(RootUserId, overflowUserId, userIdMap))
+        {
+            result |= OwnerVerification.Root;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Verifies that a file system entry that is in the path of a directory is owned by the current user or by root, and
+    /// that it cannot be used to replace the directory.
+    /// </summary>
+    /// <param name="path">The path of the entry.</param>
+    /// <param name="entry">The entry.</param>
+    /// <param name="userId">The user ID of the current user.</param>
+    /// <param name="verify">The user IDs that cannot be told apart from those of other users by comparing them.</param>
+    /// <exception cref="UnauthorizedAccessException">The entry could be changed by another user.</exception>
+    internal static void VerifyAncestor(string path, PosixTarEntry entry, int userId, OwnerVerification verify)
+    {
+        // Root is trusted, unless its user ID is also reported for the users that are not mapped into a user namespace
+        var isTrustedRoot = entry.Uid == RootUserId && !verify.HasFlag(OwnerVerification.Root);
+
+        if (!isTrustedRoot && !IsOwnedByCurrentUser(path, entry, userId, verify.HasFlag(OwnerVerification.CurrentUser)))
+        {
+            throw new UnauthorizedAccessException($"The path '{path}' is owned by another user.");
+        }
+
+        if (entry.EntryType == TarEntryType.SymbolicLink)
+        {
+            // The permissions of a symbolic link are not used, and only the owner of the directory that
+            // contains it can replace it.
+            return;
+        }
+
+        if (entry.EntryType != TarEntryType.Directory)
+        {
+            throw new IOException($"The path '{path}' is not a directory.");
+        }
+
+        // The sticky bit (such as on /tmp) does not make a directory safe to traverse. Another user can still replace
+        // an entry they own in it, and the entry is read before its owner is known (see GetFileSystemEntry).
+        if ((entry.Mode & GroupOrOtherWrite) != 0)
+        {
+            throw new UnauthorizedAccessException($"The directory '{path}' can be written to by other users.");
         }
     }
 
@@ -514,7 +630,7 @@ internal static class PersistentStorageHelper
     /// <param name="userId">The user ID of the current user.</param>
     /// <param name="verifyOwner">
     /// Whether the user ID of the current user is also reported for other users (see <see cref="IsUserIdAmbiguous"/>),
-    /// so that the current user must also be able to change the permissions of the entry (see <see cref="CanChangeMode"/>).
+    /// so that the current user must also be able to change the timestamps of the entry (see <see cref="CanChangeTimestamps"/>).
     /// </param>
     /// <returns><see langword="true"/> if the entry is owned by the current user; otherwise <see langword="false"/>.</returns>
     internal static bool IsOwnedByCurrentUser(string path, PosixTarEntry entry, int userId, bool verifyOwner)
@@ -526,7 +642,7 @@ internal static class PersistentStorageHelper
 
         // A symbolic link is not verified any further. Only the owner of the directory that contains it can replace it,
         // and that directory is verified before the link is, so it is not one that another user can change.
-        return !verifyOwner || entry.EntryType == TarEntryType.SymbolicLink || CanChangeMode(path);
+        return !verifyOwner || entry.EntryType == TarEntryType.SymbolicLink || CanChangeTimestamps(path);
     }
 #endif
 
@@ -825,7 +941,7 @@ internal static class PersistentStorageHelper
         }
 
         var userId = checkPermissions ? GetCurrentUserId() : RootUserId;
-        var verifyOwner = checkPermissions && IsCurrentUserIdAmbiguous(userId);
+        var verify = checkPermissions ? GetOwnerVerification(userId) : OwnerVerification.None;
 
         foreach (var directory in missing)
         {
@@ -833,7 +949,7 @@ internal static class PersistentStorageHelper
             {
                 var links = 0;
 
-                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, verifyOwner, ref links);
+                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, verify, ref links);
             }
 
             Directory.CreateDirectory(directory, OwnerOnly);
@@ -852,21 +968,21 @@ internal static class PersistentStorageHelper
     /// Owners are compared by user ID, which is not enough to identify the current user where the user ID of the current
     /// user is also reported for the owners that are not mapped into a Linux user namespace (see
     /// <see cref="IsUserIdAmbiguous"/>). There, the current user must also be able to do something to each directory
-    /// that only its owner is permitted to do (see <see cref="CanChangeMode"/>).
+    /// that only its owner is permitted to do (see <see cref="CanChangeTimestamps"/>).
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
     /// <exception cref="UnauthorizedAccessException">The directory could be changed by another user.</exception>
     private static void EnsureDirectoryIsPrivate(string path)
     {
         var userId = GetCurrentUserId();
-        var verifyOwner = IsCurrentUserIdAmbiguous(userId);
+        var verify = GetOwnerVerification(userId);
         var links = 0;
 
         // The path is normalized the same way that the file system APIs normalize it before they use it
-        var directory = ResolveDirectory(Path.GetFullPath(path), userId, verifyOwner, ref links);
+        var directory = ResolveDirectory(Path.GetFullPath(path), userId, verify, ref links);
         var entry = GetFileSystemEntry(directory);
 
-        if (!IsOwnedByCurrentUser(directory, entry, userId, verifyOwner))
+        if (!IsOwnedByCurrentUser(directory, entry, userId, verify.HasFlag(OwnerVerification.CurrentUser)))
         {
             throw new UnauthorizedAccessException($"The directory '{path}' is not owned by the current user.");
         }
@@ -877,11 +993,11 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static string ResolveDirectory(string path, int userId, bool verifyOwner, ref int links)
+    private static string ResolveDirectory(string path, int userId, OwnerVerification verify, ref int links)
     {
         var current = Path.GetPathRoot(path)!;
 
-        VerifyAncestor(current, GetFileSystemEntry(current), userId, verifyOwner);
+        VerifyAncestor(current, GetFileSystemEntry(current), userId, verify);
 
         foreach (var name in path.Substring(current.Length).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -902,7 +1018,7 @@ internal static class PersistentStorageHelper
             var candidate = Path.Combine(current, name);
             var entry = GetFileSystemEntry(candidate);
 
-            VerifyAncestor(candidate, entry, userId, verifyOwner);
+            VerifyAncestor(candidate, entry, userId, verify);
 
             if (entry.EntryType == TarEntryType.SymbolicLink)
             {
@@ -919,7 +1035,7 @@ internal static class PersistentStorageHelper
                 }
 
                 // A relative link target is relative to the directory that contains the link
-                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, verifyOwner, ref links);
+                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, verify, ref links);
             }
             else
             {
@@ -928,72 +1044,6 @@ internal static class PersistentStorageHelper
         }
 
         return current;
-    }
-
-    private static void VerifyAncestor(string path, PosixTarEntry entry, int userId, bool verifyOwner)
-    {
-        if (entry.Uid != RootUserId && !IsOwnedByCurrentUser(path, entry, userId, verifyOwner))
-        {
-            throw new UnauthorizedAccessException($"The path '{path}' is owned by another user.");
-        }
-
-        if (entry.EntryType == TarEntryType.SymbolicLink)
-        {
-            // The permissions of a symbolic link are not used, and only the owner of the directory that
-            // contains it can replace it.
-            return;
-        }
-
-        if (entry.EntryType != TarEntryType.Directory)
-        {
-            throw new IOException($"The path '{path}' is not a directory.");
-        }
-
-        // The sticky bit (such as on /tmp) does not make a directory safe to traverse. Another user can still replace
-        // an entry they own in it, and the entry is read before its owner is known (see GetFileSystemEntry).
-        if ((entry.Mode & GroupOrOtherWrite) != 0)
-        {
-            throw new UnauthorizedAccessException($"The directory '{path}' can be written to by other users.");
-        }
-    }
-
-    private static bool IsCurrentUserIdAmbiguous(int userId)
-    {
-        if (!OperatingSystem.IsLinux())
-        {
-            return false;
-        }
-
-        int? overflowUserId = null;
-
-        try
-        {
-            // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
-            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
-            {
-                overflowUserId = unchecked((int)value);
-            }
-        }
-        catch (Exception)
-        {
-            // The proc file system is not available
-        }
-
-        // If the overflow user ID is not known, any user ID might be it, so only the user ID map can rule it out
-        if (overflowUserId is not null && userId != overflowUserId)
-        {
-            return false;
-        }
-
-        try
-        {
-            return IsUserIdAmbiguous(userId, overflowUserId, File.ReadAllText("/proc/self/uid_map"));
-        }
-        catch (Exception)
-        {
-            // The proc file system is not available, so users that are not mapped cannot be ruled out
-            return true;
-        }
     }
 
     private static int GetCurrentUserId()
