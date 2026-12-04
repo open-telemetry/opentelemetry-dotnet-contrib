@@ -13,6 +13,18 @@
   `rpc.method_original` has the method name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
+* **Breaking Change**: Fixed `server.address` and `server.port` for a channel
+  that uses a resolver target, such as `dns:///` or `static:///`. For a `dns:`
+  target they now have the target host and port, unless the call fails before
+  the load balancer picks an address. For other targets with no host, such as
+  `static:///backend`, they are not set. When the call metadata has a `host`
+  entry, they now come from that entry for every target.
+  ([#PLACEHOLDER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PLACEHOLDER))
+
+* Fixed `server.address` having square brackets for an IPv6 address. For
+  example, `[2001:db8::1]` is now `2001:db8::1`.
+  ([#PLACEHOLDER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PLACEHOLDER))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11
