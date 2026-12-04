@@ -983,6 +983,90 @@ public class InstrumentedChannelAsyncCallbackTests
         Assert.Same(state, inner.LastBeginReceiveArgs[1]);
     }
 
+    [Fact]
+    public void BeginReceive_WithTimeoutForwardsArguments()
+    {
+        var inner = new RecordingDuplexChannel();
+        var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(1));
+        var state = new object();
+        var timeout = TimeSpan.FromSeconds(5);
+        AsyncCallback callback = _ => { };
+
+        var asyncResult = channel.BeginReceive(timeout, callback, state);
+
+        Assert.NotNull(asyncResult);
+        Assert.NotNull(inner.LastBeginReceiveArgs);
+        Assert.Equal(timeout, inner.LastBeginReceiveArgs[0]);
+        Assert.Same(callback, inner.LastBeginReceiveArgs[1]);
+        Assert.Same(state, inner.LastBeginReceiveArgs[2]);
+    }
+
+    [Fact]
+    public void Via_ReturnsInnerVia()
+    {
+        var inner = new RecordingDuplexChannel();
+        var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(1));
+
+        Assert.Same(inner.Via, channel.Via);
+    }
+
+    [Fact]
+    public void Receive_WithTimeoutCompletesMatchingRequest()
+    {
+        var stoppedActivities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddInMemoryExporter(stoppedActivities)
+            .AddWcfInstrumentation()
+            .Build();
+
+        var inner = new RecordingDuplexChannel();
+        var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
+
+        using var request = CreateTwoWayRequest();
+        channel.Send(request);
+        Assert.Empty(stoppedActivities);
+
+        using var expectedReply = CreateReply(request.Headers.MessageId!);
+        inner.ReceiveMessage = expectedReply;
+        var reply = channel.Receive(TimeSpan.FromSeconds(5));
+
+        Assert.Same(expectedReply, reply);
+        Assert.Equal(ActivityStatusCode.Unset, Assert.Single(stoppedActivities).Status);
+    }
+
+    [Fact]
+    public void EndReceive_CompletesMatchingRequest()
+    {
+        var stoppedActivities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddInMemoryExporter(stoppedActivities)
+            .AddWcfInstrumentation()
+            .Build();
+
+        var inner = new RecordingDuplexChannel();
+        var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
+
+        using var request = CreateTwoWayRequest();
+        channel.Send(request);
+        Assert.Empty(stoppedActivities);
+
+        using var expectedReply = CreateReply(request.Headers.MessageId!);
+        inner.ReceiveMessage = expectedReply;
+        var asyncResult = channel.BeginReceive(callback: null, state: null);
+        var reply = channel.EndReceive(asyncResult);
+
+        Assert.Same(expectedReply, reply);
+        Assert.Equal(ActivityStatusCode.Unset, Assert.Single(stoppedActivities).Status);
+    }
+
+    [Fact]
+    public void EndReceive_ThrowsForNullResult()
+    {
+        var channel = new InstrumentedDuplexChannel(new RecordingDuplexChannel(), TimeSpan.FromSeconds(1));
+
+        Assert.Throws<ArgumentNullException>(() => channel.EndReceive(null!));
+    }
+
     // WCF's RequestReplyCorrelator assigns a MessageId to outgoing request messages before they
     // reach the channel, which is what allows the reply to be correlated with the request.
     private static Message CreateTwoWayRequest(UniqueId? messageId = null)
@@ -1247,7 +1331,7 @@ public class InstrumentedChannelAsyncCallbackTests
         }
 
         public Message EndReceive(IAsyncResult result)
-            => Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
+            => this.ReceiveMessage ?? Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
 
         public bool TryReceive(TimeSpan timeout, out Message message)
         {
