@@ -347,7 +347,19 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             this.activity.SetTag(SemanticConventions.AttributeErrorType, grpcStatusName);
         }
 
+        // Stopping an Activity makes the Activity that was current when it was started the current one.
+        // The Activity of a client RPC is not left as the current one and the call may be completed or
+        // disposed by a different operation than the one that started it, so unless the Activity of the
+        // RPC is the current one, keep the current Activity of the execution context it is stopped on.
+        var current = Activity.Current;
+
         this.activity.Stop();
+
+        if (current != this.activity && current != Activity.Current)
+        {
+            // An Activity that has been stopped cannot be made the current one again.
+            Activity.Current = current is { IsStopped: true } ? null : current;
+        }
     }
 
     /// <summary>

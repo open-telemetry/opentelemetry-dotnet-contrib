@@ -36,6 +36,10 @@
   and `grpc`, and `rpc.method_original` has the method name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
+* Fixed disposing a client call changing the current `Activity` of the
+  operation that disposes it.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11
