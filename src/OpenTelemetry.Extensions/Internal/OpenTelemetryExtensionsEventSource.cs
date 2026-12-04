@@ -64,6 +64,19 @@ internal sealed class OpenTelemetryExtensionsEventSource : EventSource, IConfigu
     public void ActivityEventLimitExceeded(int limit, string activityName)
         => this.WriteEvent(8, limit, activityName);
 
+    [NonEvent]
+    public void BaggageLogRecordScopeException(Exception ex)
+    {
+        if (this.IsEnabled(EventLevel.Warning, (EventKeywords)(-1)))
+        {
+            this.BaggageLogRecordScopeException(ex.ToInvariantString());
+        }
+    }
+
+    [Event(10, Message = "Reading the scopes of a log record threw an exception. Baggage entries will not be added to the log record. Exception: '{0}'", Level = EventLevel.Warning)]
+    public void BaggageLogRecordScopeException(string exception)
+        => this.WriteEvent(10, exception);
+
     [Event(9, Message = "Configuration key '{0}' has an invalid value: '{1}'", Level = EventLevel.Warning)]
     public void InvalidConfigurationValue(string key, string value)
         => this.WriteEvent(9, key, value);

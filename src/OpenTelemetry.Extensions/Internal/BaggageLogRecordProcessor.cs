@@ -45,7 +45,20 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
             var recordAttributeCount = recordAttributes?.Count ?? 0;
             var scopeKeys = new List<string>();
 
-            data.ForEachScope(CollectScopeKeys, scopeKeys);
+            try
+            {
+                data.ForEachScope(CollectScopeKeys, scopeKeys);
+            }
+#pragma warning disable CA1031 // Do not catch general exception types
+            catch (Exception ex)
+#pragma warning restore CA1031 // Do not catch general exception types
+            {
+                // The scopes cannot be read, so it is not known which keys baggage
+                // must not shadow. Leave the log record as it is and let it flow on.
+                OpenTelemetryExtensionsEventSource.Log.BaggageLogRecordScopeException(ex);
+                base.OnEnd(data);
+                return;
+            }
 
             // Baggage can be set by callers, and exporters write the values of the
             // scopes of the log record behind its attributes. Baggage is therefore

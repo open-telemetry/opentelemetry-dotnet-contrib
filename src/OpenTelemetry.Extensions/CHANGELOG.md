@@ -9,7 +9,8 @@
   `OTEL_ATTRIBUTE_COUNT_LIMIT`, 128 by default) together with the attributes,
   scope values and exception of the log record. Baggage entries whose keys are
   already present in a scope are now skipped, and baggage entries are only
-  added while there is room left below the limit.
+  added while there is room left below the limit. Log records whose scopes
+  cannot be read are passed on without baggage entries.
   ([#6184](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6184))
 
 ## 1.21.0-beta.2

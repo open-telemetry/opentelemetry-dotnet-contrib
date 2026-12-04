@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Collections;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -79,6 +80,25 @@ public class BaggageLogRecordProcessorAttributeTests
         Assert.Equal(["UserId", "tenant"], logRecord.Attributes.Select(kv => kv.Key));
     }
 
+    [Fact]
+    public void LogRecordIsPassedOnWithoutBaggageWhenReadingTheScopesThrows()
+    {
+        var logRecord = LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["tenant"] = "contoso",
+            },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            scope: new ThrowingScope());
+
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(["UserId"], logRecord.Attributes.Select(kv => kv.Key));
+    }
+
     [Theory]
     [InlineData(null, null, 128)]
     [InlineData("16", null, 16)]
@@ -155,7 +175,7 @@ public class BaggageLogRecordProcessorAttributeTests
     private static LogRecord LogWithBaggage(
         Dictionary<string, string> baggage,
         Action<OpenTelemetryLoggerOptions> configure,
-        Dictionary<string, object>? scope = null,
+        object? scope = null,
         Dictionary<string, string?>? configuration = null,
         EventId eventId = default,
         Exception? exception = null)
@@ -198,5 +218,13 @@ public class BaggageLogRecordProcessorAttributeTests
         {
             Baggage.Current = previousBaggage;
         }
+    }
+
+    private sealed class ThrowingScope : IEnumerable<KeyValuePair<string, object?>>
+    {
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
+            => throw new InvalidOperationException("The scope cannot be read.");
+
+        IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
     }
 }
