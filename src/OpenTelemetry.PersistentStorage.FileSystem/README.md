@@ -225,8 +225,9 @@ changed by another user:
 * The owner of each directory and symbolic link in the path must be able to be
   determined.
 
-The directory is verified again before blobs are listed, created or removed, and
-no blobs are returned or read from it if it can no longer be trusted. A
+The directory is verified again before blobs are listed, created, read, leased,
+written to or removed, and no blobs are returned or read from it if it can no
+longer be trusted. A
 directory that does not exist, and any directory in its path that does not
 exist, is created so that it can only be accessed by the current user. They are
 created one at a time, once the directory above has passed the checks. The
