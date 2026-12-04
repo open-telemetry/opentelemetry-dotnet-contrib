@@ -69,6 +69,16 @@ public class MsgPackLogExporterTests : IDisposable
     }
 
     [Fact]
+    public void RentBuffer_AfterDispose_ThrowsObjectDisposedException()
+    {
+        var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, () => Resource.Empty);
+        exporter.RentBuffer().Return();
+        exporter.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => exporter.RentBuffer());
+    }
+
+    [Fact]
     public void RentBuffer_ReusesDistinctOverflowLeasesWhilePrimarySlotsAreBusy()
     {
         using var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, () => Resource.Empty);
