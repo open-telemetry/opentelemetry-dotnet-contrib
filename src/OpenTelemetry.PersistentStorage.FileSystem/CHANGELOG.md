@@ -29,7 +29,7 @@
   leased, written to or removed, and blobs are only renamed, and never copied,
   when they are leased or removed, when running on .NET on non-Windows
   platforms.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
 
 ## 1.2.0
 
