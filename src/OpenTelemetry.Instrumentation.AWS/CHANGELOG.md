@@ -8,6 +8,14 @@
   `aws.dynamodb.table_names`.
   ([#6140](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6140))
 
+* With semantic conventions v1.45.0 or later, the trace context is injected
+  into each message of `SQS.SendMessageBatch` and `SNS.PublishBatch`, so
+  consumers can link batched messages to the span that sent them. Messages
+  with a creation context supplied by the application keep it, and the span
+  links to it. The span uses `ActivityKind.Producer` when its context is
+  injected into at least one message, and `ActivityKind.Client` otherwise.
+  ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
+
 ## 1.21.0
 
 Released 2026-Nov-11

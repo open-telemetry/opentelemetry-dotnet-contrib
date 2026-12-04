@@ -45,7 +45,7 @@ public class AWSMessageContextPipelineHandlerTests
             },
         };
 
-        var context = AWSMessageContextPipelineHandler.ExtractCreationContext(request);
+        var context = AWSMessageContextPipelineHandler.ExtractCreationContext(request.MessageAttributes);
 
         Assert.True(ActivityContext.TryParse(TraceParent, TraceState, isRemote: true, out var expected));
         Assert.Equal(expected, context);
@@ -63,7 +63,7 @@ public class AWSMessageContextPipelineHandlerTests
             },
         };
 
-        var context = AWSMessageContextPipelineHandler.ExtractCreationContext(request);
+        var context = AWSMessageContextPipelineHandler.ExtractCreationContext(request.MessageAttributes);
 
         Assert.True(ActivityContext.TryParse(TraceParent, TraceState, isRemote: true, out var expected));
         Assert.Equal(expected, context);
@@ -81,7 +81,7 @@ public class AWSMessageContextPipelineHandlerTests
             },
         };
 
-        Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(request));
+        Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(request.MessageAttributes));
     }
 
     [Fact]
@@ -96,12 +96,12 @@ public class AWSMessageContextPipelineHandlerTests
             },
         };
 
-        Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(request));
+        Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(request.MessageAttributes));
     }
 
     [Fact]
-    public void ExtractCreationContext_OtherRequests_ReturnsDefault()
-        => Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(new SQS.ReceiveMessageRequest()));
+    public void ExtractCreationContext_NoAttributes_ReturnsDefault()
+        => Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext((Dictionary<string, SQS.MessageAttributeValue>?)null));
 
     [Theory]
     [InlineData(true, 0, false, true)]
@@ -130,7 +130,7 @@ public class AWSMessageContextPipelineHandlerTests
             var request = CreateRequest(isSqs, Enumerable.Range(0, attributes).ToDictionary(i => $"application-{i}", _ => "value"));
 
             Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-            Assert.Equal(default, sendContext.CreationContext);
+            Assert.Empty(sendContext.CreationContexts);
             Assert.Equal(expected, sendContext.CanInjectContext);
         }
         finally
@@ -164,7 +164,7 @@ public class AWSMessageContextPipelineHandlerTests
             }
 
             Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(CreateRequest(isSqs, values), out var sendContext));
-            Assert.Equal(default, sendContext.CreationContext);
+            Assert.Empty(sendContext.CreationContexts);
             Assert.Equal(expected, sendContext.CanInjectContext);
         }
         finally
@@ -179,7 +179,7 @@ public class AWSMessageContextPipelineHandlerTests
     public void TryGetSendContext_NoMessageAttributes_CanInjectContext(bool isSqs)
     {
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(CreateRequest(isSqs, null), out var sendContext));
-        Assert.Equal(default, sendContext.CreationContext);
+        Assert.Empty(sendContext.CreationContexts);
         Assert.True(sendContext.CanInjectContext);
     }
 
@@ -192,7 +192,7 @@ public class AWSMessageContextPipelineHandlerTests
 
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
         Assert.True(ActivityContext.TryParse(TraceParent, TraceState, isRemote: true, out var expected));
-        Assert.Equal(expected, sendContext.CreationContext);
+        Assert.Equal(expected, Assert.Single(sendContext.CreationContexts));
         Assert.False(sendContext.CanInjectContext);
     }
 
@@ -205,7 +205,7 @@ public class AWSMessageContextPipelineHandlerTests
         var request = CreateRequest(isSqs, new Dictionary<string, string> { ["traceparent"] = "not-a-traceparent" });
 
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-        Assert.Equal(default, sendContext.CreationContext);
+        Assert.Empty(sendContext.CreationContexts);
         Assert.False(sendContext.CanInjectContext);
     }
 
@@ -227,7 +227,7 @@ public class AWSMessageContextPipelineHandlerTests
         }
 
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-        Assert.Equal(default, sendContext.CreationContext);
+        Assert.Empty(sendContext.CreationContexts);
         Assert.True(sendContext.CanInjectContext);
     }
 
@@ -264,7 +264,7 @@ public class AWSMessageContextPipelineHandlerTests
         comparer.Fail = true;
 
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-        Assert.Equal(default, sendContext.CreationContext);
+        Assert.Empty(sendContext.CreationContexts);
         Assert.False(sendContext.CanInjectContext);
     }
 
@@ -285,7 +285,7 @@ public class AWSMessageContextPipelineHandlerTests
 
             // The span would not be the creation context of the message as only its baggage is propagated.
             Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-            Assert.Equal(default, sendContext.CreationContext);
+            Assert.Empty(sendContext.CreationContexts);
             Assert.False(sendContext.CanInjectContext);
         }
         finally
@@ -333,7 +333,7 @@ public class AWSMessageContextPipelineHandlerTests
             var request = CreateRequest(isSqs, Enumerable.Range(0, attributes).ToDictionary(i => $"application-{i}", _ => "value"));
 
             Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
-            Assert.Equal(default, sendContext.CreationContext);
+            Assert.Empty(sendContext.CreationContexts);
             Assert.Equal(expected, sendContext.CanInjectContext);
         }
         finally
@@ -342,11 +342,32 @@ public class AWSMessageContextPipelineHandlerTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TryGetSendContext_BatchWithNullEntries_NullsSkipped(bool isSqs)
+    {
+        AmazonWebServiceRequest noEntries = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = null }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = null };
+        AmazonWebServiceRequest nullEntry = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = [null!, new()] }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = [null!, new()] };
+
+        Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(noEntries, out var noEntriesContext));
+        Assert.Empty(noEntriesContext.CreationContexts);
+        Assert.False(noEntriesContext.CanInjectContext);
+
+        Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(nullEntry, out var nullEntryContext));
+        Assert.Empty(nullEntryContext.CreationContexts);
+        Assert.True(nullEntryContext.CanInjectContext);
+    }
+
     [Fact]
     public void TryGetSendContext_OtherRequests_ReturnsFalse()
     {
         Assert.False(AWSMessageContextPipelineHandler.TryGetSendContext(new SQS.ReceiveMessageRequest(), out var sendContext));
-        Assert.Equal(default, sendContext.CreationContext);
+        Assert.Empty(sendContext.CreationContexts);
         Assert.False(sendContext.CanInjectContext);
     }
 

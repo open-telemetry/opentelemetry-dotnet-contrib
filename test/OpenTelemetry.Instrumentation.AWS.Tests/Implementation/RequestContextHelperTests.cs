@@ -406,6 +406,36 @@ public class RequestContextHelperTests
         Assert.Equal(applicationValue, request.MessageAttributes["traceparent"].StringValue);
     }
 
+    [Fact]
+    public void SQS_AddAttributes_BatchWithNullEntries_NullsSkipped()
+    {
+        var attributes = AWSMessagingUtils.InjectIntoDictionary(CreatePropagationContext());
+        var entry = new SQS.SendMessageBatchRequestEntry();
+        var noEntries = new SQS.SendMessageBatchRequest { Entries = null };
+        var nullEntry = new SQS.SendMessageBatchRequest { Entries = [null!, entry] };
+
+        SqsRequestContextHelper.AddAttributes(new TestRequestContext(noEntries, new TestRequest()), attributes);
+        SqsRequestContextHelper.AddAttributes(new TestRequestContext(nullEntry, new TestRequest()), attributes);
+
+        Assert.Null(noEntries.Entries);
+        Assert.Equal($"00-{TraceId}-{ParentId}-00", entry.MessageAttributes["traceparent"].StringValue);
+    }
+
+    [Fact]
+    public void SNS_AddAttributes_BatchWithNullEntries_NullsSkipped()
+    {
+        var attributes = AWSMessagingUtils.InjectIntoDictionary(CreatePropagationContext());
+        var entry = new SNS.PublishBatchRequestEntry();
+        var noEntries = new SNS.PublishBatchRequest { PublishBatchRequestEntries = null };
+        var nullEntry = new SNS.PublishBatchRequest { PublishBatchRequestEntries = [null!, entry] };
+
+        SnsRequestContextHelper.AddAttributes(new TestRequestContext(noEntries, new TestRequest()), attributes);
+        SnsRequestContextHelper.AddAttributes(new TestRequestContext(nullEntry, new TestRequest()), attributes);
+
+        Assert.Null(noEntries.PublishBatchRequestEntries);
+        Assert.Equal($"00-{TraceId}-{ParentId}-00", entry.MessageAttributes["traceparent"].StringValue);
+    }
+
     private static PropagationContext CreatePropagationContext(string parentSpanId = ParentId)
     {
         var traceId = ActivityTraceId.CreateFromString(TraceId.AsSpan());

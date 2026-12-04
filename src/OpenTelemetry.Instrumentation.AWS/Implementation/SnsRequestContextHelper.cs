@@ -51,17 +51,33 @@ internal class SnsRequestContextHelper
         return retained + attributes.Count <= MaxMessageAttributes;
     }
 
-    // Adds the specified propagation attributes to the request, replacing any added by an earlier send
+    // Adds the specified propagation attributes to each message of the request, replacing any added by an earlier send
     // of the same request. An empty set of attributes only removes attributes added by an earlier send.
     internal static void AddAttributes(IRequestContext context, IReadOnlyDictionary<string, string> attributes)
     {
-        if (context.OriginalRequest is not PublishRequest originalRequest)
+        switch (context.OriginalRequest)
         {
-            return;
+            case PublishRequest request:
+                request.MessageAttributes = AddAttributes(request.MessageAttributes, attributes);
+                break;
+            case PublishBatchRequest { PublishBatchRequestEntries: { } entries }:
+                foreach (var entry in entries)
+                {
+                    if (entry != null)
+                    {
+                        entry.MessageAttributes = AddAttributes(entry.MessageAttributes, attributes);
+                    }
+                }
+
+                break;
         }
+    }
 
-        var existing = originalRequest.MessageAttributes;
-
+    // Returns the existing attributes if nothing changes, otherwise a copy with the propagation attributes added.
+    private static Dictionary<string, MessageAttributeValue>? AddAttributes(
+        Dictionary<string, MessageAttributeValue>? existing,
+        IReadOnlyDictionary<string, string> attributes)
+    {
         // Never write into the dictionary assigned by the application: it may be shared between
         // requests (or threads), and anything left in it would be sent again with later messages.
         var messageAttributes = new Dictionary<string, MessageAttributeValue>((existing?.Count ?? 0) + attributes.Count, existing?.Comparer);
@@ -88,10 +104,10 @@ internal class SnsRequestContextHelper
         else if (messageAttributes.Count == (existing?.Count ?? 0))
         {
             // Nothing to inject and nothing stale to remove.
-            return;
+            return existing;
         }
 
-        originalRequest.MessageAttributes = messageAttributes;
+        return messageAttributes;
     }
 
     private static bool CanInject(Dictionary<string, MessageAttributeValue> messageAttributes, IReadOnlyDictionary<string, string> attributes)
