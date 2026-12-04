@@ -55,6 +55,53 @@ public class ConfluentKafkaCommonTests
         Assert.Equal(new string('a', ConfluentKafkaCommon.MaxMessageKeyLength), actual);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(0, false)]
+    [InlineData(ConfluentKafkaCommon.MaxTopicNameLength, false)]
+    [InlineData(ConfluentKafkaCommon.MaxTopicNameLength + 1, true)]
+    [InlineData(900_000, true)]
+    public void IsTopicNameTooLong_ReturnsExpectedValue(int? length, bool expected)
+    {
+        var topic = length is { } value ? new string('a', value) : null;
+
+        var actual = ConfluentKafkaCommon.IsTopicNameTooLong(topic);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("lkc-abc123")]
+    [InlineData("5L6g3nShT-eMCtK--X86sw")]
+    public void ValidateClusterId_ReturnsClusterId(string? clusterId)
+    {
+        var actual = ConfluentKafkaCommon.ValidateClusterId(clusterId);
+
+        Assert.Same(clusterId, actual);
+    }
+
+    [Fact]
+    public void ValidateClusterId_ReturnsClusterIdAtMaximumLength()
+    {
+        var clusterId = new string('a', ConfluentKafkaCommon.MaxClusterIdLength);
+
+        var actual = ConfluentKafkaCommon.ValidateClusterId(clusterId);
+
+        Assert.Same(clusterId, actual);
+    }
+
+    [Theory]
+    [InlineData(ConfluentKafkaCommon.MaxClusterIdLength + 1)]
+    [InlineData(1_000_000)]
+    public void ValidateClusterId_IgnoresOverLongClusterId(int length)
+    {
+        var actual = ConfluentKafkaCommon.ValidateClusterId(new string('a', length));
+
+        Assert.Null(actual);
+    }
+
     [Fact]
     public void FormatMessageKey_DoesNotSplitSurrogatePairWhenTruncating()
     {

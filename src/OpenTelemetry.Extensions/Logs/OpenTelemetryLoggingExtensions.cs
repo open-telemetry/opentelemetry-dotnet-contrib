@@ -19,6 +19,9 @@ public static class OpenTelemetryLoggingExtensions
     /// cref="OpenTelemetryLoggerOptions"/> which will convert log messages
     /// into <see cref="ActivityEvent"/>s attached to the active <see
     /// cref="Activity"/> when the message is written.
+    /// <para/>
+    /// Each loaded copy of this assembly attaches at most 128 log and exception
+    /// events combined to each <see cref="Activity"/>.
     /// </summary>
     /// <param name="loggerOptions"><see cref="OpenTelemetryLoggerOptions"/> options to use.</param>
     /// <param name="configure"><see cref="LogToActivityEventConversionOptions"/>.</param>

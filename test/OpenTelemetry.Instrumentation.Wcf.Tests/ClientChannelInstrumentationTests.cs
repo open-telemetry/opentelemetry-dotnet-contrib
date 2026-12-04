@@ -199,18 +199,22 @@ public class ClientChannelInstrumentationTests
         };
         ActivitySource.AddActivityListener(activityListener);
 
+        // Accessing Sdk initializes its defaults; this getter only reads the suppression state.
+        _ = Sdk.SuppressInstrumentation;
+
         var originalOptions = WcfInstrumentationActivitySource.Options;
         var originalActivity = Activity.Current;
         var originalBaggage = Baggage.Current;
         var originalPropagator = Propagators.DefaultTextMapPropagator;
         var options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
-        WcfInstrumentationActivitySource.Options = options;
-        Activity.Current = null;
-        Baggage.Current = default;
-        Sdk.SetDefaultTextMapPropagator(new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]));
 
         try
         {
+            WcfInstrumentationActivitySource.Options = options;
+            Activity.Current = null;
+            Baggage.Current = default;
+            Sdk.SetDefaultTextMapPropagator(new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]));
+
             var shared = new HttpRequestMessageProperty { Method = "PUT", QueryString = "a=b", SuppressEntityBody = true };
             shared.Headers["X-Api-Key"] = "secret";
 
