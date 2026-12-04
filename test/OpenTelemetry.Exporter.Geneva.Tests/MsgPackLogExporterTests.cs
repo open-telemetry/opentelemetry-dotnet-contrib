@@ -69,6 +69,31 @@ public class MsgPackLogExporterTests : IDisposable
     }
 
     [Fact]
+    public void RentBuffer_ReusesDistinctOverflowLeasesWhilePrimarySlotsAreBusy()
+    {
+        using var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, () => Resource.Empty);
+
+        // The primary slot count is twice the processor count rounded up to a power of two.
+        // Keep those leases active across both bursts so only overflow buffers can be reused.
+        var held = Enumerable.Range(0, 4 * Environment.ProcessorCount).Select(_ => exporter.RentBuffer()).ToArray();
+        const int burstSize = MsgPackLogExporter.MaxIdleOverflowBuffers + 1;
+        var first = Enumerable.Range(0, burstSize).Select(_ => exporter.RentBuffer()).ToArray();
+        foreach (var buffer in first)
+        {
+            buffer.Return();
+        }
+
+        var second = Enumerable.Range(0, burstSize).Select(_ => exporter.RentBuffer()).ToArray();
+        Assert.Equal(burstSize, second.Distinct().Count());
+        Assert.Empty(held.Intersect(second));
+        Assert.Equal(MsgPackLogExporter.MaxIdleOverflowBuffers, first.Intersect(second).Count());
+        foreach (var buffer in second.Concat(held))
+        {
+            buffer.Return();
+        }
+    }
+
+    [Fact]
     public void Export_RejectsOnlyRecordsOverThePayloadLimit()
     {
         var options = new GenevaExporterOptions

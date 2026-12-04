@@ -24,6 +24,9 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 {
     public const int BUFFER_SIZE = 65360; // the maximum ETW payload (inclusive)
 
+    // At most about 2 MiB of idle buffers above the primary slots.
+    internal const int MaxIdleOverflowBuffers = 32;
+
     // Test listeners can retain the snapshot after Send returns.
     internal Action<ArraySegment<byte>>? DataTransportListener;
 
@@ -52,6 +55,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
     private readonly Lazy<ResourceFields> prepopulatedFields;
 
     private SerializationBuffer?[]? availableBuffers = new SerializationBuffer?[GetBufferSlotCount()];
+    private Stack<SerializationBuffer>? overflowBuffers = new();
 
     public MsgPackLogExporter(GenevaExporterOptions options, Func<Resource> resourceProvider)
     {
@@ -191,6 +195,8 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             return;
         }
 
+        Interlocked.Exchange(ref this.overflowBuffers, null);
+
         try
         {
             (this.dataTransport as IDisposable)?.Dispose();
@@ -220,7 +226,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             return preferred;
         }
 
-        return RentSlow(buffers, slot);
+        return RentSlow(buffers, slot, Volatile.Read(ref this.overflowBuffers));
     }
 
     internal int SerializeLogRecord(LogRecord logRecord, SerializationBuffer dataForScopes)
@@ -509,7 +515,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         return slots;
     }
 
-    private static SerializationBuffer RentSlow(SerializationBuffer?[] buffers, int slot)
+    private static SerializationBuffer RentSlow(SerializationBuffer?[] buffers, int slot, Stack<SerializationBuffer>? overflow)
     {
         // Search all existing buffers before creating one: sequential callers on different
         // threads should reuse a single buffer.
@@ -531,11 +537,21 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             slot = slot + 1 == buffers.Length ? 0 : slot + 1;
         }
 
-        var created = new SerializationBuffer();
-        if (empty >= 0)
+        if (empty < 0 && overflow != null)
         {
-            // A lease that loses this race is still usable, just not cached.
-            Interlocked.CompareExchange(ref buffers[empty], created, null);
+            lock (overflow)
+            {
+                if (overflow.Count != 0)
+                {
+                    return overflow.Pop();
+                }
+            }
+        }
+
+        var created = new SerializationBuffer();
+        if (empty < 0 || Interlocked.CompareExchange(ref buffers[empty], created, null) != null)
+        {
+            created.OverflowPool = overflow;
         }
 
         return created;
@@ -712,8 +728,25 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         public ushort EnvPropertiesCount;
         private int inUse = 1;
 
+        public Stack<SerializationBuffer>? OverflowPool { private get; set; }
+
         public bool TryRent() => Interlocked.CompareExchange(ref this.inUse, 1, 0) == 0;
 
-        public void Return() => Volatile.Write(ref this.inUse, 0);
+        public void Return()
+        {
+            if (this.OverflowPool is not { } overflow)
+            {
+                Volatile.Write(ref this.inUse, 0);
+                return;
+            }
+
+            lock (overflow)
+            {
+                if (overflow.Count < MaxIdleOverflowBuffers)
+                {
+                    overflow.Push(this);
+                }
+            }
+        }
     }
 }
