@@ -297,6 +297,11 @@ public class ClientTracingInterceptor : Interceptor
         private readonly Activity? parentActivity;
 
         /// <summary>
+        /// The activity of the RPC.
+        /// </summary>
+        private readonly Activity? rpcActivity;
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="ClientRpcScope{TRequest, TResponse}" /> class.
         /// </summary>
         /// <param name="context">The context.</param>
@@ -322,7 +327,7 @@ public class ClientTracingInterceptor : Interceptor
             // If this call happened after some kind of async context await then a restore wouldn't be necessary.
             // gRPC Core just doesn't have the hooks to do this as far as I can tell.
             var parentContext = this.parentActivity?.Context ?? default;
-            var rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
+            var rpcActivity = this.rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
                 GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
                 ActivityKind.Client,
                 parentContext,
@@ -370,6 +375,21 @@ public class ClientTracingInterceptor : Interceptor
         /// Restores the parent activity.
         /// </summary>
         public void RestoreParentActivity()
-            => Activity.Current = this.parentActivity;
+        {
+            if (this.parentActivity is { IsStopped: true })
+            {
+                // A stopped Activity cannot be made current again, so assigning it is ignored and the
+                // Activity of the RPC would stay current for the caller, which would then become the
+                // parent of every RPC the caller goes on to make. Clear it instead.
+                if (this.rpcActivity is not null && Activity.Current == this.rpcActivity)
+                {
+                    Activity.Current = null;
+                }
+
+                return;
+            }
+
+            Activity.Current = this.parentActivity;
+        }
     }
 }

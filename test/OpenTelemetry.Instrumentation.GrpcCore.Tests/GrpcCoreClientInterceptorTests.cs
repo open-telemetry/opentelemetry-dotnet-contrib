@@ -360,6 +360,56 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates that an async call does not leave its Activity as the current Activity of a caller
+    /// whose own current Activity has already stopped, and so cannot be restored.
+    /// </summary>
+    [Fact]
+    public void AsyncCallsDoNotLeaveActivityCurrentWhenParentActivityIsStopped()
+    {
+        using var server = FoobarService.Start();
+        var testTags = new TestActivityTags();
+        var interceptorOptions = new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags };
+        var client = FoobarService.ConstructRpcClient(server.Target, new ClientTracingInterceptor(interceptorOptions));
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        Func<IDisposable>[] asyncCalls =
+        [
+            () => client.UnaryAsync(FoobarService.DefaultRequestMessage, cancellationToken: cancellationToken),
+            () => client.ClientStreaming(cancellationToken: cancellationToken),
+            () => client.ServerStreaming(FoobarService.DefaultRequestMessage, cancellationToken: cancellationToken),
+            () => client.DuplexStreaming(cancellationToken: cancellationToken),
+        ];
+
+        foreach (var asyncCall in asyncCalls)
+        {
+            Activity.Current = null;
+
+            using var parentActivity = new Activity("foo");
+            parentActivity.SetIdFormat(ActivityIdFormat.W3C);
+            parentActivity.Start();
+
+            // Stop the Activity on a copy of the execution context so that it stays current here,
+            // like in a long-running flow which outlives the operation that started it.
+            ExecutionContext.Run(ExecutionContext.Capture()!, _ => parentActivity.Stop(), null);
+
+            Assert.True(parentActivity.IsStopped);
+            Assert.Equal(parentActivity, Activity.Current);
+
+            using var activityListener = new InterceptorActivityListener(testTags);
+            using var call = asyncCall();
+
+            var activity = activityListener.Activity;
+
+            Assert.NotNull(activity);
+            Assert.Equal(parentActivity.SpanId, activity.ParentSpanId);
+
+            // A stopped Activity cannot be made current again, but the Activity of the call must not stay
+            // current, otherwise each later call of the caller becomes a child of the one before it.
+            Assert.Null(Activity.Current);
+        }
+    }
+
+    /// <summary>
     /// Validates that non protobuf payloads do not cause interceptor failures
     /// when message event recording is enabled.
     /// </summary>
