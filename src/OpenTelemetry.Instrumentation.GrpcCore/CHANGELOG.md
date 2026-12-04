@@ -38,7 +38,7 @@
 
 * Fixed disposing a client call changing the current `Activity` of the
   operation that disposes it.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6179](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6179))
 
 ## 1.0.0-beta.20
 
