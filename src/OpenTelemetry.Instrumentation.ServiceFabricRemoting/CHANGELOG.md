@@ -4,7 +4,7 @@
 
 * Server spans for requests with a method name longer than 256 characters now
   use the default span name.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6177](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6177))
 
 ## 1.21.0-beta.1
 
