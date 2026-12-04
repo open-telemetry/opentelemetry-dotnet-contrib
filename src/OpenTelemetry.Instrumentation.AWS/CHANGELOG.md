@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+* Added the `aws.dynamodb.*` span attributes that the semantic conventions
+  defined for DynamoDB operations, such as `aws.dynamodb.limit`.
+  `BatchGetItem` and `BatchWriteItem` spans now also set
+  `aws.dynamodb.table_names`.
+  ([#6140](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6140))
+
+* **Breaking Change**: Failed AWS SDK calls no longer export the exception
+  message as the span status description, nor record the exception as an
+  `exception` event or the `exception.message` and `exception.stacktrace`
+  span attributes by default, as the message returned by an AWS service may
+  quote sensitive values from the request. The event and attributes are now
+  only recorded when the new `AWSClientInstrumentationOptions.RecordException`
+  option is set to `true`.
+  ([#5862](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5862))
+
 ## 1.21.0
 
 Released 2026-Nov-11

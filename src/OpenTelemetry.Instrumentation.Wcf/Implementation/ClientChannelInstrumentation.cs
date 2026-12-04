@@ -173,24 +173,8 @@ internal static class ClientChannelInstrumentation
         ActionMetadata actionMetadata,
         Uri? remoteAddressUri)
     {
-        var tags = new List<KeyValuePair<string, object?>>();
-
-        if (options?.EmitOldRpcAttributes is true)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcSystem, WcfInstrumentationConstants.WcfSystemValue));
-            tags.Add(new(SemanticConventions.AttributeRpcService, actionMetadata.ContractName));
-
-            if (options.EmitNewRpcAttributes is not true)
-            {
-                tags.Add(new(SemanticConventions.AttributeRpcMethod, actionMetadata.OperationName));
-            }
-        }
-
-        if (options?.EmitNewRpcAttributes is true)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcMethod, WcfInstrumentationConstants.GetRpcMethod(actionMetadata.ContractName, actionMetadata.OperationName)));
-            tags.Add(new(SemanticConventions.AttributeRpcSystemName, WcfInstrumentationConstants.WcfSystemValue));
-        }
+        var tags = new List<KeyValuePair<string, object?>>(WcfRpcTagHelper.DefaultTagCapacity);
+        WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
 
         if (remoteAddressUri != null)
         {

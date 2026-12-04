@@ -8,6 +8,14 @@
   attribute is renamed to `rpc.status_code`.
   ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
 
+* **Breaking Change**: Fixed missing gRPC attributes on the server span for an
+  unimplemented method or service, when gRPC support is on. The span now has
+  `rpc.method` set to `_OTHER`, `rpc.method_original` set to the called method,
+  the name `grpc` and the status `Error`. For a recognized method,
+  `rpc.method_original` preserves the requested name when it differs from the
+  registered name.
+  ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
+
 * Fixed samplers not seeing request attributes, such as `http.request.method`
   and `url.path`, when a non-W3C propagator (for example B3) extracts a parent
   that ASP.NET Core did not see.

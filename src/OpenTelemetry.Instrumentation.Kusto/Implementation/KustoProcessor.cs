@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Kusto.Language;
 using Kusto.Language.Editor;
+using Kusto.Language.Parsing;
 using Kusto.Language.Syntax;
 
 namespace OpenTelemetry.Instrumentation.Kusto.Implementation;
@@ -18,6 +19,19 @@ namespace OpenTelemetry.Instrumentation.Kusto.Implementation;
 /// </summary>
 internal static class KustoProcessor
 {
+    // The deepest nesting of brackets, and the largest number of function bodies and operators that take a nested
+    // query, that a query may have and still be parsed. The count of nested constructs applies to control commands
+    // too, as they can contain queries (after a ';' or '<|', or as the body of a function). This is far more than
+    // queries have in practice, and little enough for the parser to need only a small part of the stack of a thread
+    // to parse it.
+    private const int MaxQueryNesting = 64;
+
+    // Control commands are parsed with a different grammar, in which the time to parse doubles with each level of
+    // nesting (a command nested in the body of another, or a bracket nested within a bracket), so the limits for
+    // them are much lower. A command of a few hundred characters can otherwise take minutes to parse.
+    private const int MaxCommandBracketDepth = 6;
+    private const int MaxNestedCommands = 1;
+
     // Because we're not doing semantic analysis for queries, we can reuse the default global state (which includes all built-in functions and types)
     private static readonly GlobalState KustoParserGlobalState = GlobalState.Default.WithCache();
 
@@ -59,6 +73,14 @@ internal static class KustoProcessor
         // Deliberately not ParseAndAnalyze: binding computes the result schema of every operator, and the
         // size of that schema (hence the time and memory spent) can grow exponentially with the length of
         // the query (e.g. a chain of self-joins), which is not acceptable on the client's request path.
+        // The parser recurses once for each level of nesting and cannot be interrupted, so text that nests
+        // too deeply is not parsed at all. As with a query that can't be sanitized completely, neither a
+        // summary nor the query text is recorded for it.
+        if (IsTooNestedToParse(query))
+        {
+            return default;
+        }
+
         var code = KustoCode.Parse(query, KustoParserGlobalState);
 
         if (shouldSummarize)
@@ -77,7 +99,12 @@ internal static class KustoProcessor
 
         if (shouldSanitize)
         {
-            if (TrySanitize(code, out var sanitizedText))
+            // Like the summary, the query text can't be confidently sanitized when the query has syntax errors.
+            // The parser recovers by guessing where a token ends (for example, a string literal that is still
+            // open at a line break ends there), so the rest of what was written as a literal value is parsed as
+            // query syntax, where it is not redacted or can even change how the rest of the query is treated.
+            // Omit the query text rather than emit a partially-redacted value.
+            if (!code.Syntax.ContainsSyntaxDiagnostics && TrySanitize(code, out var sanitizedText))
             {
                 sanitized = sanitizedText;
             }
@@ -86,10 +113,108 @@ internal static class KustoProcessor
         return new KustoStatementInfo(summarized, sanitized);
     }
 
+    /// <summary>
+    /// Determines whether the text nests so deeply that parsing it risks overflowing the stack, or taking
+    /// an excessive amount of time, so that it should not be parsed.
+    /// </summary>
+    /// <remarks>
+    /// Only the tokens of the text are examined, so brackets in literals and comments are not counted.
+    /// Bracket depth alone is not enough as some operators nest without brackets (<c>macro-expand</c>), or in
+    /// a way the brackets do not show, because the closing bracket of the enclosing construct is shared.
+    /// </remarks>
+    /// <param name="text">The text to check.</param>
+    /// <returns><see langword="true"/> if the text should not be parsed.</returns>
+    private static bool IsTooNestedToParse(string text)
+    {
+        var isCommand = KustoCode.GetKind(text) == CodeKinds.Command;
+        var maxDepth = isCommand ? MaxCommandBracketDepth : MaxQueryNesting;
+
+        var depth = 0;
+        var nested = 0;
+        var nestedCommands = 0;
+        var previous = SyntaxKind.None;
+
+        foreach (var token in TokenParser.ParseTokens(text, KustoParserGlobalState.ParseOptions))
+        {
+            var kind = token.Kind;
+
+            switch (kind)
+            {
+                case SyntaxKind.OpenParenToken:
+                case SyntaxKind.OpenBracketToken:
+                case SyntaxKind.OpenBraceToken:
+                    depth++;
+
+                    // The body of a function, as opposed to a bag of properties: () { ... }
+                    if (kind == SyntaxKind.OpenBraceToken && previous == SyntaxKind.CloseParenToken)
+                    {
+                        nested++;
+                    }
+
+                    break;
+
+                case SyntaxKind.CloseParenToken:
+                case SyntaxKind.CloseBracketToken:
+                case SyntaxKind.CloseBraceToken:
+                    depth = Math.Max(0, depth - 1);
+                    break;
+
+                case SyntaxKind.DotToken when isCommand && previous == SyntaxKind.LessThanBarToken:
+                    // A command nested in the text of another: .execute database script <| .set T <| ...
+                    if (++nestedCommands > MaxNestedCommands)
+                    {
+                        return true;
+                    }
+
+                    break;
+
+                default:
+                    if (IsNestedQueryKeyword(kind))
+                    {
+                        nested++;
+                    }
+
+                    break;
+            }
+
+            // The count of nested constructs is not reduced when they end: the check is for text that
+            // repeats them without end, and the brackets that close them need not nest at all (a union of
+            // parenthesized queries, one after the other, is as costly to parse as one inside the other).
+            if (depth > maxDepth || nested > MaxQueryNesting)
+            {
+                return true;
+            }
+
+            previous = kind;
+        }
+
+        return false;
+    }
+
+    private static bool IsNestedQueryKeyword(SyntaxKind kind) =>
+        kind is SyntaxKind.UnionKeyword
+            or SyntaxKind.ForkKeyword
+            or SyntaxKind.MacroExpandKeyword
+            or SyntaxKind.FacetKeyword
+            or SyntaxKind.GraphMatchKeyword
+            or SyntaxKind.GraphShortestPathsKeyword
+            or SyntaxKind.GraphToTableKeyword
+            or SyntaxKind.MakeGraphKeyword
+            or SyntaxKind.MvApplyKeyword
+            or SyntaxKind.PartitionKeyword
+            or SyntaxKind.PartitionByKeyword
+            or SyntaxKind.PartitionedByKeyword
+            or SyntaxKind.MaterializeKeyword
+            or SyntaxKind.MaterializedViewCombineKeyword
+            or SyntaxKind.ToScalarKeyword
+            or SyntaxKind.ToTableKeyword
+            or SyntaxKind.ExternalDataKeyword
+            or SyntaxKind.External_DataKeyword;
+
     private static bool TrySanitize(KustoCode code, [NotNullWhen(true)] out string? sanitized)
     {
         // Collect nodes that need replacements
-        var collector = new SanitizerVisitor();
+        var collector = new SanitizerVisitor(code.Text);
         try
         {
             code.Syntax.Accept(collector);
@@ -175,6 +300,15 @@ internal static class KustoProcessor
 #endif
 
         private readonly List<TextEdit> edits = [];
+        private readonly string text;
+
+        // The end of the text that has already been redacted as raw data, so nothing in it is redacted again.
+        private int redactedUntil;
+
+        public SanitizerVisitor(string text)
+        {
+            this.text = text;
+        }
 
         public IReadOnlyList<TextEdit> Edits => this.edits;
 
@@ -249,6 +383,46 @@ internal static class KustoProcessor
 #endif
         }
 
+        private static bool HasChildNodeAfter(SyntaxNode node, int index)
+        {
+            for (var i = index + 1; i < node.ChildCount; i++)
+            {
+                if (node.GetChild(i) is SyntaxNode)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static int GetCloseBracketStart(SyntaxNode node, int index, int defaultValue)
+        {
+            for (var i = index + 1; i < node.ChildCount; i++)
+            {
+                if (node.GetChild(i) is SyntaxToken { Kind: SyntaxKind.CloseBracketToken } close)
+                {
+                    return close.TextStart;
+                }
+            }
+
+            return defaultValue;
+        }
+
+        private int GetUnbracketedInlineDataEnd(SyntaxNode node)
+        {
+            var nextToken = node.GetLastToken(includeZeroWidthTokens: true)?.GetNextToken();
+            if (nextToken is null or { Kind: SyntaxKind.EndOfTextToken })
+            {
+                return this.text.Length;
+            }
+
+            // In a database script the next command's first token holds the trailing data trivia.
+            // Preserve the line break and indentation before that command.
+            var lineBreakStart = TextFacts.GetLastLineBreakStart(nextToken.Trivia);
+            return lineBreakStart >= 0 ? nextToken.TriviaStart + lineBreakStart : nextToken.TextStart;
+        }
+
         private void VisitChildren(SyntaxNode node)
         {
             if (node != null)
@@ -260,17 +434,39 @@ internal static class KustoProcessor
                     {
                         childNode.Accept(this);
                     }
-                    else if (child is SyntaxToken token
-                        && (token.Kind == SyntaxKind.InputTextToken || LiteralTokenKinds.Contains(token.Kind)))
+                    else if (child is SyntaxToken token)
                     {
-                        // Raw inline data after "<|" (e.g. ".ingest inline" rows) is a single token, not a
-                        // parsed expression, so the literal visitors never see it. Redact the whole payload.
-                        // The same applies to a literal token a node holds directly (e.g. the boolean in a
-                        // control command) rather than wrapped in a literal expression.
-                        this.edits.Add(CreatePlaceholder(token));
+                        if (token.Kind == SyntaxKind.LessThanBarToken && !HasChildNodeAfter(node, i))
+                        {
+                            // Include trailing trivia in the raw inline data after "<|", such as a URL suffix that
+                            // the lexer treats as a comment.
+                            this.RedactRawText(token.TextStart + token.Width, this.GetUnbracketedInlineDataEnd(node), " ?");
+                        }
+                        else if (token.Kind == SyntaxKind.OpenBracketToken && !HasChildNodeAfter(node, i))
+                        {
+                            // The same applies to raw inline data in brackets, which ends at the closing bracket. A
+                            // comment inside the brackets is trivia of the closing bracket, so it is not in the data
+                            // token either.
+                            this.RedactRawText(token.TextStart + token.Width, GetCloseBracketStart(node, i, this.text.Length), "?");
+                        }
+                        else if ((token.Kind == SyntaxKind.InputTextToken || LiteralTokenKinds.Contains(token.Kind))
+                            && token.TextStart + token.Width > this.redactedUntil)
+                        {
+                            // Raw inline data is a single token, not a parsed expression, so the literal visitors
+                            // never see it. Redact the whole payload. The same applies to a literal token a node
+                            // holds directly (e.g. the boolean in a control command) rather than wrapped in a
+                            // literal expression.
+                            this.edits.Add(CreatePlaceholder(token));
+                        }
                     }
                 }
             }
+        }
+
+        private void RedactRawText(int start, int end, string placeholder)
+        {
+            this.edits.Add(TextEdit.Replacement(start, end - start, placeholder));
+            this.redactedUntil = end;
         }
 
         private void RedactSkippedTokens(SyntaxNode node)
