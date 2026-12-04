@@ -904,6 +904,88 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Fact]
+    public void PopTelemetryState_ReturnsNullForMissingOrUncorrelatedReply()
+    {
+        var owner = new object();
+        using var request = CreateTwoWayRequest();
+        var state = new RequestTelemetryState { Owner = owner };
+        Assert.True(RequestTelemetryStateTracker.PushTelemetryState(request, state, TimeSpan.FromMinutes(5), _ => { }));
+
+        try
+        {
+            using var replyWithoutRelatesTo = Message.CreateMessage(MessageVersion.Soap11WSAddressing10, "urn:reply");
+
+            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(owner, null));
+            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(owner, replyWithoutRelatesTo));
+
+            // The request is still outstanding.
+            using var reply = CreateReply(request.Headers.MessageId!);
+            Assert.Same(state, RequestTelemetryStateTracker.PopTelemetryState(owner, reply));
+        }
+        finally
+        {
+            RequestTelemetryStateTracker.RemoveTelemetryStates(owner);
+        }
+    }
+
+    [Fact]
+    public void RemoveTelemetryState_IgnoresNullOrUntrackedState()
+    {
+        var owner = new object();
+        using var request = CreateTwoWayRequest();
+        var state = new RequestTelemetryState { Owner = owner };
+        Assert.True(RequestTelemetryStateTracker.PushTelemetryState(request, state, TimeSpan.FromMinutes(5), _ => { }));
+
+        try
+        {
+            RequestTelemetryStateTracker.RemoveTelemetryState(null);
+            RequestTelemetryStateTracker.RemoveTelemetryState(new RequestTelemetryState { Owner = owner });
+
+            using var reply = CreateReply(request.Headers.MessageId!);
+            Assert.Same(state, RequestTelemetryStateTracker.PopTelemetryState(owner, reply));
+        }
+        finally
+        {
+            RequestTelemetryStateTracker.RemoveTelemetryStates(owner);
+        }
+    }
+
+    [Fact]
+    public void RemoveTelemetryState_RemovesLaterDuplicateWithoutDisturbingOrder()
+    {
+        var owner = new object();
+        var messageId = new UniqueId(Guid.NewGuid());
+        using var firstRequest = CreateTwoWayRequest(messageId);
+        using var secondRequest = CreateTwoWayRequest(messageId);
+        using var thirdRequest = CreateTwoWayRequest(messageId);
+        var first = new RequestTelemetryState { Owner = owner };
+        var second = new RequestTelemetryState { Owner = owner };
+        var third = new RequestTelemetryState { Owner = owner };
+
+        Assert.True(RequestTelemetryStateTracker.PushTelemetryState(firstRequest, first, TimeSpan.FromMinutes(5), _ => { }));
+        Assert.True(RequestTelemetryStateTracker.PushTelemetryState(secondRequest, second, TimeSpan.FromMinutes(5), _ => { }));
+        Assert.True(RequestTelemetryStateTracker.PushTelemetryState(thirdRequest, third, TimeSpan.FromMinutes(5), _ => { }));
+
+        try
+        {
+            // Removing an entry that is not at the head of the queue (e.g. after a send failure)
+            // must keep the remaining requests in send order.
+            RequestTelemetryStateTracker.RemoveTelemetryState(second);
+
+            using var firstReply = CreateReply(messageId);
+            using var secondReply = CreateReply(messageId);
+            using var thirdReply = CreateReply(messageId);
+            Assert.Same(first, RequestTelemetryStateTracker.PopTelemetryState(owner, firstReply));
+            Assert.Same(third, RequestTelemetryStateTracker.PopTelemetryState(owner, secondReply));
+            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(owner, thirdReply));
+        }
+        finally
+        {
+            RequestTelemetryStateTracker.RemoveTelemetryStates(owner);
+        }
+    }
+
+    [Fact]
     public void Send_TwoWaySuccessCompletesTelemetryWhenReplyArrives()
     {
         var enrichEvents = new List<string>();
@@ -1057,6 +1139,49 @@ public class InstrumentedChannelAsyncCallbackTests
 
         Assert.Same(expectedReply, reply);
         Assert.Equal(ActivityStatusCode.Unset, Assert.Single(stoppedActivities).Status);
+    }
+
+    [Fact]
+    public void EndWaitForMessage_ForwardsToInnerChannel()
+    {
+        var channel = new InstrumentedDuplexChannel(new RecordingDuplexChannel(), TimeSpan.FromSeconds(1));
+
+        var asyncResult = channel.BeginWaitForMessage(TimeSpan.FromSeconds(1), callback: null, state: null);
+
+        Assert.True(channel.EndWaitForMessage(asyncResult));
+    }
+
+    [Fact]
+    public void Send_FilteredRequestWithoutActionKeepsCorrelationSlot()
+    {
+        try
+        {
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions
+            {
+                OutgoingRequestFilter = _ => false,
+                SuppressDownstreamInstrumentation = false,
+            };
+
+            var inner = new RecordingDuplexChannel();
+            var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromMinutes(5));
+            using var request = Message.CreateMessage(MessageVersion.Soap11WSAddressing10, action: null);
+            request.Headers.MessageId = new UniqueId(Guid.NewGuid());
+            Assert.Null(request.Headers.Action);
+
+            channel.Send(request);
+
+            // A two-way request without an action is still tracked so its reply cannot be
+            // matched to a later request with the same message ID.
+            using var reply = CreateReply(request.Headers.MessageId!);
+            var state = RequestTelemetryStateTracker.PopTelemetryState(channel, reply);
+            Assert.NotNull(state);
+            Assert.True(state.RequiresCorrelation);
+            Assert.Null(state.Activity);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+        }
     }
 
     [Fact]
