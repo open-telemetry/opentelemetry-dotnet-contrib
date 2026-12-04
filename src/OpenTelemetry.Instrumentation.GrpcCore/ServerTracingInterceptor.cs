@@ -214,7 +214,7 @@ public class ServerTracingInterceptor : Interceptor
             }
 
             var activity = GrpcCoreInstrumentation.ActivitySource.StartActivity(
-                this.FullServiceName,
+                GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
                 ActivityKind.Server,
                 currentContext ?? default,
                 tags: this.CreateActivityTags(options.AdditionalTags));

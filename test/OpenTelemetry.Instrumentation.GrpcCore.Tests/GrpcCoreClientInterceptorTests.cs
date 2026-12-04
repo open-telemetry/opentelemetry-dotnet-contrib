@@ -328,6 +328,61 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates that a call without a method creates an activity named
+    /// after the RPC system.
+    /// </summary>
+    [Fact]
+    public void BlockingUnaryCallWithoutMethodCreatesActivityNamedGrpc()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            default(ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>),
+            static (request, _) => request);
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(GrpcTagHelper.RpcSystemGrpc, activity.OperationName);
+    }
+
+    /// <summary>
+    /// Validates the name of the activity that a call creates for its method.
+    /// </summary>
+    /// <param name="serviceName">The service name of the method.</param>
+    /// <param name="methodName">The name of the method.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    [Theory]
+    [InlineData("/Service", "other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other", "Service/other")]
+    public void BlockingUnaryCallCreatesActivityNamedForMethod(string serviceName, string methodName, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var method = new Method<NonProtobufPayload, NonProtobufPayload>(
+            MethodType.Unary,
+            serviceName,
+            methodName,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller);
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(method, "localhost", default),
+            static (request, _) => request);
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
+    }
+
+    /// <summary>
     /// Validates that the RPC and server attributes of a unary call are available to the sampler.
     /// </summary>
     [Fact]

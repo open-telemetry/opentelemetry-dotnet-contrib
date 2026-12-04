@@ -86,13 +86,13 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         bool recordException)
     {
         this.host = host;
-        this.FullServiceName = fullServiceName?.Trim('/') ?? "unknownservice/unknownmethod";
+        this.FullServiceName = GrpcTagHelper.RemoveLeadingSlash(fullServiceName ?? string.Empty);
         this.recordMessageEvents = recordMessageEvents;
         this.recordException = recordException;
     }
 
     /// <summary>
-    /// Gets the full name of the service.
+    /// Gets the full name of the service, or an empty string if it is not available.
     /// </summary>
     protected string FullServiceName { get; }
 
@@ -192,10 +192,10 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         List<KeyValuePair<string, object?>> tags = [new(SemanticConventions.AttributeRpcSystemName, GrpcTagHelper.RpcSystemGrpc)];
 
-        if (string.Equals(this.FullServiceName, GrpcTagHelper.GrpcMethodOther, StringComparison.Ordinal))
+        if (GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
         {
             tags.Add(new(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther));
-            tags.Add(new(SemanticConventions.AttributeRpcMethodOriginal, this.FullServiceName));
+            tags.Add(new(SemanticConventions.AttributeRpcMethodOriginal, this.FullServiceName.Length > 0 ? this.FullServiceName : null));
         }
         else
         {
@@ -227,7 +227,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         this.activity = activity;
 
-        if (activity != null && string.Equals(this.FullServiceName, GrpcTagHelper.GrpcMethodOther, StringComparison.Ordinal))
+        if (activity != null && GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
         {
             activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
         }
@@ -423,7 +423,9 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             // Only log once per call so a peer cannot also flood the log.
             if (Interlocked.Exchange(ref this.messageEventLimitLogged, 1) == 0)
             {
-                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(this.FullServiceName, MaxMessageEvents);
+                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcMethodOther,
+                    MaxMessageEvents);
             }
 
             return;

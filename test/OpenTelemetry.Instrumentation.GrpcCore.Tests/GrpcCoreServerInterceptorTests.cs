@@ -191,6 +191,34 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates the name of the activity that a call starts for its method.
+    /// </summary>
+    /// <param name="method">The method name.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData(null, GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("//Service/other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other", "Service/other")]
+    public async Task UnaryServerHandlerStartsActivityNamedForMethod(string? method, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], method),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
+    }
+
+    /// <summary>
     /// Validates that baggage sent with one RPC is not visible to an RPC that
     /// is already in flight, or to RPCs that start afterwards, when a baggage
     /// holder exists in the execution context the RPCs are started in.
@@ -323,7 +351,7 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
 
         await interceptor.UnaryServerHandler(
             FoobarService.DefaultRequestMessage,
-            new TestServerCallContext([], "example.com:50051"),
+            new TestServerCallContext([], host: "example.com:50051"),
             (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
 
         GrpcCoreClientInterceptorTests.ValidateSamplingTags(Assert.Single(samplingParameters), activityListener.Activity, FoobarService.UnaryMethod, "example.com", 50051);
@@ -348,7 +376,7 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
 
         await interceptor.UnaryServerHandler(
             FoobarService.DefaultRequestMessage,
-            new TestServerCallContext([], host),
+            new TestServerCallContext([], host: host),
             (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
 
         GrpcCoreClientInterceptorTests.ValidateServerAttributes(activityListener.Activity, expectedServerAddress, expectedServerPort);
