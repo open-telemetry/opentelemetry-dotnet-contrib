@@ -10,6 +10,11 @@
   attribute.
   ([#5877](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5877))
 
+* Fixed baggage from one invocation being visible to other invocations that
+  the execution environment processes at the same time (Lambda Managed
+  Instances), and to later invocations.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0
 
 Released 2026-Nov-11
