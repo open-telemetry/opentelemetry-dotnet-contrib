@@ -3,12 +3,14 @@
 
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 using OpenTelemetry.Exporter.Geneva.MsgPack;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Resources;
 
 namespace OpenTelemetry.Exporter.Geneva.Tests;
 
-public class MsgPackLogExporterTests
+public class MsgPackLogExporterTests : IDisposable
 {
     private readonly Socket? server;
     private readonly string path = string.Empty;
@@ -34,9 +36,7 @@ public class MsgPackLogExporterTests
         }
     }
 
-#pragma warning disable xUnit1013 // Public method should be marked as test. This is a common use case: https://xunit.net/docs/shared-context
     public void Dispose()
-#pragma warning restore xUnit1013 // Public method should be marked as test
     {
         this.server?.Dispose();
         try
@@ -66,6 +66,79 @@ public class MsgPackLogExporterTests
             ConnectionString = this.connectionString + ";PrivatePreviewLogMessagePackStringSizeLimit=65360",
         };
         using var exporter = new MsgPackLogExporter(exporterOptions, () => Resource.Empty);
+    }
+
+    [Fact]
+    public void Export_RejectsOnlyRecordsOverThePayloadLimit()
+    {
+        var options = new GenevaExporterOptions
+        {
+            ConnectionString = this.connectionString + ";PrivatePreviewLogMessagePackStringSizeLimit=65360",
+        };
+        using var exporter = new MsgPackLogExporter(options, () => Resource.Empty);
+        using var receiver = this.server?.Accept();
+        List<LogRecord> records = [];
+        using var factory = LoggerFactory.Create(builder => builder.AddOpenTelemetry(o => o.AddInMemoryExporter(records)));
+        var logger = factory.CreateLogger("SizeLimit");
+        List<ArraySegment<byte>> sent = [];
+        exporter.DataTransportListener = sent.Add;
+        var logPadding = LoggerMessage.Define<string>(LogLevel.Information, default, "{Padding}");
+        logPadding(logger, "x", null);
+        using var sample = new Batch<LogRecord>([records[0]], 1);
+        Assert.Equal(ExportResult.Success, exporter.Export(sample));
+        var overhead = Assert.Single(sent).Count - 1;
+        sent.Clear();
+
+        var padding = new string('x', MsgPackLogExporter.BUFFER_SIZE - overhead);
+        logPadding(logger, padding + "x", null);
+        logPadding(logger, padding, null);
+        using var batch = new Batch<LogRecord>([records[1], records[2]], 2);
+        Assert.Equal(ExportResult.Failure, exporter.Export(batch));
+        Assert.Equal(MsgPackLogExporter.BUFFER_SIZE, Assert.Single(sent).Count);
+    }
+
+    [Fact]
+    public async Task FirstExportDoesNotBlockAnotherExportFromResourceCallback()
+    {
+        List<LogRecord> records = [];
+        using var factory = LoggerFactory.Create(builder => builder.AddOpenTelemetry(o => o.AddInMemoryExporter(records)));
+        LoggerMessage.Define(LogLevel.Information, default, "test")(factory.CreateLogger("Reentrant"), null);
+        using var outer = new Batch<LogRecord>([records[0]], 1);
+        using var inner = new Batch<LogRecord>([records[0]], 1);
+        using var completed = new ManualResetEventSlim();
+        Task<ExportResult>? nested = null;
+        var completedInsideCallback = false;
+        var callbacks = 0;
+        MsgPackLogExporter? exporter = null;
+        Resource GetResource()
+        {
+            if (Interlocked.Increment(ref callbacks) == 1)
+            {
+                nested = Task.Run(
+                    () =>
+                    {
+                        try
+                        {
+                            return exporter!.Export(inner);
+                        }
+                        finally
+                        {
+                            completed.Set();
+                        }
+                    },
+                    TestContext.Current.CancellationToken);
+                completedInsideCallback = completed.Wait(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            }
+
+            return Resource.Empty;
+        }
+
+        using var owner = exporter = new(new() { ConnectionString = this.connectionString }, GetResource);
+        using var receiver = this.server?.Accept();
+        Assert.Equal(ExportResult.Success, owner.Export(outer));
+        Assert.NotNull(nested);
+        Assert.Equal(ExportResult.Success, await nested);
+        Assert.True(completedInsideCallback, "Nested export could not finish until resource initialization returned.");
     }
 
     private static string GenerateTempFilePath()

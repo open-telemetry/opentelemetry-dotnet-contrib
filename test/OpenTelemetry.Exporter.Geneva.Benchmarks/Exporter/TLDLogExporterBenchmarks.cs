@@ -34,6 +34,7 @@ public class TLDLogExporterBenchmarks
     private readonly LogRecord logRecord;
     private readonly Batch<LogRecord> batch;
     private readonly MsgPackLogExporter msgPackExporter;
+    private readonly MsgPackLogExporter.SerializationBuffer serializationBuffer;
     private readonly TldLogExporter tldExporter;
     private readonly ILoggerFactory loggerFactoryForMsgPack;
 
@@ -51,6 +52,7 @@ public class TLDLogExporterBenchmarks
                 },
             },
             () => Resource.Empty);
+        this.serializationBuffer = this.msgPackExporter.RentBuffer();
 
         this.tldExporter = new TldLogExporter(new GenevaExporterOptions()
         {
@@ -84,7 +86,7 @@ public class TLDLogExporterBenchmarks
 
     [Benchmark]
     public void MsgPack_SerializeLogRecord()
-        => this.msgPackExporter.SerializeLogRecord(this.logRecord);
+        => this.msgPackExporter.SerializeLogRecord(this.logRecord, this.serializationBuffer);
 
     [Benchmark]
     public void TLD_SerializeLogRecord()
@@ -104,6 +106,7 @@ public class TLDLogExporterBenchmarks
         this.batch.Dispose();
         this.loggerFactoryForMsgPack.Dispose();
         this.tldExporter.Dispose();
+        this.serializationBuffer.Return();
         this.msgPackExporter.Dispose();
     }
 

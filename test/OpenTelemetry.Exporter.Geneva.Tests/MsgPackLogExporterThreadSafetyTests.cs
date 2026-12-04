@@ -3,7 +3,7 @@
 
 #nullable disable
 
-using System.Runtime.CompilerServices;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using OpenTelemetry.Exporter.Geneva.MsgPack;
@@ -21,16 +21,22 @@ namespace OpenTelemetry.Exporter.Geneva.Tests;
 public class MsgPackLogExporterThreadSafetyTests
 {
     [Fact]
-    public void SerializeLogRecord_ConcurrentThreads_ProducesValidMsgPack()
+    public async Task Export_ConcurrentThreads_ProducesValidMsgPack()
     {
         var exporterOptions = new GenevaExporterOptions();
+        using var capturedPayload = new ThreadLocal<ArraySegment<byte>>();
+        using var server = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+            ? null
+            : new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.IP);
+        var path = GetRandomFilePath();
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
             exporterOptions.ConnectionString = "EtwSession=OpenTelemetry";
         }
         else
         {
-            var path = GetRandomFilePath();
+            server.Bind(new UnixDomainSocketEndPoint(path));
+            server.Listen(1);
             exporterOptions.ConnectionString = "Endpoint=unix:" + path;
         }
 
@@ -44,14 +50,29 @@ public class MsgPackLogExporterThreadSafetyTests
         var resource = new Resource(resourceAttributes);
 
         using var exporter = new MsgPackLogExporter(exporterOptions, () => resource);
+        using var receiver = server?.Accept();
+        var drain = Task.CompletedTask;
+        if (receiver != null)
+        {
+            File.Delete(path);
+            receiver.ReceiveTimeout = 30000;
+            drain = Task.Run(
+                () =>
+                {
+                    var bytes = new byte[8192];
+                    while (receiver.Receive(bytes) != 0)
+                    {
+                    }
+                },
+                TestContext.Current.CancellationToken);
+        }
+
+        exporter.DataTransportListener = data => capturedPayload.Value = data;
 
         const int threadCount = 8;
         const int iterationsPerThread = 50;
-        var barrier = new Barrier(threadCount);
+        using var barrier = new Barrier(threadCount);
         Exception exception = null;
-
-        // Create a real activity to serialize
-        var sourceName = GetTestMethodName();
 
         var threads = new Thread[threadCount];
         for (var t = 0; t < threadCount; t++)
@@ -79,14 +100,15 @@ public class MsgPackLogExporterThreadSafetyTests
 
                         var logRecord = Assert.Single(logRecords);
 
-                        var serialized = exporter.SerializeLogRecord(logRecord);
+                        using var batch = new Batch<LogRecord>([logRecord], 1);
+                        Assert.Equal(ExportResult.Success, exporter.Export(batch));
+                        var serialized = capturedPayload.Value;
 
                         // Validate: the serialized data must be valid MessagePack
                         // representing a proper Fluentd Forward Mode message.
                         try
                         {
-                            var data = new byte[serialized.Count];
-                            Array.Copy(serialized.Array!, serialized.Offset, data, 0, serialized.Count);
+                            var data = serialized.AsMemory();
 
                             var msgPackReader = new MessagePack.MessagePackReader(data);
 
@@ -170,13 +192,13 @@ public class MsgPackLogExporterThreadSafetyTests
             Assert.True(thread.Join(TimeSpan.FromSeconds(30)));
         }
 
+        exporter.Dispose();
+        await drain;
         if (exception != null)
         {
             throw exception;
         }
     }
-
-    private static string GetTestMethodName([CallerMemberName] string callingMethodName = "") => callingMethodName;
 
     private static string GetRandomFilePath()
     {
