@@ -11,7 +11,9 @@
 * **Breaking Change**: Fixed missing gRPC attributes on the server span for an
   unimplemented method or service, when gRPC support is on. The span now has
   `rpc.method` set to `_OTHER`, `rpc.method_original` set to the called method,
-  the name `grpc` and the status `Error`.
+  the name `grpc` and the status `Error`. For a recognized method,
+  `rpc.method_original` preserves the requested name when it differs from the
+  registered name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
 ## 1.21.0

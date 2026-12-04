@@ -81,10 +81,15 @@ public class GrpcTests
     }
 
     [Theory]
-    [InlineData("/package.Service/Method/", "/package.Service/Method")]
-    [InlineData("/grpc/package.Service/Method", "/grpc/package.Service/Method")]
-    [InlineData("/t1/package.Service/Method", "/{tenant}/package.Service/Method")]
-    public void OnStopActivityUsesRoutePatternOfImplementedMethod(string grpcMethod, string routePattern)
+    [InlineData("/package.Service/Method/", "/package.Service/Method", null)]
+    [InlineData("/grpc/package.Service/Method", "/grpc/package.Service/Method", null)]
+    [InlineData("/t1/package.Service/Method", "/{tenant}/package.Service/Method", null)]
+    [InlineData("/package.Service/method", "/package.Service/Method", "package.Service/method")]
+    [InlineData("/t1/package.service/method/", "/{tenant}/package.Service/Method", "package.service/method")]
+    public void OnStopActivityUsesRoutePatternOfImplementedMethod(
+        string grpcMethod,
+        string routePattern,
+        string? expectedRpcMethodOriginal)
     {
         // Arrange
         var listener = CreateListener();
@@ -100,7 +105,7 @@ public class GrpcTests
 
         AssertTag(activity, GrpcTagHelper.GrpcMethodTagName, null);
         AssertTag(activity, SemanticConventions.AttributeRpcMethod, "package.Service/Method");
-        AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, null);
+        AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, expectedRpcMethodOriginal);
     }
 
     [Theory]

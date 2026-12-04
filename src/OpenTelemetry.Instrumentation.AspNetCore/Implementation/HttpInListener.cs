@@ -408,7 +408,12 @@ internal class HttpInListener : ListenerHandler
                     if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern.PathSegments is
                         [.., { Parts: [RoutePatternLiteralPart service] }, { Parts: [RoutePatternLiteralPart method] }])
                     {
+                        var requestedMethod = GetGrpcMethodPath(grpcMethod.AsSpan()).TrimEnd('/');
                         grpcMethod = $"{service.Content}/{method.Content}";
+                        if (!requestedMethod.IsEmpty && !requestedMethod.SequenceEqual(grpcMethod.AsSpan()))
+                        {
+                            activity.SetTag(SemanticConventions.AttributeRpcMethodOriginal, requestedMethod.ToString());
+                        }
                     }
 #endif
 
@@ -437,16 +442,13 @@ internal class HttpInListener : ListenerHandler
                     activity.SetTag(SemanticConventions.AttributeHttpResponseStatusCode, TelemetryHelper.GetBoxedStatusCode(response.StatusCode));
                 }
 
-                // UsePathBase and Map restore their prefix to Request.Path, so keep the two route segments.
-                var path = context.Request.Path.Value ?? string.Empty;
-                var methodSeparator = path.AsSpan().TrimEnd('/').LastIndexOf('/');
-                var serviceStart = path.AsSpan(0, Math.Max(methodSeparator, 0)).LastIndexOf('/') + 1;
-
                 activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
                 activity.SetTag(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther);
+
+                // UsePathBase and Map restore their prefix to Request.Path, so keep the two route segments.
                 activity.SetTag(
                     SemanticConventions.AttributeRpcMethodOriginal,
-                    GrpcTagHelper.RemoveLeadingSlash(path[serviceStart..]));
+                    GetGrpcMethodPath(context.Request.Path.Value.AsSpan()).ToString());
                 AddGrpcAttributes(activity, context, grpcStatusCode, validStatusCode: true);
             }
 #endif
@@ -528,6 +530,16 @@ internal class HttpInListener : ListenerHandler
             return ExceptionPropertyFetcher.TryFetch(payload, out exc) && exc != null;
         }
     }
+
+#if NET
+    private static ReadOnlySpan<char> GetGrpcMethodPath(ReadOnlySpan<char> path)
+    {
+        var methodSeparator = path.TrimEnd('/').LastIndexOf('/');
+        var serviceStart = path[..Math.Max(methodSeparator, 0)].LastIndexOf('/') + 1;
+        var methodPath = path[serviceStart..];
+        return methodPath is ['/', ..] ? methodPath[1..] : methodPath;
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AddGrpcAttributes(
