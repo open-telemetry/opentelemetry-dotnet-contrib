@@ -8,6 +8,7 @@
 
 * Pool MessagePack log serialization buffers across export calls instead of
   retaining a 65,360-byte buffer for every thread that exports logs.
+  ([#6180](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6180))
 
 ## 1.21.0
 
