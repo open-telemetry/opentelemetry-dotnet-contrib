@@ -99,10 +99,13 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
 
         ActivitySource.AddActivityListener(activityListener);
 
+        var sampler = new WcfTestSampler();
+
         TracerProvider? tracerProvider = null;
         if (instrument)
         {
             tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .SetSampler(sampler)
                 .AddWcfInstrumentation(options =>
                 {
                     if (enrich)
@@ -195,6 +198,14 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
                 emitOldAttributes,
                 emitNewAttributes);
 
+            var incomingRequestTags = Assert.IsType<KeyValuePair<string, object?>[]>(sampler.IncomingRequestTags);
+            WcfSamplerTestHelpers.AssertIncomingRequestSamplingTags(
+                emitOldAttributes,
+                emitNewAttributes,
+                incomingRequestTags,
+                this.serviceBaseUri,
+                emptyOrNullAction);
+
             if (emitNewAttributes && !emitOldAttributes && !enrich && DockerHelper.IsAvailable(DockerPlatform.Linux))
             {
                 await WeaverTelemetryVerifier.VerifyAsync(
@@ -209,6 +220,7 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
         else
         {
             Assert.Empty(stoppedActivities);
+            Assert.Null(sampler.IncomingRequestTags);
         }
     }
 

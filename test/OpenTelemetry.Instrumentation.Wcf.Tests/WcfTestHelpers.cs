@@ -67,12 +67,14 @@ internal static class WcfTestHelpers
         {
             Assert.Equal(WcfInstrumentationActivitySource.OutgoingRequestActivityName, activity.DisplayName);
             var expectedRpcMethod = emitNewAttributes ? "http://opentelemetry.io/Service/ExecuteWithEmptyActionName" : "ExecuteWithEmptyActionName";
+            Assert.Contains(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcMethod);
             Assert.Equal(expectedRpcMethod, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeRpcMethod).Value);
         }
         else
         {
             Assert.Equal("http://opentelemetry.io/Service/Execute", activity.DisplayName);
             var expectedRpcMethod = emitNewAttributes ? "http://opentelemetry.io/Service/Execute" : "Execute";
+            Assert.Contains(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcMethod);
             Assert.Equal(expectedRpcMethod, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeRpcMethod).Value);
         }
 
@@ -85,12 +87,25 @@ internal static class WcfTestHelpers
             Assert.Equal(serviceBaseUri.Host, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeNetPeerName).Value);
             Assert.Equal(serviceBaseUri.Port, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeNetPeerPort).Value);
         }
+        else
+        {
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcSystem);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcService);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeNetPeerName);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeNetPeerPort);
+        }
 
         if (emitNewAttributes)
         {
             Assert.Equal(WcfInstrumentationConstants.WcfSystemValue, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeRpcSystemName).Value);
             Assert.Equal(serviceBaseUri.Host, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeServerAddress).Value);
             Assert.Equal(serviceBaseUri.Port, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeServerPort).Value);
+        }
+        else
+        {
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcSystemName);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeServerAddress);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeServerPort);
         }
 
         Assert.Equal(schemeTag, activity.TagObjects.FirstOrDefault(t => t.Key == WcfInstrumentationConstants.AttributeWcfChannelScheme).Value);
@@ -158,12 +173,25 @@ internal static class WcfTestHelpers
             Assert.Equal(serviceBaseUri.Host, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeNetHostName).Value);
             Assert.Equal(serviceBaseUri.Port, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeNetHostPort).Value);
         }
+        else
+        {
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcSystem);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcService);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeNetHostName);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeNetHostPort);
+        }
 
         if (emitNewAttributes)
         {
             Assert.Equal(WcfInstrumentationConstants.WcfSystemValue, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeRpcSystemName).Value);
             Assert.Equal(serviceBaseUri.Host, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeServerAddress).Value);
             Assert.Equal(serviceBaseUri.Port, activity.TagObjects.FirstOrDefault(t => t.Key == SemanticConventions.AttributeServerPort).Value);
+        }
+        else
+        {
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeRpcSystemName);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeServerAddress);
+            Assert.DoesNotContain(activity.TagObjects, t => t.Key == SemanticConventions.AttributeServerPort);
         }
 
         Assert.Equal("net.tcp", activity.TagObjects.FirstOrDefault(t => t.Key == WcfInstrumentationConstants.AttributeWcfChannelScheme).Value);
