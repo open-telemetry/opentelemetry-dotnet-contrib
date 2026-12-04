@@ -21,7 +21,7 @@ internal static class RequestTelemetryStateTracker
 
     public static bool PushTelemetryState(Message request, RequestTelemetryState telemetryState, TimeSpan timeout, Action<RequestTelemetryState> timeoutCallback)
     {
-        var messageId = request?.Headers.MessageId?.ToString();
+        var messageId = request.Headers.MessageId?.ToString();
         if (messageId == null)
         {
             return false;
@@ -49,7 +49,7 @@ internal static class RequestTelemetryStateTracker
         return true;
     }
 
-    public static RequestTelemetryState? PopTelemetryState(object owner, Message reply)
+    public static RequestTelemetryState? PopTelemetryState(object owner, Message? reply)
     {
         var relatesTo = reply?.Headers.RelatesTo?.ToString();
         return relatesTo == null ? null : PopTelemetryState(owner, relatesTo);
