@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.11
+
+Released 2026-Dec-04
+
 * Fix a stack overflow, or excessive CPU usage, when processing deeply nested
   queries and control commands. Text that nests too deeply to be parsed safely
   is no longer parsed, so neither `db.query.summary` nor `db.query.text` is
