@@ -320,6 +320,127 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Fact]
+    public void Send_TwoWaySuccessWithoutMessageIdCompletesActivity()
+    {
+        try
+        {
+            var stoppedActivities = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddInMemoryExporter(stoppedActivities)
+                .AddWcfInstrumentation()
+                .Build();
+
+            var inner = new RecordingDuplexChannel();
+            var channel = new InstrumentedDuplexChannel(inner, TimeSpan.MaxValue);
+            using var message = Message.CreateMessage(MessageVersion.Soap11, "urn:test");
+            message.Properties.Add(
+                TelemetryContextMessageProperty.Name,
+                new TelemetryContextMessageProperty(new Dictionary<string, ActionMetadata>
+                {
+                    ["urn:test"] = new ActionMetadata(contractName: null, operationName: "Test", isOneWay: false),
+                }));
+
+            channel.Send(message);
+
+            Assert.True(inner.SendCalled);
+            Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    [Fact]
+    public void Send_TwoWayCorrelationIsScopedToChannelWhenMessageIdsMatch()
+    {
+        try
+        {
+            var stoppedActivities = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddInMemoryExporter(stoppedActivities)
+                .AddWcfInstrumentation()
+                .Build();
+
+            var messageId = new UniqueId(Guid.NewGuid());
+            var firstInner = new RecordingDuplexChannel();
+            var firstChannel = new InstrumentedDuplexChannel(firstInner, TimeSpan.MaxValue);
+            var secondInner = new RecordingDuplexChannel();
+            var secondChannel = new InstrumentedDuplexChannel(secondInner, TimeSpan.MaxValue);
+            using var firstRequest = CreateTwoWayRequest(messageId);
+            using var secondRequest = CreateTwoWayRequest(messageId);
+
+            firstChannel.Send(firstRequest);
+            secondChannel.Send(secondRequest);
+
+            secondInner.ReceiveMessage = CreateReply(messageId);
+            using var secondReply = secondChannel.Receive();
+            Assert.Equal(ActivityStatusCode.Unset, Assert.Single(stoppedActivities).Status);
+
+            firstInner.ReceiveMessage = CreateReply(messageId);
+            using var firstReply = firstChannel.Receive();
+            Assert.Equal(2, stoppedActivities.Count);
+            Assert.Equal(ActivityStatusCode.Unset, stoppedActivities[1].Status);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    [Fact]
+    public void Send_TwoWaySameChannelDuplicateMessageIdsCompleteInSendOrder()
+    {
+        try
+        {
+            var stoppedActivities = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddInMemoryExporter(stoppedActivities)
+                .AddWcfInstrumentation()
+                .Build();
+
+            var inner = new RecordingDuplexChannel();
+            var channel = new InstrumentedDuplexChannel(inner, TimeSpan.MaxValue);
+            var messageId = new UniqueId(Guid.NewGuid());
+            using var firstRequest = CreateTwoWayRequest(messageId);
+            using var secondRequest = CreateTwoWayRequest(messageId);
+
+            channel.Send(firstRequest);
+            channel.Send(secondRequest);
+
+            inner.ReceiveMessage = CreateReply(messageId);
+            using var firstReply = channel.Receive();
+            Assert.Single(stoppedActivities);
+
+            inner.ReceiveMessage = CreateReply(messageId);
+            using var secondReply = channel.Receive();
+            Assert.Equal(2, stoppedActivities.Count);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    [Fact]
+    public void Send_WithoutTelemetryDoesNotTrackRequests()
+    {
+        WcfInstrumentationActivitySource.Options = null;
+
+        var inner = new RecordingDuplexChannel();
+        var channel = new InstrumentedDuplexChannel(inner, TimeSpan.MaxValue);
+        var messageId = new UniqueId(Guid.NewGuid());
+        using var firstRequest = CreateTwoWayRequest(messageId);
+        using var secondRequest = CreateTwoWayRequest(messageId);
+
+        channel.Send(firstRequest);
+        channel.Send(secondRequest);
+
+        Assert.True(inner.SendCalled);
+        Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(channel, CreateReply(messageId)));
+    }
+
+    [Fact]
     public void Send_TwoWayFailureDoesNotCompleteTelemetryTwiceForLateReply()
     {
         var enrichEvents = new List<string>();
@@ -381,7 +502,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.Throws<TimeoutException>(() => channel.Send(request));
 
             // The state must not be kept until the telemetry timeout fires.
-            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(CreateReply(request.Headers.MessageId!)));
+            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(channel, CreateReply(request.Headers.MessageId!)));
         }
         finally
         {
@@ -469,7 +590,7 @@ public class InstrumentedChannelAsyncCallbackTests
 
             // Only the requests of the channel that went away are completed, as errors.
             Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
-            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(CreateReply(request.Headers.MessageId!)));
+            Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(channel, CreateReply(request.Headers.MessageId!)));
 
             // The other channel's request is still tracked and completes when its reply arrives.
             otherInner.ReceiveMessage = CreateReply(otherRequest.Headers.MessageId!);
@@ -687,7 +808,7 @@ public class InstrumentedChannelAsyncCallbackTests
 
         // No reply can arrive on a faulted channel, so the request must not be left outstanding.
         Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
-        Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(CreateReply(request.Headers.MessageId!)));
+        Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(channel, CreateReply(request.Headers.MessageId!)));
     }
 
     [Fact]
@@ -712,7 +833,7 @@ public class InstrumentedChannelAsyncCallbackTests
         channel.EndSend(result);
 
         Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
-        Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(CreateReply(request.Headers.MessageId!)));
+        Assert.Null(RequestTelemetryStateTracker.PopTelemetryState(channel, CreateReply(request.Headers.MessageId!)));
     }
 
     [Fact]
@@ -823,10 +944,10 @@ public class InstrumentedChannelAsyncCallbackTests
 
     // WCF's RequestReplyCorrelator assigns a MessageId to outgoing request messages before they
     // reach the channel, which is what allows the reply to be correlated with the request.
-    private static Message CreateTwoWayRequest()
+    private static Message CreateTwoWayRequest(UniqueId? messageId = null)
     {
         var message = Message.CreateMessage(MessageVersion.Soap11WSAddressing10, "urn:test");
-        message.Headers.MessageId = new UniqueId(Guid.NewGuid());
+        message.Headers.MessageId = messageId ?? new UniqueId(Guid.NewGuid());
         message.Properties.Add(
             TelemetryContextMessageProperty.Name,
             new TelemetryContextMessageProperty(new Dictionary<string, ActionMetadata>
