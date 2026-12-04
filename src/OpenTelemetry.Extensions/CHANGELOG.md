@@ -10,7 +10,7 @@
   scope values and exception of the log record. Baggage entries whose keys are
   already present in a scope are now skipped, and baggage entries are only
   added while there is room left below the limit.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6184](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6184))
 
 ## 1.21.0-beta.2
 
