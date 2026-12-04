@@ -108,7 +108,13 @@ internal static class RequestTelemetryStateTracker
             if (OutstandingRequestStates.TryGetValue(key, out var entries) && entries.Count > 0)
             {
                 var entry = entries.Peek();
-                RemoveEntry(entry);
+                entries.Dequeue();
+                if (entries.Count == 0)
+                {
+                    OutstandingRequestStates.Remove(key);
+                }
+
+                RemoveEntryFromIndexes(entry);
                 return entry.State;
             }
 
@@ -194,24 +200,38 @@ internal static class RequestTelemetryStateTracker
 
     private static void RemoveEntry(Entry entry)
     {
-        TimeoutQueue.Remove(entry.TimeoutProperties);
         var messageId = entry.State.MessageId!;
         var key = (entry.State.Owner, messageId);
         if (OutstandingRequestStates.TryGetValue(key, out var entries))
         {
-            // A reply consumes the oldest request with this channel and message ID. Other removals
-            // may target a later duplicate, so rebuild the small per-key queue without that entry.
-            var remaining = entries.Where(candidate => !ReferenceEquals(candidate, entry)).ToArray();
-            if (remaining.Length == 0)
+            // Head removals are common (replies and timeouts); only rebuild when removing a later
+            // duplicate after a send failure or channel-wide cleanup.
+            if (ReferenceEquals(entries.Peek(), entry))
             {
-                OutstandingRequestStates.Remove(key);
+                entries.Dequeue();
             }
             else
             {
-                OutstandingRequestStates[key] = new Queue<Entry>(remaining);
+                var remaining = entries.Where(candidate => !ReferenceEquals(candidate, entry)).ToArray();
+                entries.Clear();
+                foreach (var candidate in remaining)
+                {
+                    entries.Enqueue(candidate);
+                }
+            }
+
+            if (entries.Count == 0)
+            {
+                OutstandingRequestStates.Remove(key);
             }
         }
 
+        RemoveEntryFromIndexes(entry);
+    }
+
+    private static void RemoveEntryFromIndexes(Entry entry)
+    {
+        TimeoutQueue.Remove(entry.TimeoutProperties);
         var owner = entry.State.Owner;
         if (owner != null && RequestsByOwner.TryGetValue(owner, out var messageIds))
         {

@@ -423,6 +423,47 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Fact]
+    public void Send_FilteredThenInstrumentedDuplicateMessageIdsCompleteInSendOrder()
+    {
+        try
+        {
+            var stoppedActivities = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddInMemoryExporter(stoppedActivities)
+                .AddWcfInstrumentation()
+                .Build();
+
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions
+            {
+                OutgoingRequestFilter = request => !request.Properties.ContainsKey("filtered"),
+                SuppressDownstreamInstrumentation = false,
+            };
+
+            var inner = new RecordingDuplexChannel();
+            var channel = new InstrumentedDuplexChannel(inner, TimeSpan.MaxValue);
+            var messageId = new UniqueId(Guid.NewGuid());
+            using var filteredRequest = CreateTwoWayRequest(messageId);
+            filteredRequest.Properties.Add("filtered", true);
+            using var instrumentedRequest = CreateTwoWayRequest(messageId);
+
+            channel.Send(filteredRequest);
+            channel.Send(instrumentedRequest);
+
+            inner.ReceiveMessage = CreateReply(messageId);
+            using var firstReply = channel.Receive();
+            Assert.Empty(stoppedActivities);
+
+            inner.ReceiveMessage = CreateReply(messageId);
+            using var secondReply = channel.Receive();
+            Assert.Single(stoppedActivities);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    [Fact]
     public void Send_WithoutTelemetryDoesNotTrackRequests()
     {
         WcfInstrumentationActivitySource.Options = null;

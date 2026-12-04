@@ -24,6 +24,8 @@ internal sealed class RequestTelemetryState
 
     public bool IsTracked { get; set; }
 
+    public bool RequiresCorrelation { get; set; }
+
     public bool HasCompletionWork => this.Activity != null || this.SuppressionScope != null;
 
     /// <summary>

@@ -290,7 +290,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
             if (!telemetryState.IsOneWay)
             {
                 telemetryState.Owner = this;
-                if (telemetryState.HasCompletionWork)
+                if (telemetryState.HasCompletionWork || telemetryState.RequiresCorrelation)
                 {
                     telemetryState.IsTracked = RequestTelemetryStateTracker.PushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
                 }
