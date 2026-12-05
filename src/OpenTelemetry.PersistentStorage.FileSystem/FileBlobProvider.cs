@@ -101,7 +101,7 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
     /// <param name="checkPermissions">
     /// Whether to verify, on .NET on non-Windows platforms, that the storage directory is owned by the current user
     /// and cannot be changed by other users, including any directory in its path.
-    /// The check is repeated before blobs are listed, created or removed.
+    /// The check is repeated before blobs are listed, created, read, leased, written to or removed.
     /// </param>
     /// <exception cref="ArgumentNullException">
     /// path is null.

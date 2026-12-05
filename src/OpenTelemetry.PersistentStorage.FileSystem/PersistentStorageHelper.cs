@@ -265,9 +265,34 @@ internal static class PersistentStorageHelper
     {
         var claimedPath = GetUniqueFilePath(filePath, ".blob.tmp");
 
-        File.Move(filePath, claimedPath);
+        RenameFile(filePath, claimedPath);
 
         return claimedPath;
+    }
+
+    /// <summary>
+    /// Renames a file to a new name in the same directory that is not used by any other file.
+    /// </summary>
+    /// <remarks>
+    /// On .NET on non-Windows platforms, <see cref="File.Move(string, string)"/> copies the file if it can neither be
+    /// renamed nor hard linked, such as when it belongs to another user in a directory that has the sticky bit set. The
+    /// copy follows symbolic links, so the content of the file that a link refers to could be copied. When the destination
+    /// may be overwritten, the file is only ever renamed, or copied if the new name is on another file system, which a name
+    /// in the same directory is not. As the new name is not in use, nothing is overwritten.
+    /// </remarks>
+    /// <param name="filePath">The path of the file to rename.</param>
+    /// <param name="newFilePath">The new path of the file, which must be in the same directory and must not exist.</param>
+    internal static void RenameFile(string filePath, string newFilePath)
+    {
+#if NET
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Move(filePath, newFilePath, overwrite: true);
+            return;
+        }
+#endif
+
+        File.Move(filePath, newFilePath);
     }
 
     /// <summary>

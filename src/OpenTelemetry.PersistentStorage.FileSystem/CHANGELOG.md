@@ -25,6 +25,12 @@
     created in is checked.
   ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
 
+* The storage directory is now also verified before a `FileBlob` is read from,
+  leased, written to or removed, and blobs are only renamed, and never copied,
+  when they are leased or removed, when running on .NET on non-Windows
+  platforms.
+  ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
+
 ## 1.2.0
 
 Released 2026-Nov-11

@@ -524,6 +524,31 @@ public class PersistentStorageHelperTests
     }
 
     [Fact]
+    public void RenameFile_RenamesFileWithoutChangingItsContent()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = CreateFile(temp.Path, BlobName(DateTime.UtcNow));
+        var newPath = Path.Combine(temp.Path, "renamed.blob");
+
+        PersistentStorageHelper.RenameFile(blobPath, newPath);
+
+        Assert.Equal([newPath], Directory.GetFiles(temp.Path));
+        Assert.Equal("data", File.ReadAllText(newPath));
+    }
+
+    [Fact]
+    public void RenameFile_ThrowsIfFileDoesNotExist()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = Path.Combine(temp.Path, BlobName(DateTime.UtcNow));
+
+        Assert.Throws<FileNotFoundException>(() => PersistentStorageHelper.RenameFile(blobPath, Path.Combine(temp.Path, "renamed.blob")));
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
     public void RemoveClaimedFile_RemovesFileAndReturnsItsSize()
     {
         using var temp = new TemporaryDirectory();
