@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using Amazon.Lambda.Core;
 using OpenTelemetry.AWS;
+using OpenTelemetry.Context;
 using OpenTelemetry.Instrumentation.AWSLambda.Implementation;
 using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
@@ -19,6 +20,8 @@ public static class AWSLambdaWrapper
     internal const string ActivitySourceName = "OpenTelemetry.Instrumentation.AWSLambda";
 
     internal const string DisableUrlQueryRedactionEnvVarName = "OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_URL_QUERY_REDACTION";
+
+    private const string BaggageSlotName = "otel.baggage";
 
     private const string ErrorTypeAttributeName = "error.type";
 
@@ -254,6 +257,21 @@ public static class AWSLambdaWrapper
         }
     }
 
+    // Assigning Baggage.Current writes into the holder already present in the execution context. With
+    // Lambda Managed Instances invocations run at the same time and a holder that exists in the context
+    // they all start from is shared by them. Detach it and give the invocation a holder of its own that
+    // starts with the same baggage. The caller puts the returned holder back when the invocation ends.
+    private static object? IsolateBaggage()
+    {
+        // Reading Baggage.Current first ensures the baggage slot is registered.
+        var baggage = Baggage.Current;
+        var previousBaggageHolder = RuntimeContext.GetValue(BaggageSlotName);
+        RuntimeContext.SetValue(BaggageSlotName, null);
+        Baggage.Current = baggage;
+
+        return previousBaggageHolder;
+    }
+
     private static TResult TraceInternal<TInput, TResult>(
         TracerProvider? tracerProvider,
         Func<TInput, ILambdaContext, TResult> handler,
@@ -263,7 +281,7 @@ public static class AWSLambdaWrapper
     {
         Guard.ThrowIfNull(context);
 
-        var previousBaggage = Baggage.Current;
+        var previousBaggageHolder = IsolateBaggage();
         Activity? activity = null;
         try
         {
@@ -280,10 +298,7 @@ public static class AWSLambdaWrapper
         }
         finally
         {
-            if (Baggage.Current != previousBaggage)
-            {
-                Baggage.Current = previousBaggage;
-            }
+            RuntimeContext.SetValue(BaggageSlotName, previousBaggageHolder);
 
             OnFunctionStop(activity, tracerProvider);
         }
@@ -298,7 +313,7 @@ public static class AWSLambdaWrapper
     {
         Guard.ThrowIfNull(context);
 
-        var previousBaggage = Baggage.Current;
+        var previousBaggageHolder = IsolateBaggage();
         Activity? activity = null;
         try
         {
@@ -315,10 +330,7 @@ public static class AWSLambdaWrapper
         }
         finally
         {
-            if (Baggage.Current != previousBaggage)
-            {
-                Baggage.Current = previousBaggage;
-            }
+            RuntimeContext.SetValue(BaggageSlotName, previousBaggageHolder);
 
             OnFunctionStop(activity, tracerProvider);
         }
