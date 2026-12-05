@@ -25,6 +25,15 @@
     created in is checked.
   ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
 
+* When running on .NET on Linux as the `nobody` user (65534 by default) in a user
+  namespace that does not map every user, a directory or symbolic link in the
+  path of the storage directory is now only treated as owned by the current user
+  if the current user can also change its timestamps, as the owners that are
+  not mapped into the namespace are also reported as `nobody`. A directory that
+  cannot be changed, such as one on a read-only file system, is treated as owned
+  by another user.
+  ([#6187](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6187))
+
 ## 1.2.0
 
 Released 2026-Nov-11
