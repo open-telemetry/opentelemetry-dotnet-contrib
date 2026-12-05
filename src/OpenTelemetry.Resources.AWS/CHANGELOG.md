@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Fix `container.id` not being set by the AWS ECS resource detector on ECS Fargate.
+  ([#6141](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6141))
+
 ## 1.21.0
 
 Released 2026-Nov-11
