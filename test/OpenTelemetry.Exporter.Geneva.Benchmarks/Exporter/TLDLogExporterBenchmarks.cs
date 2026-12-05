@@ -34,6 +34,7 @@ public class TLDLogExporterBenchmarks
     private readonly LogRecord logRecord;
     private readonly Batch<LogRecord> batch;
     private readonly MsgPackLogExporter msgPackExporter;
+    private readonly MsgPackLogExporter.SerializationBuffer serializationBuffer = new();
     private readonly TldLogExporter tldExporter;
     private readonly ILoggerFactory loggerFactoryForMsgPack;
 
@@ -84,7 +85,7 @@ public class TLDLogExporterBenchmarks
 
     [Benchmark]
     public void MsgPack_SerializeLogRecord()
-        => this.msgPackExporter.SerializeLogRecord(this.logRecord);
+        => this.msgPackExporter.SerializeLogRecord(this.logRecord, this.serializationBuffer);
 
     [Benchmark]
     public void TLD_SerializeLogRecord()
