@@ -23,6 +23,8 @@ public class AWSLambdaInstrumentationOptions
     /// </summary>
     /// <remarks>
     /// Currently, the only event type to which this applies is SQS.
+    /// Baggage is only taken from the record when all records of the event carry the same baggage,
+    /// as the baggage of one record does not apply to the other records of a batch.
     /// </remarks>
     public bool SetParentFromBatch { get; set; }
 

@@ -753,6 +753,29 @@ public class AWSLambdaWrapperTests : IDisposable
     }
 
     [Fact]
+    public void TraceSyncSqsEventDoesNotApplyBaggageNotCarriedByAllMessages()
+    {
+        var sqsEvent = new SQSEvent
+        {
+            Records = [CreateSqsMessageWithBaggage("key1=value1"), CreateSqsMessageWithBaggage("key1=value2")],
+        };
+        var baggageCount = -1;
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations(opt => opt.SetParentFromBatch = true)
+                   .Build()!)
+        {
+            AWSLambdaWrapper.Trace(
+                tracerProvider,
+                (_, _) => baggageCount = Baggage.Current.Count,
+                sqsEvent,
+                this.sampleLambdaContext);
+        }
+
+        Assert.Equal(0, baggageCount);
+    }
+
+    [Fact]
     public void TraceSyncApiGatewayRequestAppliesBaggageToCurrentContext()
     {
         var request = new APIGatewayProxyRequest

@@ -10,6 +10,12 @@
   attribute.
   ([#5877](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5877))
 
+* Baggage from the last record of an `SQSEvent` batch is no longer applied to
+  the whole invocation when `SetParentFromBatch` is enabled and the records of
+  the batch carry different baggage. Baggage from an `SNSEvent` is only applied
+  when it holds a single record.
+  ([#6182](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6182))
+
 ## 1.21.0
 
 Released 2026-Nov-11
