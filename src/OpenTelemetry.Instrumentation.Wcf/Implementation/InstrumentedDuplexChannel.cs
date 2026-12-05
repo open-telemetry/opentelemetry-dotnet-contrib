@@ -84,14 +84,14 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
     public Message Receive()
     {
         var message = this.Inner.Receive();
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
     public Message Receive(TimeSpan timeout)
     {
         var message = this.Inner.Receive(timeout);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
@@ -110,14 +110,14 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         Guard.ThrowIfNull(result);
 
         var message = this.Inner.EndReceive(result);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
     public bool TryReceive(TimeSpan timeout, out Message message)
     {
         var returnValue = this.Inner.TryReceive(timeout, out message);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return returnValue;
     }
 
@@ -131,7 +131,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         Guard.ThrowIfNull(result);
 
         var returnValue = this.Inner.EndTryReceive(result, out message);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return returnValue;
     }
 
@@ -150,15 +150,6 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         Guard.ThrowIfNull(result);
 
         return this.Inner.EndWaitForMessage(result);
-    }
-
-    private static void HandleReceivedMessage(Message message)
-    {
-        var telemetryState = RequestTelemetryStateTracker.PopTelemetryState(message);
-        if (telemetryState != null)
-        {
-            ClientChannelInstrumentation.AfterRequestCompleted(message, telemetryState);
-        }
     }
 
     private static void OnTelemetryStateTimedOut(RequestTelemetryState telemetryState)
@@ -227,10 +218,24 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
 
     private static void OnSendCompleted(RequestTelemetryState telemetryState)
     {
+        if (!telemetryState.HasCompletionWork)
+        {
+            return;
+        }
+
         // The channel went away while sending, so no reply will arrive for this request.
-        if (telemetryState.MarkSendCompleted())
+        if (!telemetryState.IsTracked || telemetryState.MarkSendCompleted())
         {
             RunInIsolatedContext(() => CompleteWithoutReply(telemetryState));
+        }
+    }
+
+    private void HandleReceivedMessage(Message message)
+    {
+        var telemetryState = RequestTelemetryStateTracker.PopTelemetryState(this, message);
+        if (telemetryState != null)
+        {
+            ClientChannelInstrumentation.AfterRequestCompleted(message, telemetryState);
         }
     }
 
@@ -285,7 +290,10 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
             if (!telemetryState.IsOneWay)
             {
                 telemetryState.Owner = this;
-                RequestTelemetryStateTracker.PushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
+                if (telemetryState.HasCompletionWork || telemetryState.RequiresCorrelation)
+                {
+                    telemetryState.IsTracked = RequestTelemetryStateTracker.PushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
+                }
             }
 
             executeSend(telemetryState);
