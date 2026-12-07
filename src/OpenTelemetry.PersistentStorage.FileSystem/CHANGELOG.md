@@ -31,6 +31,14 @@
   renaming and avoids the copy fallback on permission errors.
   ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
 
+* On Linux, the `net10.0` and `net11.0` assemblies check whether the current
+  user can set a directory's last access time to its existing value when the
+  current user's UID can also be reported for another owner. The provider
+  verifies the containing directory before following a symbolic link, then
+  verifies the resolved path. A directory is rejected if the required
+  timestamp check fails, including on a read-only file system.
+  ([#6187](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6187))
+
 ## 1.2.0
 
 Released 2026-Nov-11
