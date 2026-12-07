@@ -398,7 +398,7 @@ internal static class PersistentStorageHelper
             && IsTimestamp(name.Substring(0, dashIndex));
     }
 
-    internal static string CreateSubdirectory(string path, bool checkPermissions)
+    internal static string CreateSubdirectory(string path, bool checkPermissions, DirectoryOwnershipChecks? ownershipChecks = null)
     {
         try
         {
@@ -417,14 +417,14 @@ internal static class PersistentStorageHelper
             }
             else
             {
-                CreatePrivateDirectory(path, checkPermissions);
+                CreatePrivateDirectory(path, checkPermissions, ownershipChecks);
 
                 // A directory that already exists may have been created by another user before the
                 // application first started, so nothing is created in it until it has been verified,
                 // and it is only used if no other user can change its contents.
                 if (checkPermissions)
                 {
-                    EnsureDirectoryIsPrivate(path);
+                    EnsureDirectoryIsPrivate(path, ownershipChecks);
                 }
                 else
                 {
@@ -451,13 +451,14 @@ internal static class PersistentStorageHelper
     /// </summary>
     /// <param name="path">The path of the directory.</param>
     /// <param name="checkPermissions">Whether the permissions of the directory are checked.</param>
+    /// <param name="ownershipChecks">The inputs used to verify directory ownership, if provided.</param>
     /// <exception cref="UnauthorizedAccessException">The directory could be changed by another user.</exception>
-    internal static void VerifyDirectory(string path, bool checkPermissions)
+    internal static void VerifyDirectory(string path, bool checkPermissions, DirectoryOwnershipChecks? ownershipChecks = null)
     {
 #if NET
         if (checkPermissions && !OperatingSystem.IsWindows())
         {
-            EnsureDirectoryIsPrivate(path);
+            EnsureDirectoryIsPrivate(path, ownershipChecks);
         }
 #endif
     }
@@ -590,13 +591,19 @@ internal static class PersistentStorageHelper
     /// <param name="entry">The entry.</param>
     /// <param name="userId">The user ID of the current user.</param>
     /// <param name="verify">The user IDs that cannot be told apart from those of other users by comparing them.</param>
+    /// <param name="ownershipChecks">The inputs used to verify directory ownership, if provided.</param>
     /// <exception cref="UnauthorizedAccessException">The entry could be changed by another user.</exception>
-    internal static void VerifyAncestor(string path, PosixTarEntry entry, int userId, OwnerVerificationFlags verify)
+    internal static void VerifyAncestor(
+        string path,
+        PosixTarEntry entry,
+        int userId,
+        OwnerVerificationFlags verify,
+        DirectoryOwnershipChecks? ownershipChecks = null)
     {
         // Root is trusted, unless its user ID is also reported for the users that are not mapped into a user namespace
         var isTrustedRoot = entry.Uid == RootUserId && !verify.HasFlag(OwnerVerificationFlags.Root);
 
-        if (!isTrustedRoot && !IsOwnedByCurrentUser(path, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser)))
+        if (!isTrustedRoot && !IsOwnedByCurrentUser(path, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser), ownershipChecks))
         {
             throw new UnauthorizedAccessException($"The path '{path}' is owned by another user.");
         }
@@ -631,8 +638,14 @@ internal static class PersistentStorageHelper
     /// Whether the user ID of the current user is also reported for other users (see <see cref="IsUserIdAmbiguous"/>),
     /// so that the current user must also be able to change the timestamps of the entry (see <see cref="CanChangeTimestamps"/>).
     /// </param>
+    /// <param name="ownershipChecks">The inputs used to verify directory ownership, if provided.</param>
     /// <returns><see langword="true"/> if the entry is owned by the current user; otherwise <see langword="false"/>.</returns>
-    internal static bool IsOwnedByCurrentUser(string path, PosixTarEntry entry, int userId, bool verifyOwner)
+    internal static bool IsOwnedByCurrentUser(
+        string path,
+        PosixTarEntry entry,
+        int userId,
+        bool verifyOwner,
+        DirectoryOwnershipChecks? ownershipChecks = null)
     {
         if (entry.Uid != userId)
         {
@@ -641,7 +654,9 @@ internal static class PersistentStorageHelper
 
         // A symbolic link is not verified any further. Only the owner of the directory that contains it can replace it,
         // and that directory is verified before the link is, so it is not one that another user can change.
-        return !verifyOwner || entry.EntryType == TarEntryType.SymbolicLink || CanChangeTimestamps(path);
+        return !verifyOwner
+            || entry.EntryType == TarEntryType.SymbolicLink
+            || (ownershipChecks is null ? CanChangeTimestamps(path) : ownershipChecks.CanChangeTimestamps(path));
     }
 #endif
 
@@ -914,9 +929,10 @@ internal static class PersistentStorageHelper
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
     /// <param name="checkPermissions">Whether the directory each directory is created in is verified first.</param>
+    /// <param name="ownershipChecks">The inputs used to verify directory ownership, if provided.</param>
     /// <exception cref="UnauthorizedAccessException">A directory could be changed by another user.</exception>
     [UnsupportedOSPlatform("windows")]
-    private static void CreatePrivateDirectory(string path, bool checkPermissions)
+    private static void CreatePrivateDirectory(string path, bool checkPermissions, DirectoryOwnershipChecks? ownershipChecks)
     {
         var missing = new Stack<string>();
 
@@ -940,7 +956,7 @@ internal static class PersistentStorageHelper
         }
 
         var userId = checkPermissions ? GetCurrentUserId() : RootUserId;
-        var verify = checkPermissions ? ReadOwnerVerification(userId) : OwnerVerificationFlags.None;
+        var verify = checkPermissions ? ReadOwnerVerification(userId, ownershipChecks) : OwnerVerificationFlags.None;
 
         foreach (var directory in missing)
         {
@@ -948,7 +964,7 @@ internal static class PersistentStorageHelper
             {
                 var links = 0;
 
-                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, verify, ref links);
+                ResolveDirectory(Path.GetDirectoryName(directory)!, userId, verify, ownershipChecks, ref links);
             }
 
             Directory.CreateDirectory(directory, OwnerOnly);
@@ -970,18 +986,19 @@ internal static class PersistentStorageHelper
     /// that only its owner is permitted to do (see <see cref="CanChangeTimestamps"/>).
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
+    /// <param name="ownershipChecks">The inputs used to verify directory ownership, if provided.</param>
     /// <exception cref="UnauthorizedAccessException">The directory could be changed by another user.</exception>
-    private static void EnsureDirectoryIsPrivate(string path)
+    private static void EnsureDirectoryIsPrivate(string path, DirectoryOwnershipChecks? ownershipChecks)
     {
         var userId = GetCurrentUserId();
-        var verify = ReadOwnerVerification(userId);
+        var verify = ReadOwnerVerification(userId, ownershipChecks);
         var links = 0;
 
         // The path is normalized the same way that the file system APIs normalize it before they use it
-        var directory = ResolveDirectory(Path.GetFullPath(path), userId, verify, ref links);
+        var directory = ResolveDirectory(Path.GetFullPath(path), userId, verify, ownershipChecks, ref links);
         var entry = GetFileSystemEntry(directory);
 
-        if (!IsOwnedByCurrentUser(directory, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser)))
+        if (!IsOwnedByCurrentUser(directory, entry, userId, verify.HasFlag(OwnerVerificationFlags.CurrentUser), ownershipChecks))
         {
             throw new UnauthorizedAccessException($"The directory '{path}' is not owned by the current user.");
         }
@@ -992,11 +1009,16 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static string ResolveDirectory(string path, int userId, OwnerVerificationFlags verify, ref int links)
+    private static string ResolveDirectory(
+        string path,
+        int userId,
+        OwnerVerificationFlags verify,
+        DirectoryOwnershipChecks? ownershipChecks,
+        ref int links)
     {
         var current = Path.GetPathRoot(path)!;
 
-        VerifyAncestor(current, GetFileSystemEntry(current), userId, verify);
+        VerifyAncestor(current, GetFileSystemEntry(current), userId, verify, ownershipChecks);
 
         foreach (var name in path.Substring(current.Length).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -1017,7 +1039,7 @@ internal static class PersistentStorageHelper
             var candidate = Path.Combine(current, name);
             var entry = GetFileSystemEntry(candidate);
 
-            VerifyAncestor(candidate, entry, userId, verify);
+            VerifyAncestor(candidate, entry, userId, verify, ownershipChecks);
 
             if (entry.EntryType == TarEntryType.SymbolicLink)
             {
@@ -1034,7 +1056,7 @@ internal static class PersistentStorageHelper
                 }
 
                 // A relative link target is relative to the directory that contains the link
-                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, verify, ref links);
+                current = ResolveDirectory(Path.Combine(current, entry.LinkName), userId, verify, ownershipChecks, ref links);
             }
             else
             {
@@ -1045,19 +1067,20 @@ internal static class PersistentStorageHelper
         return current;
     }
 
-    private static OwnerVerificationFlags ReadOwnerVerification(int userId)
+    private static OwnerVerificationFlags ReadOwnerVerification(int userId, DirectoryOwnershipChecks? ownershipChecks)
     {
         if (!OperatingSystem.IsLinux())
         {
             return OwnerVerificationFlags.None;
         }
 
+        var readProcFile = ownershipChecks?.ReadProcFile ?? File.ReadAllText;
         int? overflowUserId = null;
 
         try
         {
             // A user ID is unsigned, and is held the same way as the owner of an entry (see GetFileSystemEntry)
-            if (uint.TryParse(File.ReadAllText("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            if (uint.TryParse(readProcFile("/proc/sys/kernel/overflowuid").Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value))
             {
                 overflowUserId = unchecked((int)value);
             }
@@ -1077,7 +1100,7 @@ internal static class PersistentStorageHelper
 
         try
         {
-            userIdMap = File.ReadAllText("/proc/self/uid_map");
+            userIdMap = readProcFile("/proc/self/uid_map");
         }
         catch (Exception)
         {
@@ -1213,4 +1236,11 @@ internal static class PersistentStorageHelper
         return value;
     }
 #endif
+
+    internal sealed class DirectoryOwnershipChecks(Func<string, string> readProcFile, Func<string, bool> canChangeTimestamps)
+    {
+        internal Func<string, string> ReadProcFile { get; } = readProcFile;
+
+        internal Func<string, bool> CanChangeTimestamps { get; } = canChangeTimestamps;
+    }
 }

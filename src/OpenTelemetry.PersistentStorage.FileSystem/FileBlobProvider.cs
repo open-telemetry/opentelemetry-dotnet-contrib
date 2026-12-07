@@ -25,6 +25,7 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
     private readonly int writeTimeoutInMilliseconds;
     private readonly System.Timers.Timer maintenanceTimer;
     private readonly bool checkPermissions;
+    private readonly PersistentStorageHelper.DirectoryOwnershipChecks? ownershipChecks;
     private int directoryRejected;
     private bool disposedValue;
 
@@ -122,16 +123,18 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
         long maxSizeInBytes,
         int maintenancePeriodInMilliseconds,
         long retentionPeriodInMilliseconds,
-        int writeTimeoutInMilliseconds)
+        int writeTimeoutInMilliseconds,
+        PersistentStorageHelper.DirectoryOwnershipChecks? ownershipChecks = null)
     {
         Guard.ThrowIfNull(path);
 
         // TODO: Validate time period values
         this.checkPermissions = checkPermissions;
+        this.ownershipChecks = ownershipChecks;
 
         // A relative path is resolved once, so that the directory that is verified is the directory that is always used
         // for blobs and for size tracking, even if the current directory of the process is changed after this point.
-        this.DirectoryPath = PersistentStorageHelper.CreateSubdirectory(Path.GetFullPath(path), checkPermissions);
+        this.DirectoryPath = PersistentStorageHelper.CreateSubdirectory(Path.GetFullPath(path), checkPermissions, ownershipChecks);
         this.directorySizeTracker = new DirectorySizeTracker(maxSizeInBytes, this.DirectoryPath);
         this.retentionPeriodInMilliseconds = retentionPeriodInMilliseconds;
         this.writeTimeoutInMilliseconds = writeTimeoutInMilliseconds;
@@ -237,7 +240,7 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
         {
             if (!Directory.Exists(this.DirectoryPath))
             {
-                PersistentStorageHelper.CreateSubdirectory(this.DirectoryPath, this.checkPermissions);
+                PersistentStorageHelper.CreateSubdirectory(this.DirectoryPath, this.checkPermissions, this.ownershipChecks);
             }
         }
         catch (Exception)
@@ -263,7 +266,7 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
     {
         try
         {
-            PersistentStorageHelper.VerifyDirectory(this.DirectoryPath, this.checkPermissions);
+            PersistentStorageHelper.VerifyDirectory(this.DirectoryPath, this.checkPermissions, this.ownershipChecks);
             Volatile.Write(ref this.directoryRejected, 0);
             return true;
         }
