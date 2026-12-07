@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Fixed the OWIN middleware applying the baggage received with one request to
+  other requests.
+  ([#6181](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6181))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11
