@@ -549,6 +549,20 @@ public class PersistentStorageHelperTests
     }
 
     [Fact]
+    public void RenameFile_ThrowsIfDestinationExistsAndPreservesBothFiles()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var source = CreateFile(temp.Path, BlobName(DateTime.UtcNow));
+        var destination = Path.Combine(temp.Path, "existing.blob");
+        File.WriteAllText(destination, "existing data");
+
+        Assert.Throws<IOException>(() => PersistentStorageHelper.RenameFile(source, destination));
+        Assert.Equal("data", File.ReadAllText(source));
+        Assert.Equal("existing data", File.ReadAllText(destination));
+    }
+
+    [Fact]
     public void RemoveClaimedFile_RemovesFileAndReturnsItsSize()
     {
         using var temp = new TemporaryDirectory();

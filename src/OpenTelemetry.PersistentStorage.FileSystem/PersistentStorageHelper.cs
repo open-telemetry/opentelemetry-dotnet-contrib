@@ -276,9 +276,10 @@ internal static class PersistentStorageHelper
     /// <remarks>
     /// On .NET on non-Windows platforms, <see cref="File.Move(string, string)"/> copies the file if it can neither be
     /// renamed nor hard linked, such as when it belongs to another user in a directory that has the sticky bit set. The
-    /// copy follows symbolic links, so the content of the file that a link refers to could be copied. When the destination
-    /// may be overwritten, the file is only ever renamed, or copied if the new name is on another file system, which a name
-    /// in the same directory is not. As the new name is not in use, nothing is overwritten.
+    /// copy follows symbolic links, so the content of the file that a link refers to could be copied. The overwrite
+    /// overload skips that fallback for permission errors. Check for an existing destination before using that overload
+    /// because lease names with the same expiry can collide. As with the non-overwriting overload on Unix, the check
+    /// and the rename are separate file system operations.
     /// </remarks>
     /// <param name="filePath">The path of the file to rename.</param>
     /// <param name="newFilePath">The new path of the file, which must be in the same directory and must not exist.</param>
@@ -287,6 +288,12 @@ internal static class PersistentStorageHelper
 #if NET
         if (!OperatingSystem.IsWindows())
         {
+            if (Path.Exists(newFilePath)
+                && !string.Equals(Path.GetFullPath(filePath), Path.GetFullPath(newFilePath), StringComparison.Ordinal))
+            {
+                throw new IOException($"The destination '{newFilePath}' already exists.");
+            }
+
             File.Move(filePath, newFilePath, overwrite: true);
             return;
         }
