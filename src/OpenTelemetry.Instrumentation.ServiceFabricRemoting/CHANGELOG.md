@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-* Added opt-in V2_1 wrapped-message support to service and actor remoting
-  providers, including simultaneous V2 and V2_1 listeners.
-
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11
