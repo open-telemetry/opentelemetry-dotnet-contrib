@@ -527,6 +527,45 @@ public class PersistentStorageHelperTests
     }
 
     [Fact]
+    public void RenameFile_RenamesFileWithoutChangingItsContent()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = CreateFile(temp.Path, BlobName(DateTime.UtcNow));
+        var newPath = Path.Combine(temp.Path, "renamed.blob");
+
+        PersistentStorageHelper.RenameFile(blobPath, newPath);
+
+        Assert.Equal([newPath], Directory.GetFiles(temp.Path));
+        Assert.Equal("data", File.ReadAllText(newPath));
+    }
+
+    [Fact]
+    public void RenameFile_ThrowsIfFileDoesNotExist()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = Path.Combine(temp.Path, BlobName(DateTime.UtcNow));
+
+        Assert.Throws<FileNotFoundException>(() => PersistentStorageHelper.RenameFile(blobPath, Path.Combine(temp.Path, "renamed.blob")));
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void RenameFile_ThrowsIfDestinationExistsAndPreservesBothFiles()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var source = CreateFile(temp.Path, BlobName(DateTime.UtcNow));
+        var destination = Path.Combine(temp.Path, "existing.blob");
+        File.WriteAllText(destination, "existing data");
+
+        Assert.Throws<IOException>(() => PersistentStorageHelper.RenameFile(source, destination));
+        Assert.Equal("data", File.ReadAllText(source));
+        Assert.Equal("existing data", File.ReadAllText(destination));
+    }
+
+    [Fact]
     public void RemoveClaimedFile_RemovesFileAndReturnsItsSize()
     {
         using var temp = new TemporaryDirectory();

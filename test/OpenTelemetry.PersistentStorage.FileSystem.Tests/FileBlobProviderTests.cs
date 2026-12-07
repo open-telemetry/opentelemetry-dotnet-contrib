@@ -868,6 +868,120 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void TryRead_BlobRemovedWhileItsContentIsRead_DoesNotReturnContent()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob"));
+        File.WriteAllBytes(blobPath, [1, 2, 3]);
+
+        // The directory is trusted when it is checked before the content is read, and the blob is gone, as if it had been in
+        // a directory that was replaced, by the time it is checked again, when the path of the directory is trusted again.
+        var checks = 0;
+        var blob = new FileBlob(
+            blobPath,
+            directorySizeTracker: null,
+            isDirectoryTrusted: () =>
+            {
+                if (++checks == 2)
+                {
+                    File.Delete(blobPath);
+                }
+
+                return true;
+            });
+
+        Assert.False(blob.TryRead(out var data));
+        Assert.Null(data);
+        Assert.Equal(2, checks);
+    }
+
+    [Fact]
+    public void TryLease_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotLeaseForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is leased
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryLease(1000));
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+    }
+
+    [Fact]
+    public void TryDelete_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotRemoveForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is removed
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryDelete());
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+    }
+
+    [Fact]
+    public void TryWrite_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotReplaceForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is written to
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryWrite([7, 8, 9]));
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+        Assert.Equal([4, 5, 6], File.ReadAllBytes(blobPath));
+    }
+
+    [Fact]
     public void TryGetBlob_DirectoryReplacedByDirectoryWritableByOtherUsersWithoutPermissionChecks_ReturnsBlobs()
     {
         if (OperatingSystem.IsWindows())
