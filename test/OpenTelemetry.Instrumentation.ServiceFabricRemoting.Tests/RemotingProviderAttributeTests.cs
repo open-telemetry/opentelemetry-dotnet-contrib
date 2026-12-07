@@ -5,6 +5,9 @@
 using System.Fabric;
 #endif
 using System.Runtime.InteropServices;
+using Microsoft.ServiceFabric.Services.Remoting;
+using Microsoft.ServiceFabric.Services.Remoting.FabricTransport;
+using Microsoft.ServiceFabric.Services.Remoting.FabricTransport.Runtime;
 using ServiceFabric.Mocks;
 
 namespace OpenTelemetry.Instrumentation.ServiceFabricRemoting.Tests;
@@ -24,6 +27,48 @@ public class RemotingProviderAttributeTests
         var listeners = provider.CreateServiceRemotingListeners();
 
         Assert.Equal("V2Listener", Assert.Single(listeners).Key);
+    }
+
+    [Fact]
+    public void ServiceRemotingProvider_CreatesAV2_1Listener()
+    {
+        var provider = new TraceContextEnrichedServiceRemotingProviderAttribute { RemotingListenerVersion = RemotingListenerVersion.V2_1 };
+
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        Assert.Equal("V2_1Listener", Assert.Single(listeners).Key);
+    }
+
+    [Fact]
+    public void ServiceRemotingProvider_CreatesBothListenersWhenConfigured()
+    {
+        var provider = new TraceContextEnrichedServiceRemotingProviderAttribute { RemotingListenerVersion = RemotingListenerVersion.V2 | RemotingListenerVersion.V2_1 };
+
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        Assert.Equal(2, listeners.Count);
+        Assert.Contains("V2Listener", listeners.Keys);
+        Assert.Contains("V2_1Listener", listeners.Keys);
+    }
+
+    [Fact]
+    public void ServiceRemotingProvider_ConfiguresEachListenerForItsWireFormat()
+    {
+        Assert.SkipUnless(IsNativeRuntimeInstalled.Value, NativeRuntimeRequiredMessage);
+        var provider = new ServiceSettingsCaptureAttribute { RemotingListenerVersion = RemotingListenerVersion.V2 | RemotingListenerVersion.V2_1 };
+        var context = MockStatefulServiceContextFactory.Default;
+        var service = new MyTestStatefulService(context, new MockReliableStateManager());
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        listeners["V2Listener"](context, service);
+        listeners["V2_1Listener"](context, service);
+
+        Assert.Equal(2, provider.Settings.Count);
+        Assert.NotSame(provider.Settings[0], provider.Settings[1]);
+        Assert.False(provider.Settings[0].UseWrappedMessage);
+        Assert.True(provider.Settings[1].UseWrappedMessage);
+        Assert.False(provider.WrappedMessageValuesSeenByHook[0]);
+        Assert.True(provider.WrappedMessageValuesSeenByHook[1]);
     }
 
     [Fact]
@@ -53,6 +98,32 @@ public class RemotingProviderAttributeTests
     }
 
     [Fact]
+    public void ServiceRemotingProvider_V2_1ClientUsesWrappedMessages()
+    {
+        var provider = new ServiceSettingsCaptureAttribute { RemotingClientVersion = RemotingClientVersion.V2_1 };
+        var factory = provider.CreateServiceRemotingClientFactoryV2(callbackMessageHandler: null);
+        var value = new object();
+
+        var body = factory.GetRemotingMessageBodyFactory().CreateRequest("ITest", "Test", 1, value);
+
+        Assert.Same(value, Assert.IsType<WrappedMessage>(body, exactMatch: false).Value);
+        Assert.True(provider.WrappedMessageSeenByClientHook);
+    }
+
+    [Fact]
+    public void ServiceRemotingProvider_DefaultClientUsesUnwrappedMessages()
+    {
+        var provider = new TraceContextEnrichedServiceRemotingProviderAttribute();
+        var factory = provider.CreateServiceRemotingClientFactoryV2(callbackMessageHandler: null);
+        var body = factory.GetRemotingMessageBodyFactory().CreateRequest("ITest", "Test", 1, null);
+        var value = new object();
+
+        body.SetParameter(0, "value", value);
+
+        Assert.Same(value, body.GetParameter(0, "value", typeof(object)));
+    }
+
+    [Fact]
     public void ActorRemotingProvider_CreatesAV2Listener()
     {
         var provider = new TraceContextEnrichedActorRemotingProviderAttribute();
@@ -60,6 +131,47 @@ public class RemotingProviderAttributeTests
         var listeners = provider.CreateServiceRemotingListeners();
 
         Assert.Equal("V2Listener", Assert.Single(listeners).Key);
+    }
+
+    [Fact]
+    public void ActorRemotingProvider_CreatesAV2_1Listener()
+    {
+        var provider = new TraceContextEnrichedActorRemotingProviderAttribute { RemotingListenerVersion = RemotingListenerVersion.V2_1 };
+
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        Assert.Equal("V2_1Listener", Assert.Single(listeners).Key);
+    }
+
+    [Fact]
+    public void ActorRemotingProvider_CreatesBothListenersWhenConfigured()
+    {
+        var provider = new TraceContextEnrichedActorRemotingProviderAttribute { RemotingListenerVersion = RemotingListenerVersion.V2 | RemotingListenerVersion.V2_1 };
+
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        Assert.Equal(2, listeners.Count);
+        Assert.Contains("V2Listener", listeners.Keys);
+        Assert.Contains("V2_1Listener", listeners.Keys);
+    }
+
+    [Fact]
+    public void ActorRemotingProvider_ConfiguresEachListenerForItsWireFormat()
+    {
+        Assert.SkipUnless(IsNativeRuntimeInstalled.Value, NativeRuntimeRequiredMessage);
+        var provider = new ActorSettingsCaptureAttribute { RemotingListenerVersion = RemotingListenerVersion.V2 | RemotingListenerVersion.V2_1 };
+        var actorService = MockActorServiceFactory.CreateActorServiceForActor<MyTestActor>();
+        var listeners = provider.CreateServiceRemotingListeners();
+
+        listeners["V2Listener"](actorService);
+        listeners["V2_1Listener"](actorService);
+
+        Assert.Equal(2, provider.Settings.Count);
+        Assert.NotSame(provider.Settings[0], provider.Settings[1]);
+        Assert.False(provider.Settings[0].UseWrappedMessage);
+        Assert.True(provider.Settings[1].UseWrappedMessage);
+        Assert.False(provider.WrappedMessageValuesSeenByHook[0]);
+        Assert.True(provider.WrappedMessageValuesSeenByHook[1]);
     }
 
     [Fact]
@@ -84,6 +196,32 @@ public class RemotingProviderAttributeTests
         var clientFactory = provider.CreateServiceRemotingClientFactory(callbackMessageHandler: null);
 
         Assert.IsType<TraceContextEnrichedServiceRemotingClientFactoryAdapter>(clientFactory);
+    }
+
+    [Fact]
+    public void ActorRemotingProvider_V2_1ClientUsesWrappedMessages()
+    {
+        var provider = new ActorSettingsCaptureAttribute { RemotingClientVersion = RemotingClientVersion.V2_1 };
+        var factory = provider.CreateServiceRemotingClientFactory(callbackMessageHandler: null);
+        var value = new object();
+
+        var body = factory.GetRemotingMessageBodyFactory().CreateRequest("ITest", "Test", 1, value);
+
+        Assert.Same(value, Assert.IsType<WrappedMessage>(body, exactMatch: false).Value);
+        Assert.True(provider.WrappedMessageSeenByClientHook);
+    }
+
+    [Fact]
+    public void ActorRemotingProvider_DefaultClientUsesUnwrappedMessages()
+    {
+        var provider = new TraceContextEnrichedActorRemotingProviderAttribute();
+        var factory = provider.CreateServiceRemotingClientFactory(callbackMessageHandler: null);
+        var body = factory.GetRemotingMessageBodyFactory().CreateRequest("ITest", "Test", 1, null);
+        var value = new object();
+
+        body.SetParameter(0, "value", value);
+
+        Assert.Same(value, body.GetParameter(0, "value", typeof(object)));
     }
 
     private static bool GetIsNativeRuntimeInstalled()
@@ -131,4 +269,38 @@ public class RemotingProviderAttributeTests
 #pragma warning restore CA5392 // Use DefaultDllImportSearchPaths attribute for P/Invokes
     }
 #endif
+
+    private sealed class ServiceSettingsCaptureAttribute : TraceContextEnrichedServiceRemotingProviderAttribute
+    {
+        public List<FabricTransportRemotingListenerSettings> Settings { get; } = [];
+
+        public List<bool> WrappedMessageValuesSeenByHook { get; } = [];
+
+        public bool WrappedMessageSeenByClientHook { get; private set; }
+
+        protected override void ConfigureListenerSettings(FabricTransportRemotingListenerSettings settings)
+        {
+            this.Settings.Add(settings);
+            this.WrappedMessageValuesSeenByHook.Add(settings.UseWrappedMessage);
+        }
+
+        protected override void ConfigureClientSettings(FabricTransportRemotingSettings settings) => this.WrappedMessageSeenByClientHook = settings.UseWrappedMessage;
+    }
+
+    private sealed class ActorSettingsCaptureAttribute : TraceContextEnrichedActorRemotingProviderAttribute
+    {
+        public List<FabricTransportRemotingListenerSettings> Settings { get; } = [];
+
+        public List<bool> WrappedMessageValuesSeenByHook { get; } = [];
+
+        public bool WrappedMessageSeenByClientHook { get; private set; }
+
+        protected override void ConfigureListenerSettings(FabricTransportRemotingListenerSettings settings)
+        {
+            this.Settings.Add(settings);
+            this.WrappedMessageValuesSeenByHook.Add(settings.UseWrappedMessage);
+        }
+
+        protected override void ConfigureClientSettings(FabricTransportRemotingSettings settings) => this.WrappedMessageSeenByClientHook = settings.UseWrappedMessage;
+    }
 }

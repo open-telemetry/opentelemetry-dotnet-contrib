@@ -64,6 +64,27 @@ and are provided by the OpenTelemetry.Instrumentation.ServiceFabricRemoting pack
    [assembly: TraceContextEnrichedServiceRemotingProvider()]
 ```
 
+The attributes default to V2. To use the V2_1 wrapped-message stack, configure
+both the client and listener versions on the attribute used by the interface
+assembly:
+
+```csharp
+using Microsoft.ServiceFabric.Services.Remoting;
+using OpenTelemetry.Instrumentation.ServiceFabricRemoting;
+
+[assembly: TraceContextEnrichedServiceRemotingProvider(
+    RemotingClientVersion = RemotingClientVersion.V2_1,
+    RemotingListenerVersion = RemotingListenerVersion.V2_1)]
+```
+
+The same options apply to `TraceContextEnrichedActorRemotingProvider`. A service
+can expose both listener versions using
+`RemotingListenerVersion.V2 | RemotingListenerVersion.V2_1`, while each client
+selects one version. Ensure the corresponding Service Fabric endpoints are
+configured in the service manifest: `ServiceEndpointV2` for V2 and
+`ServiceEndpointV2_1` for V2_1. Actor endpoint names are derived from the actor
+type. Plan mixed-version upgrades so each client can reach a compatible listener.
+
 ### Step 3: Enable  SF Remoting Instrumentation
 
 #### Configure OpenTelemetry TracerProvider in Program.cs

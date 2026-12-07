@@ -7,6 +7,7 @@ using Microsoft.ServiceFabric.Services.Remoting;
 using Microsoft.ServiceFabric.Services.Remoting.FabricTransport;
 using Microsoft.ServiceFabric.Services.Remoting.FabricTransport.Runtime;
 using Microsoft.ServiceFabric.Services.Remoting.Runtime;
+using Microsoft.ServiceFabric.Services.Remoting.V2;
 using Microsoft.ServiceFabric.Services.Remoting.V2.Client;
 using Microsoft.ServiceFabric.Services.Remoting.V2.FabricTransport.Client;
 using Microsoft.ServiceFabric.Services.Remoting.V2.FabricTransport.Runtime;
@@ -29,6 +30,7 @@ namespace OpenTelemetry.Instrumentation.ServiceFabricRemoting;
 public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransportServiceRemotingProviderAttribute
 {
     private const string DefaultV2listenerName = "V2Listener";
+    private const string DefaultWrappedMessageListenerName = "V2_1Listener";
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TraceContextEnrichedServiceRemotingProviderAttribute"/> class.
@@ -58,9 +60,11 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
     /// </returns>
     public override Dictionary<string, Func<ServiceContext, IService, IServiceRemotingListener>> CreateServiceRemotingListeners()
     {
-        var dictionary = new Dictionary<string, Func<ServiceContext, IService, IServiceRemotingListener>>
+        var dictionary = new Dictionary<string, Func<ServiceContext, IService, IServiceRemotingListener>>();
+
+        if ((this.RemotingListenerVersion & RemotingListenerVersion.V2) != 0)
         {
-            [DefaultV2listenerName] = (serviceContext, serviceImplementation) =>
+            dictionary[DefaultV2listenerName] = (serviceContext, serviceImplementation) =>
             {
                 var listenerSettings = this.GetListenerSettings();
                 var serviceRemotingMessageDispatcher = new ServiceRemotingMessageDispatcher(serviceContext, serviceImplementation);
@@ -72,8 +76,25 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
                     listenerSettings,
                     serializationProvider: null,
                     exceptionConvertors: this.GetServiceExceptionConvertors());
-            },
-        };
+            };
+        }
+
+        if ((this.RemotingListenerVersion & RemotingListenerVersion.V2_1) != 0)
+        {
+            dictionary[DefaultWrappedMessageListenerName] = (serviceContext, serviceImplementation) =>
+            {
+                var listenerSettings = this.GetListenerSettings(useWrappedMessage: true);
+                var serializationProvider = listenerSettings.UseWrappedMessage ? new WrappingServiceRemotingDataContractSerializationProvider() : null;
+                var dispatcher = new ServiceRemotingMessageDispatcher(serviceContext, serviceImplementation, serializationProvider?.CreateMessageBodyFactory());
+
+                return new FabricTransportServiceRemotingListener(
+                    serviceContext,
+                    new ServiceRemotingMessageDispatcherAdapter(dispatcher),
+                    listenerSettings,
+                    serializationProvider,
+                    this.GetServiceExceptionConvertors());
+            };
+        }
 
         return dictionary;
     }
@@ -91,7 +112,6 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
     public override IServiceRemotingClientFactory CreateServiceRemotingClientFactoryV2(IServiceRemotingCallbackMessageHandler? callbackMessageHandler)
     {
         var fabricTransportRemotingSettings = this.GetRemotingSettings();
-
         var fabricTransportServiceRemotingClientFactory = new FabricTransportServiceRemotingClientFactory(
             fabricTransportRemotingSettings,
             callbackMessageHandler,
@@ -104,7 +124,7 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
         return new TraceContextEnrichedServiceRemotingClientFactoryAdapter(fabricTransportServiceRemotingClientFactory);
     }
 
-    internal FabricTransportRemotingListenerSettings GetListenerSettings()
+    internal FabricTransportRemotingListenerSettings GetListenerSettings(bool useWrappedMessage = false)
     {
         var settings = ListenerSettingsLoader() ?? new FabricTransportRemotingListenerSettings();
 
@@ -112,6 +132,11 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
         settings.OperationTimeout = this.GetAndValidateOperationTimeout(settings.OperationTimeout);
         settings.KeepAliveTimeout = this.GetAndValidateKeepAliveTimeout(settings.KeepAliveTimeout);
         settings.RemotingExceptionDepth = this.GetRemotingExceptionDepth(settings.RemotingExceptionDepth);
+
+        if (useWrappedMessage)
+        {
+            settings.UseWrappedMessage = true;
+        }
 
         this.ConfigureListenerSettings(settings);
 
@@ -126,6 +151,11 @@ public class TraceContextEnrichedServiceRemotingProviderAttribute : FabricTransp
         settings.OperationTimeout = this.GetAndValidateOperationTimeout(settings.OperationTimeout);
         settings.KeepAliveTimeout = this.GetAndValidateKeepAliveTimeout(settings.KeepAliveTimeout);
         settings.ConnectTimeout = this.GetConnectTimeout(settings.ConnectTimeout);
+
+        if (this.RemotingClientVersion == RemotingClientVersion.V2_1)
+        {
+            settings.UseWrappedMessage = true;
+        }
 
         this.ConfigureClientSettings(settings);
 

@@ -4,10 +4,12 @@
 using System.Diagnostics.CodeAnalysis;
 using Microsoft.ServiceFabric.Actors.Generator;
 using Microsoft.ServiceFabric.Actors.Remoting.FabricTransport;
+using Microsoft.ServiceFabric.Actors.Remoting.V2;
 using Microsoft.ServiceFabric.Actors.Remoting.V2.FabricTransport.Client;
 using Microsoft.ServiceFabric.Actors.Remoting.V2.FabricTransport.Runtime;
 using Microsoft.ServiceFabric.Actors.Remoting.V2.Runtime;
 using Microsoft.ServiceFabric.Actors.Runtime;
+using Microsoft.ServiceFabric.Services.Remoting;
 using Microsoft.ServiceFabric.Services.Remoting.FabricTransport;
 using Microsoft.ServiceFabric.Services.Remoting.FabricTransport.Runtime;
 using Microsoft.ServiceFabric.Services.Remoting.Runtime;
@@ -30,14 +32,15 @@ namespace OpenTelemetry.Instrumentation.ServiceFabricRemoting;
 public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTransportActorRemotingProviderAttribute
 {
     private const string DefaultV2listenerName = "V2Listener";
+    private const string DefaultWrappedMessageListenerName = "V2_1Listener";
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TraceContextEnrichedActorRemotingProviderAttribute"/> class.
     /// </summary>
     public TraceContextEnrichedActorRemotingProviderAttribute()
     {
-        this.RemotingClientVersion = Microsoft.ServiceFabric.Services.Remoting.RemotingClientVersion.V2;
-        this.RemotingListenerVersion = Microsoft.ServiceFabric.Services.Remoting.RemotingListenerVersion.V2;
+        this.RemotingClientVersion = RemotingClientVersion.V2;
+        this.RemotingListenerVersion = RemotingListenerVersion.V2;
     }
 
     /// <summary>
@@ -58,9 +61,11 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
     /// </returns>
     public override Dictionary<string, Func<ActorService, IServiceRemotingListener>> CreateServiceRemotingListeners()
     {
-        var dictionary = new Dictionary<string, Func<ActorService, IServiceRemotingListener>>
+        var dictionary = new Dictionary<string, Func<ActorService, IServiceRemotingListener>>();
+
+        if ((this.RemotingListenerVersion & RemotingListenerVersion.V2) != 0)
         {
-            [DefaultV2listenerName] = (actorService) =>
+            dictionary[DefaultV2listenerName] = (actorService) =>
             {
                 var actorServiceRemotingDispatcher = new ActorServiceRemotingDispatcher(actorService, serviceRemotingRequestMessageBodyFactory: null);
                 var dispatcherAdapter = new ServiceRemotingMessageDispatcherAdapter(actorServiceRemotingDispatcher);
@@ -72,8 +77,25 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
                     listenerSettings,
                     serializationProvider: null,
                     exceptionConvertors: this.GetServiceExceptionConvertors());
-            },
-        };
+            };
+        }
+
+        if ((this.RemotingListenerVersion & RemotingListenerVersion.V2_1) != 0)
+        {
+            dictionary[DefaultWrappedMessageListenerName] = actorService =>
+            {
+                var listenerSettings = this.GetListenerSettings(actorService.ActorTypeInformation.ImplementationType, useWrappedMessage: true);
+                var serializationProvider = listenerSettings.UseWrappedMessage ? new ActorRemotingWrappingDataContractSerializationProvider() : null;
+                var dispatcher = new ActorServiceRemotingDispatcher(actorService, serializationProvider?.CreateMessageBodyFactory());
+
+                return new FabricTransportActorServiceRemotingListener(
+                    actorService,
+                    new ServiceRemotingMessageDispatcherAdapter(dispatcher),
+                    listenerSettings,
+                    serializationProvider,
+                    this.GetServiceExceptionConvertors());
+            };
+        }
 
         return dictionary;
     }
@@ -87,7 +109,6 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
     public override IServiceRemotingClientFactory CreateServiceRemotingClientFactory(IServiceRemotingCallbackMessageHandler? callbackMessageHandler)
     {
         var settings = this.GetRemotingSettings();
-
         var fabricTransportActorRemotingClientFactory = new FabricTransportActorRemotingClientFactory(
             settings,
             callbackMessageHandler,
@@ -100,7 +121,7 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
         return new TraceContextEnrichedServiceRemotingClientFactoryAdapter(fabricTransportActorRemotingClientFactory);
     }
 
-    internal FabricTransportRemotingListenerSettings GetListenerSettings(Type actorImplementationType)
+    internal FabricTransportRemotingListenerSettings GetListenerSettings(Type actorImplementationType, bool useWrappedMessage = false)
     {
         // Mirror Service Fabric's own FabricTransportActorRemotingProviderAttribute: use the actor-specific section if it
         // exists, then the shared TransportSettings section, and only then the defaults, so that the transport security
@@ -117,6 +138,11 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
         settings.KeepAliveTimeout = this.GetAndValidateKeepAliveTimeout(settings.KeepAliveTimeout);
         settings.RemotingExceptionDepth = this.GetRemotingExceptionDepth(settings.RemotingExceptionDepth);
 
+        if (useWrappedMessage)
+        {
+            settings.UseWrappedMessage = true;
+        }
+
         this.ConfigureListenerSettings(settings);
 
         return settings;
@@ -131,6 +157,11 @@ public class TraceContextEnrichedActorRemotingProviderAttribute : FabricTranspor
         settings.OperationTimeout = this.GetAndValidateOperationTimeout(settings.OperationTimeout);
         settings.KeepAliveTimeout = this.GetAndValidateKeepAliveTimeout(settings.KeepAliveTimeout);
         settings.ConnectTimeout = this.GetConnectTimeout(settings.ConnectTimeout);
+
+        if (this.RemotingClientVersion == RemotingClientVersion.V2_1)
+        {
+            settings.UseWrappedMessage = true;
+        }
 
         this.ConfigureClientSettings(settings);
 
