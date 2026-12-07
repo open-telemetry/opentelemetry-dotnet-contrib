@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.3.0
+
+Released 2026-Dec-07
+
 * Hardened `FileBlobProvider`.
   * **Breaking:** When running on .NET on non-Windows platforms, a directory in
     the path of the storage directory which is writable by its group or by
