@@ -31,13 +31,12 @@
   renaming and avoids the copy fallback on permission errors.
   ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
 
-* When running on .NET on Linux as the `nobody` user (65534 by default) in a user
-  namespace that does not map every user, a directory or symbolic link in the
-  path of the storage directory is now only treated as owned by the current user
-  if the current user can also change its timestamps, as the owners that are
-  not mapped into the namespace are also reported as `nobody`. A directory that
-  cannot be changed, such as one on a read-only file system, is treated as owned
-  by another user.
+* On Linux, the `net10.0` and `net11.0` assemblies check whether the current
+  user can set a directory's last access time to its existing value when the
+  current user's UID can also be reported for another owner. The provider
+  verifies the containing directory before following a symbolic link, then
+  verifies the resolved path. A directory is rejected if the required
+  timestamp check fails, including on a read-only file system.
   ([#6187](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6187))
 
 ## 1.2.0
