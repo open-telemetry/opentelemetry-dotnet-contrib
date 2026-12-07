@@ -10,6 +10,13 @@
   attribute.
   ([#5877](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5877))
 
+* `AddAWSLambdaConfigurations()` now excludes `HttpClient` calls to the AWS
+  Lambda Runtime API (`AWS_LAMBDA_RUNTIME_API`) from HTTP client tracing by
+  default. Set `AWSLambdaInstrumentationOptions.DisableRuntimeApiFilter` or the
+  `OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_RUNTIME_API_FILTER` environment
+  variable to `true` to record those spans.
+  ([#5428](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/5428))
+
 ## 1.21.0
 
 Released 2026-Nov-11
