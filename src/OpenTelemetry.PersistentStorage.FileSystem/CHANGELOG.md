@@ -25,6 +25,12 @@
     created in is checked.
   ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
 
+* The `net10.0` and `net11.0` assemblies on non-Windows platforms now verify
+  the storage directory before reading, leasing, writing or removing a blob.
+  Leasing or claiming a blob checks for an existing destination before
+  renaming and avoids the copy fallback on permission errors.
+  ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
+
 ## 1.2.0
 
 Released 2026-Nov-11
