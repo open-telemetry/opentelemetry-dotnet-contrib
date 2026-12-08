@@ -224,6 +224,55 @@ public class TestSamplingRuleApplier
         Assert.False(applier.Matches(Utils.CreateSamplingParametersWithTags(activityTags), Utils.CreateResource("myServiceName", "aws_ecs")));
     }
 
+    [Theory]
+    [InlineData(64, 10, 500, 64, 64, 128, 32, 32, true)]
+    [InlineData(65, 10, 500, 64, 64, 128, 32, 32, false)]
+    [InlineData(64, 11, 500, 64, 64, 128, 32, 32, false)]
+    [InlineData(64, 10, 501, 64, 64, 128, 32, 32, false)]
+    [InlineData(64, 10, 500, 65, 64, 128, 32, 32, false)]
+    [InlineData(64, 10, 500, 64, 65, 128, 32, 32, false)]
+    [InlineData(64, 10, 500, 64, 64, 129, 32, 32, false)]
+    [InlineData(64, 10, 500, 64, 64, 128, 33, 32, false)]
+    [InlineData(64, 10, 500, 64, 64, 128, 32, 33, false)]
+    public void TestValidateRuleWithPatternLengths(
+        int hostLength,
+        int httpMethodLength,
+        int resourceArnLength,
+        int serviceNameLength,
+        int serviceTypeLength,
+        int urlPathLength,
+        int attributeKeyLength,
+        int attributeValueLength,
+        bool valid)
+    {
+        var rule = new SamplingRule(
+            ruleName: "testRule",
+            priority: 1,
+            fixedRate: 0.05,
+            reservoirSize: 1,
+            host: new string('*', hostLength),
+            httpMethod: new string('*', httpMethodLength),
+            resourceArn: new string('*', resourceArnLength),
+            serviceName: new string('*', serviceNameLength),
+            serviceType: new string('*', serviceTypeLength),
+            urlPath: new string('*', urlPathLength),
+            version: 1,
+            attributes: new Dictionary<string, string>
+            {
+                { new string('k', attributeKeyLength), new string('*', attributeValueLength) },
+                { "b", "*" },
+                { "c", "*" },
+                { "d", "*" },
+                { "e", "*" },
+            });
+
+        Assert.Equal(valid, SamplingRuleApplier.ValidateRule(rule) == null);
+
+        // One attribute more than the X-Ray API allows.
+        rule.Attributes.Add("f", "*");
+        Assert.NotNull(SamplingRuleApplier.ValidateRule(rule));
+    }
+
     // fixed rate is 1.0 and reservoir is 0
     [Fact]
     public void TestFixedRateAlwaysSample()
