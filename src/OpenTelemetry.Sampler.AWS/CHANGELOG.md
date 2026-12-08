@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.20
+
+Released 2026-Dec-08
+
 * Sampling rules with a `Host`, `HTTPMethod`, `ResourceARN`, `ServiceName`,
   `ServiceType`, `URLPath` or `Attributes` that exceed the limits of the
   X-Ray API are now ignored, and at most 100 sampling rules (those of the
