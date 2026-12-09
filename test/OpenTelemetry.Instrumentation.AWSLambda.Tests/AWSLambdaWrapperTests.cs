@@ -850,24 +850,54 @@ public class AWSLambdaWrapperTests : IDisposable
         Assert.Null(Baggage.GetBaggage("key1"));
     }
 
-    [Fact]
-    public void TraceSyncRestoresBaggageWhenActivityStopThrows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TraceRestoresBaggageWhenActivityStopThrows(bool asyncHandler)
     {
         var message = CreateSqsMessageWithBaggage("key1=value1");
+        var previousBaggage = Baggage.Current;
+        var ambientBaggage = previousBaggage.SetBaggage("ambient", "value");
+        Baggage.Current = ambientBaggage;
 
-        using var listener = new ActivityListener
+        try
         {
-            ShouldListenTo = source => source.Name == "OpenTelemetry.Instrumentation.AWSLambda",
-            Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = _ => throw new InvalidOperationException(),
-        };
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == AWSLambdaWrapper.ActivitySourceName,
+                Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = _ =>
+                {
+                    Baggage.SetBaggage("stop", "value");
+                    throw new InvalidOperationException();
+                },
+            };
 
-        ActivitySource.AddActivityListener(listener);
+            ActivitySource.AddActivityListener(listener);
 
-        Assert.Throws<InvalidOperationException>(
-            () => AWSLambdaWrapper.Trace(null, this.sampleHandlers.SampleHandlerSyncSqsMessage, message, this.sampleLambdaContext));
+            if (asyncHandler)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => AWSLambdaWrapper.TraceAsync(
+                    null,
+                    async (_, _) => await Task.Yield(),
+                    message,
+                    this.sampleLambdaContext));
+            }
+            else
+            {
+                Assert.Throws<InvalidOperationException>(() => AWSLambdaWrapper.Trace(
+                    null,
+                    this.sampleHandlers.SampleHandlerSyncSqsMessage,
+                    message,
+                    this.sampleLambdaContext));
+            }
 
-        Assert.Null(Baggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
     }
 
     [Fact]

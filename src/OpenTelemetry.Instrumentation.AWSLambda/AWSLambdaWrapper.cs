@@ -232,12 +232,20 @@ public static class AWSLambdaWrapper
             out var disableUrlQueryRedaction) &&
         disableUrlQueryRedaction;
 
-    private static void OnFunctionStop(Activity? activity, TracerProvider? tracerProvider)
+    private static void OnFunctionStop(Activity? activity, TracerProvider? tracerProvider, object? previousBaggageHolder)
     {
-        activity?.Stop();
+        try
+        {
+            activity?.Stop();
 
-        // force flush before function quit in case of Lambda freeze.
-        tracerProvider?.ForceFlush();
+            // force flush before function quit in case of Lambda freeze.
+            tracerProvider?.ForceFlush();
+        }
+        finally
+        {
+            // Stop and flush may call user code that updates baggage.
+            RuntimeContext.SetValue(BaggageSlotName, previousBaggageHolder);
+        }
     }
 
     private static void OnException(Activity? activity, Exception exception)
@@ -298,9 +306,7 @@ public static class AWSLambdaWrapper
         }
         finally
         {
-            RuntimeContext.SetValue(BaggageSlotName, previousBaggageHolder);
-
-            OnFunctionStop(activity, tracerProvider);
+            OnFunctionStop(activity, tracerProvider, previousBaggageHolder);
         }
     }
 
@@ -330,9 +336,7 @@ public static class AWSLambdaWrapper
         }
         finally
         {
-            RuntimeContext.SetValue(BaggageSlotName, previousBaggageHolder);
-
-            OnFunctionStop(activity, tracerProvider);
+            OnFunctionStop(activity, tracerProvider, previousBaggageHolder);
         }
     }
 

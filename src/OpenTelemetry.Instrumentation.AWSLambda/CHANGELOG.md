@@ -12,7 +12,8 @@
 
 * Fixed baggage from one invocation being visible to other invocations that
   the execution environment processes at the same time (Lambda Managed
-  Instances), and to later invocations.
+  Instances), and to later invocations. Baggage remains isolated while stopping
+  the span and flushing traces.
   ([#6183](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6183))
 
 ## 1.21.0
