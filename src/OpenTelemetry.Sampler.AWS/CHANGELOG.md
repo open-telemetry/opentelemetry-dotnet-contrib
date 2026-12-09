@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.20
+
+Released 2026-Dec-08
+
+* Sampling rules with a `Host`, `HTTPMethod`, `ResourceARN`, `ServiceName`,
+  `ServiceType`, `URLPath` or `Attributes` that exceed the limits of the
+  X-Ray API are now ignored, and at most 100 sampling rules (those of the
+  highest priority) are applied in addition to the `Default` rule.
+  ([#6178](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6178))
+
+* Improve the performance of matching sampling rule patterns that contain
+  a wildcard followed by a literal suffix.
+  ([#6178](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6178))
+
 ## 0.1.0-alpha.19
 
 Released 2026-Nov-11
