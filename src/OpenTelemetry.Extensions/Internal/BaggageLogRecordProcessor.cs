@@ -16,14 +16,6 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
     private const int ExceptionAttributeCount = 3;
     private const int EventIdAttributeCount = 1;
 
-    private static readonly Action<LogRecordScope, List<string>> CollectScopeKeys = static (scope, keys) =>
-    {
-        foreach (var item in scope)
-        {
-            keys.Add(item.Key);
-        }
-    };
-
     private readonly Predicate<string> baggageKeyPredicate;
     private readonly int attributeCountLimit;
 
@@ -74,10 +66,10 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        var scopeKeys = new List<string>();
+        var scopeBudget = new ScopeAttributeBudget(room);
         try
         {
-            data.ForEachScope(CollectScopeKeys, scopeKeys);
+            data.ForEachScope(static (scope, budget) => budget.Reserve(scope), scopeBudget);
         }
 #pragma warning disable CA1031 // Do not catch general exception types
         catch (Exception ex)
@@ -88,8 +80,8 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
             return;
         }
 
-        room -= scopeKeys.Count;
-        if (room <= 0)
+        room = scopeBudget.Remaining;
+        if (room == 0)
         {
             return;
         }
@@ -99,7 +91,7 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
         {
             if (!this.baggageKeyPredicate(entry.Key)
                 || ContainsKey(recordAttributes, entry.Key)
-                || scopeKeys.Contains(entry.Key))
+                || scopeBudget.ContainsKey(entry.Key))
             {
                 continue;
             }
@@ -123,6 +115,59 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
         if (attributes != null)
         {
             data.Attributes = attributes;
+        }
+    }
+
+    private sealed class ScopeAttributeBudget(int remaining)
+    {
+        private List<string>? keys;
+
+        public int Remaining { get; private set; } = remaining;
+
+        public bool ContainsKey(string key) => this.keys?.Contains(key) == true;
+
+        public void Reserve(LogRecordScope scope)
+        {
+            if (this.Remaining == 0)
+            {
+                return;
+            }
+
+            if (scope.Scope is IReadOnlyList<KeyValuePair<string, object?>> list)
+            {
+                // Like the SDK, read structured list scopes through the indexer.
+                for (var i = 0; this.Remaining > 0 && i < list.Count; i++)
+                {
+                    this.ReserveKey(list[i].Key);
+                }
+            }
+            else if (scope.Scope is IReadOnlyDictionary<string, object?> dictionary)
+            {
+                foreach (var key in dictionary.Keys)
+                {
+                    this.ReserveKey(key);
+                    if (this.Remaining == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+            else if (scope.Scope is IEnumerable<KeyValuePair<string, object?>>)
+            {
+                // A deferred scope may only be readable once. Leave it for export
+                // and skip baggage because its keys and attribute count are unknown.
+                this.Remaining = 0;
+            }
+            else
+            {
+                this.ReserveKey(string.Empty);
+            }
+        }
+
+        private void ReserveKey(string key)
+        {
+            (this.keys ??= new()).Add(key);
+            this.Remaining--;
         }
     }
 }

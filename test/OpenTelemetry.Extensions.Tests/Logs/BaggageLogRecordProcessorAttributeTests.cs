@@ -81,6 +81,37 @@ public class BaggageLogRecordProcessorAttributeTests
     }
 
     [Fact]
+    public void DeferredScopeIsLeftForDownstreamReaders()
+    {
+        var scope = new DeferredScope();
+        var logRecord = LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["baggage.workspace"] = "workbench" },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            scope);
+
+        Assert.Equal(0, scope.EnumerationCount);
+
+        var scopeValues = new List<KeyValuePair<string, object?>>();
+        logRecord.ForEachScope(
+            static (recordScope, values) =>
+            {
+                foreach (var item in recordScope)
+                {
+                    values.Add(item);
+                }
+            },
+            scopeValues);
+        Assert.Equal(new("app.workspace", "studio"), Assert.Single(scopeValues));
+        Assert.Equal(1, scope.EnumerationCount);
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(["UserId"], logRecord.Attributes.Select(kv => kv.Key));
+    }
+
+    [Fact]
     public void LogRecordIsPassedOnWithoutBaggageWhenReadingTheScopesThrows()
     {
         var logRecord = LogWithBaggage(
@@ -220,8 +251,26 @@ public class BaggageLogRecordProcessorAttributeTests
         }
     }
 
-    private sealed class ThrowingScope : IEnumerable<KeyValuePair<string, object?>>
+    private sealed class DeferredScope : IEnumerable<KeyValuePair<string, object?>>
     {
+        public int EnumerationCount { get; private set; }
+
+        public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
+        {
+            this.EnumerationCount++;
+            yield return new("app.workspace", "studio");
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
+    }
+
+    private sealed class ThrowingScope : IReadOnlyList<KeyValuePair<string, object?>>
+    {
+        public int Count => 1;
+
+        public KeyValuePair<string, object?> this[int index]
+            => throw new InvalidOperationException("The scope cannot be read.");
+
         public IEnumerator<KeyValuePair<string, object?>> GetEnumerator()
             => throw new InvalidOperationException("The scope cannot be read.");
 

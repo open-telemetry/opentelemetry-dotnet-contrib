@@ -43,6 +43,9 @@ record's own attributes, and entries whose keys are already present on the log
 record, as an attribute or as a value of one of its scopes (when
 `IncludeScopes` is enabled), are not added.
 
+If the processor cannot safely inspect a structured scope, it passes the log
+record on without baggage and leaves the scope for downstream readers.
+
 Exporters write the scope values of a log record after its attributes, and can
 limit the number of attributes (for example the OTLP exporter, which keeps the
 first 128 by default). The processor therefore only adds as many baggage

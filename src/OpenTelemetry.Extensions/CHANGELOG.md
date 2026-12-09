@@ -10,7 +10,7 @@
   scope values and exception of the log record. Baggage entries whose keys are
   already present in a scope are now skipped, and baggage entries are only
   added while there is room left below the limit. Log records whose scopes
-  cannot be read are passed on without baggage entries.
+  cannot be inspected safely are passed on without baggage entries.
   ([#6184](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6184))
 
 ## 1.21.0-beta.2
