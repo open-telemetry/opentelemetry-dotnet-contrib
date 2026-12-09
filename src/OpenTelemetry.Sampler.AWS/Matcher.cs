@@ -89,6 +89,11 @@ internal static class Matcher
         // whatever the input, and no memory is allocated.
         var textIndex = 0;
         var patternIndex = 0;
+        var lastStarIndex = globPattern.Length - 1;
+        while (lastStarIndex >= 0 && globPattern[lastStarIndex] != '*')
+        {
+            lastStarIndex--;
+        }
 
         // The position of the most recent '*' in the pattern, and of the text it was matched at.
         var starIndex = -1;
@@ -102,6 +107,13 @@ internal static class Matcher
 
                 if (c == '*')
                 {
+                    if (patternIndex == lastStarIndex)
+                    {
+                        // What follows the last '*' can only match the end of the text, so compare
+                        // it there once instead of at every position the '*' could end at.
+                        return EndsWithGlob(text, textIndex, globPattern, patternIndex + 1);
+                    }
+
                     // Let the '*' match nothing for now.
                     starIndex = patternIndex++;
                     starTextIndex = textIndex;
@@ -133,5 +145,28 @@ internal static class Matcher
         }
 
         return patternIndex == globPattern.Length;
+    }
+
+    private static bool EndsWithGlob(string text, int textIndex, string globPattern, int suffixIndex)
+    {
+        // Whether the pattern from suffixIndex, which has no '*', matches the end of the text,
+        // given that the text before textIndex has been matched already.
+        var suffixLength = globPattern.Length - suffixIndex;
+        var offset = text.Length - suffixLength;
+        if (offset < textIndex)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < suffixLength; i++)
+        {
+            var c = globPattern[suffixIndex + i];
+            if (c != '?' && c != text[offset + i])
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.3.0
+
+Released 2026-Dec-07
+
 ## 1.2.0
 
 Released 2026-Nov-11
