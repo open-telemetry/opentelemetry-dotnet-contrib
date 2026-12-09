@@ -35,8 +35,8 @@ an event.
 ### AddBaggageProcessor
 
 Adds a log processor which will copy baggage entries to log records.
-The method takes an optional predicate to filter the copied baggage entries
-based on the entry key. If no predicate is provided, all entries are copied.
+The optional predicate selects which baggage keys are eligible for copying.
+Without a predicate, all keys are eligible.
 
 Baggage can be set by callers, so baggage entries are added after the log
 record's own attributes, and entries whose keys are already present on the log
@@ -49,7 +49,9 @@ values, exception attributes, and the numeric event ID when
 `OTEL_DOTNET_EXPERIMENTAL_OTLP_EMIT_EVENT_LOG_ATTRIBUTES` is enabled. Scalar
 scopes and scope message templates do not take a slot. If a structured scope
 can only be read as an enumerable, or cannot be read, the processor passes
-the log record on without baggage.
+the log record on without baggage. When baggage exceeds the remaining budget,
+the first eligible entries in enumeration order are kept. Use a predicate to
+select the keys you want to retain.
 
 The processor reads `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, then
 `OTEL_ATTRIBUTE_COUNT_LIMIT`, from the logger provider's configuration. The
@@ -74,9 +76,7 @@ using var loggerFactory = LoggerFactory.Create(builder => builder
 })
 ```
 
-Warning: The baggage key predicate is executed for every baggage entry for each
-log record.
-Do not use slow or intensive operations.
+The predicate runs synchronously during logging. Keep it inexpensive.
 
 ## Traces
 

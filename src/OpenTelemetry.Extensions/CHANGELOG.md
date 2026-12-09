@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* `AddBaggageProcessor()` skips keys already in log scopes
+* **Breaking Change** `AddBaggageProcessor()` skips keys already in log scopes
   and caps baggage for all exporters using the log record attribute count limit
   (`OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, then `OTEL_ATTRIBUTE_COUNT_LIMIT`,
   128 by default). The processor reserves room for attributes written by
