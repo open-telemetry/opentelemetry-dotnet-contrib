@@ -18,7 +18,11 @@ public static class AWSLambdaWrapper
 {
     internal const string ActivitySourceName = "OpenTelemetry.Instrumentation.AWSLambda";
 
+    internal const string DisableRuntimeApiFilterEnvVarName = "OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_RUNTIME_API_FILTER";
+
     internal const string DisableUrlQueryRedactionEnvVarName = "OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_URL_QUERY_REDACTION";
+
+    internal const string RuntimeApiEnvVarName = "AWS_LAMBDA_RUNTIME_API";
 
     private const string ErrorTypeAttributeName = "error.type";
 
@@ -222,6 +226,12 @@ public static class AWSLambdaWrapper
 
     // Use only for testing.
     internal static void ResetColdStart() => Volatile.Write(ref isColdStart, 1);
+
+    internal static bool IsRuntimeApiFilterDisabledFromEnvironment() =>
+        bool.TryParse(
+            Environment.GetEnvironmentVariable(DisableRuntimeApiFilterEnvVarName),
+            out var disableRuntimeApiFilter) &&
+        disableRuntimeApiFilter;
 
     internal static bool IsUrlQueryRedactionDisabledFromEnvironment() =>
         bool.TryParse(

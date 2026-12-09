@@ -48,6 +48,15 @@ public static class TracerProviderBuilderExtensions
         builder.AddSource(AWSLambdaWrapper.ActivitySourceName);
         builder.ConfigureResource(x => x.AddDetector(new AWSLambdaResourceDetector(awsSemanticConventions)));
 
+        if (!options.DisableRuntimeApiFilter &&
+            AWSLambdaRuntimeApiDiagnosticListener.TryParseRuntimeApiEndpoint(
+                Environment.GetEnvironmentVariable(AWSLambdaWrapper.RuntimeApiEnvVarName),
+                out var runtimeApiHost,
+                out var runtimeApiPort))
+        {
+            builder.AddInstrumentation(() => new AWSLambdaRuntimeApiInstrumentation(runtimeApiHost, runtimeApiPort));
+        }
+
         return builder;
     }
 }

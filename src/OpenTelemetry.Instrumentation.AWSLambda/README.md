@@ -34,6 +34,7 @@ TracerProvider tracerProvider = Sdk.CreateTracerProviderBuilder()
 AWS lambda instrumentation:
 
 * [`DisableAwsXRayContextExtraction`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
+* [`DisableRuntimeApiFilter`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 * [`SetParentFromBatch`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 * [`EnrichWithInput`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 * [`RecordException`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
@@ -103,6 +104,21 @@ the `url.query` and `http.target` span attributes are redacted (replaced with
 [Semantic conventions for HTTP spans](https://github.com/open-telemetry/semantic-conventions/blob/v1.40.0/docs/http/http-spans.md).
 To record the raw query string values instead, set the environment variable
 `OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_URL_QUERY_REDACTION` to `true`.
+
+### Lambda Runtime API filtering
+
+When `AddAWSLambdaConfigurations()` is used together with
+`AddHttpClientInstrumentation()`, `HttpClient` requests made by the .NET Lambda
+runtime client to the
+[AWS Lambda Runtime API](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html)
+(the endpoint configured by the `AWS_LAMBDA_RUNTIME_API` environment variable)
+are filtered out by default so they do not produce noisy root traces.
+
+To record HTTP client spans for Lambda Runtime API calls (for example when
+debugging the .NET Lambda runtime client), set
+`AWSLambdaInstrumentationOptions.DisableRuntimeApiFilter` to `true` or set the
+`OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_RUNTIME_API_FILTER` environment
+variable to `true`.
 
 ## Instrumentation
 

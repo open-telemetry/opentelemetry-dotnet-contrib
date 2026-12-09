@@ -1,3 +1,5 @@
 #nullable enable
+OpenTelemetry.Instrumentation.AWSLambda.AWSLambdaInstrumentationOptions.DisableRuntimeApiFilter.get -> bool
+OpenTelemetry.Instrumentation.AWSLambda.AWSLambdaInstrumentationOptions.DisableRuntimeApiFilter.set -> void
 OpenTelemetry.Instrumentation.AWSLambda.AWSLambdaInstrumentationOptions.RecordException.get -> bool
 OpenTelemetry.Instrumentation.AWSLambda.AWSLambdaInstrumentationOptions.RecordException.set -> void
