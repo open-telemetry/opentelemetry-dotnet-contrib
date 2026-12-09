@@ -43,16 +43,20 @@ record's own attributes, and entries whose keys are already present on the log
 record, as an attribute or as a value of one of its scopes (when
 `IncludeScopes` is enabled), are not added.
 
-If the processor cannot safely inspect a structured scope, it passes the log
-record on without baggage and leaves the scope for downstream readers.
+The processor reserves space using OTLP's attribute rules. This budget applies
+to all exporters and accounts for the record attributes, structured scope
+values, exception attributes, and the numeric event ID when
+`OTEL_DOTNET_EXPERIMENTAL_OTLP_EMIT_EVENT_LOG_ATTRIBUTES` is enabled. Scalar
+scopes and scope message templates do not take a slot. If a structured scope
+can only be read as an enumerable, or cannot be read, the processor passes
+the log record on without baggage.
 
-Exporters write the scope values of a log record after its attributes, and can
-limit the number of attributes (for example the OTLP exporter, which keeps the
-first 128 by default). The processor therefore only adds as many baggage
-entries as fit within the log record attribute count limit together with the
-log record's own attributes. The limit is read from the
-`OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT` environment variable, then from
-`OTEL_ATTRIBUTE_COUNT_LIMIT`, and is 128 by default.
+The processor reads `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, then
+`OTEL_ATTRIBUTE_COUNT_LIMIT`, from the logger provider's configuration. The
+default is 128. Register OTLP with `AddOtlpExporter` to share that
+configuration. If you construct an OTLP exporter yourself, make sure the
+attribute limit and numeric event ID setting it reads from the environment
+match the provider's configuration.
 
 Processors run in the order they are added, so add this processor after any
 processors which add attributes to the log record and before any exporting

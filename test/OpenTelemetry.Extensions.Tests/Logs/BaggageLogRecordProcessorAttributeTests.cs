@@ -2,15 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Collections;
+using System.Globalization;
+using System.Net;
+#if NETFRAMEWORK
+using System.Net.Http;
+#endif
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using OpenTelemetry.Exporter;
 using OpenTelemetry.Logs;
 
 namespace OpenTelemetry.Extensions.Tests.Logs;
 
 public class BaggageLogRecordProcessorAttributeTests
 {
+    private const string EmitLogEventAttributesKey = "OTEL_DOTNET_EXPERIMENTAL_OTLP_EMIT_EVENT_LOG_ATTRIBUTES";
+
     [Fact]
     public void ApplicationAttributeTakesPrecedenceOverBaggageEntryWithTheSameKey()
     {
@@ -112,6 +121,26 @@ public class BaggageLogRecordProcessorAttributeTests
     }
 
     [Fact]
+    public void ScalarScopesDoNotUseAnOtlpAttributeSlot()
+    {
+        var logRecord = LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["baggage.workspace"] = "workbench" },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.AddBaggageProcessor();
+            },
+            scope: "workspace operation",
+            configuration: new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"] = "2",
+            });
+
+        Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(["UserId", "baggage.workspace"], logRecord.Attributes.Select(kv => kv.Key));
+    }
+
+    [Fact]
     public void LogRecordIsPassedOnWithoutBaggageWhenReadingTheScopesThrows()
     {
         var logRecord = LogWithBaggage(
@@ -188,19 +217,70 @@ public class BaggageLogRecordProcessorAttributeTests
         Assert.Equal(["UserId"], logRecord.Attributes.Select(kv => kv.Key));
     }
 
-    [Fact]
-    public void BaggageEntriesLeaveRoomForTheExceptionAndEventIdAttributes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BaggageEntriesLeaveRoomForTheExceptionAndConfiguredEventIdAttributes(bool emitEventId)
     {
         var logRecord = LogWithBaggage(
             Enumerable.Range(0, 180).ToDictionary(i => $"allow{i}", _ => "1", StringComparer.Ordinal),
             options => options.AddBaggageProcessor(),
+            configuration: new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                [EmitLogEventAttributesKey] = emitEventId ? "true" : "false",
+            },
             eventId: new EventId(1),
             exception: new InvalidOperationException());
 
         Assert.NotNull(logRecord.Attributes);
+        Assert.Equal(128 - 3 - (emitEventId ? 1 : 0), logRecord.Attributes.Count);
+    }
 
-        // Exporters add exception.type, exception.message, exception.stacktrace and logrecord.event.id
-        Assert.Equal(128 - 4, logRecord.Attributes.Count);
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void OtlpExportKeepsBaggageThatFitsAlongsideRecordAndScopeAttributes(bool emitEventId, bool includeFormattedMessage)
+    {
+        using var handler = new CapturingOtlpHandler();
+        using var client = new HttpClient(handler, disposeHandler: false);
+
+        var attributeCountLimit = 3 + (emitEventId ? 1 : 0) + (includeFormattedMessage ? 1 : 0);
+        LogWithBaggage(
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["baggage.workspace"] = "workbench" },
+            options =>
+            {
+                options.IncludeScopes = true;
+                options.IncludeFormattedMessage = includeFormattedMessage;
+                options.AddBaggageProcessor();
+                options.AddOtlpExporter((exporterOptions, processorOptions) =>
+                {
+                    exporterOptions.Protocol = OtlpExportProtocol.HttpProtobuf;
+                    exporterOptions.HttpClientFactory = () => client;
+                    processorOptions.ExportProcessorType = ExportProcessorType.Simple;
+                });
+            },
+            scope: new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["app.workspace"] = "studio",
+                ["{OriginalFormat}"] = "workspace scope",
+            },
+            configuration: new Dictionary<string, string?>(StringComparer.Ordinal)
+            {
+                ["OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT"] = attributeCountLimit.ToString(CultureInfo.InvariantCulture),
+                [EmitLogEventAttributesKey] = emitEventId ? "true" : "false",
+            },
+            eventId: new EventId(4),
+            attributes: [new("app.area", "planning"), new("{OriginalFormat}", "workspace record")]);
+
+        // Each asserted key is unique in this protobuf payload.
+        var payload = Encoding.UTF8.GetString(Assert.IsType<byte[]>(handler.RequestPayload));
+        Assert.Contains("app.area", payload, StringComparison.Ordinal);
+        Assert.Contains("app.workspace", payload, StringComparison.Ordinal);
+        Assert.Contains("baggage.workspace", payload, StringComparison.Ordinal);
+        Assert.Equal(emitEventId, payload.Contains("logrecord.event.id"));
+        Assert.Equal(includeFormattedMessage, payload.Contains("{OriginalFormat}"));
     }
 
     private static LogRecord LogWithBaggage(
@@ -209,7 +289,8 @@ public class BaggageLogRecordProcessorAttributeTests
         object? scope = null,
         Dictionary<string, string?>? configuration = null,
         EventId eventId = default,
-        Exception? exception = null)
+        Exception? exception = null,
+        IReadOnlyList<KeyValuePair<string, object?>>? attributes = null)
     {
         var previousBaggage = Baggage.Current;
 
@@ -235,7 +316,7 @@ public class BaggageLogRecordProcessorAttributeTests
             }))
             {
                 var logger = loggerFactory.CreateLogger(nameof(BaggageLogRecordProcessorAttributeTests));
-                var state = new List<KeyValuePair<string, object?>> { new("UserId", "LEGIT-USER") };
+                var state = attributes ?? [new("UserId", "LEGIT-USER")];
 
                 using (scope != null ? logger.BeginScope(scope) : null)
                 {
@@ -275,5 +356,30 @@ public class BaggageLogRecordProcessorAttributeTests
             => throw new InvalidOperationException("The scope cannot be read.");
 
         IEnumerator IEnumerable.GetEnumerator() => this.GetEnumerator();
+    }
+
+    private sealed class CapturingOtlpHandler : HttpMessageHandler
+    {
+        public byte[]? RequestPayload { get; private set; }
+
+#if NET
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+            => this.SendAsync(request, cancellationToken).GetAwaiter().GetResult();
+#endif
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Content is { } content)
+            {
+#if NET
+                this.RequestPayload = await content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+#else
+                cancellationToken.ThrowIfCancellationRequested();
+                this.RequestPayload = await content.ReadAsByteArrayAsync().ConfigureAwait(false);
+#endif
+            }
+
+            return new(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+        }
     }
 }

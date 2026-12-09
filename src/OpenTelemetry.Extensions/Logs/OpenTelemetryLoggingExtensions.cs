@@ -44,14 +44,15 @@ public static class OpenTelemetryLoggingExtensions
 
     /// <summary>
     /// Adds a <see cref="LogRecord"/> processor to the OpenTelemetry <see
-    /// cref="OpenTelemetryLoggerOptions"/> which will copy all
+    /// cref="OpenTelemetryLoggerOptions"/> which copies eligible
     /// baggage entries as log record attributes.
     /// </summary>
     /// <param name="loggerOptions"><see cref="OpenTelemetryLoggerOptions"/> to add the <see cref="LogRecord"/> processor to.</param>
     /// <returns>The instance of <see cref="OpenTelemetryLoggerOptions"/> to chain the calls.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="loggerOptions"/> is <c>null</c>.</exception>
     /// <remarks>
-    /// Copies all current baggage entries to log record attributes.
+    /// Baggage entries are subject to the log record attribute count limit and
+    /// cannot replace existing record or scope attributes.
     /// </remarks>
     public static OpenTelemetryLoggerOptions AddBaggageProcessor(
         this OpenTelemetryLoggerOptions loggerOptions)
@@ -70,8 +71,9 @@ public static class OpenTelemetryLoggingExtensions
     /// <exception cref="ArgumentNullException"><paramref name="loggerOptions"/> is <c>null</c>.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="baggageKeyPredicate"/> is <c>null</c>.</exception>
     /// <remarks>
-    /// Conditionally copies current baggage entries to log record attributes.
-    /// In case of an exception the predicate is treated as false, and the baggage entry will not be copied.
+    /// Baggage entries are subject to the log record attribute count limit and
+    /// cannot replace existing record or scope attributes.
+    /// If the predicate throws, the processor skips that baggage entry.
     /// </remarks>
     public static OpenTelemetryLoggerOptions AddBaggageProcessor(
         this OpenTelemetryLoggerOptions loggerOptions,
@@ -85,14 +87,15 @@ public static class OpenTelemetryLoggingExtensions
 
     /// <summary>
     /// Adds a <see cref="LogRecord"/> processor to the OpenTelemetry <see
-    /// cref="LoggerProviderBuilder"/> which will copy all
+    /// cref="LoggerProviderBuilder"/> which copies eligible
     /// baggage entries as log record attributes.
     /// </summary>
     /// <param name="builder"><see cref="LoggerProviderBuilder"/> to add the <see cref="LogRecord"/> processor to.</param>
     /// <returns>The instance of <see cref="LoggerProviderBuilder"/> to chain the calls.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="builder"/> is <c>null</c>.</exception>
     /// <remarks>
-    /// Copies all current baggage entries to log record attributes.
+    /// Baggage entries are subject to the log record attribute count limit and
+    /// cannot replace existing record or scope attributes.
     /// </remarks>
     public static LoggerProviderBuilder AddBaggageProcessor(
         this LoggerProviderBuilder builder)
@@ -102,7 +105,7 @@ public static class OpenTelemetryLoggingExtensions
 
     /// <summary>
     /// Adds a <see cref="LogRecord"/> processor to the OpenTelemetry <see
-    /// cref="LoggerProviderBuilder"/> which will copy all
+    /// cref="LoggerProviderBuilder"/> which conditionally copies
     /// baggage entries as log record attributes.
     /// </summary>
     /// <param name="builder"><see cref="LoggerProviderBuilder"/> to add the <see cref="LogRecord"/> processor to.</param>
@@ -111,8 +114,9 @@ public static class OpenTelemetryLoggingExtensions
     /// <exception cref="ArgumentNullException"><paramref name="builder"/> is <c>null</c>.</exception>
     /// <exception cref="ArgumentNullException"><paramref name="baggageKeyPredicate"/> is <c>null</c>.</exception>
     /// <remarks>
-    /// Conditionally copies current baggage entries to log record attributes.
-    /// In case of an exception the predicate is treated as false, and the baggage entry will not be copied.
+    /// Baggage entries are subject to the log record attribute count limit and
+    /// cannot replace existing record or scope attributes.
+    /// If the predicate throws, the processor skips that baggage entry.
     /// </remarks>
     public static LoggerProviderBuilder AddBaggageProcessor(
         this LoggerProviderBuilder builder,
@@ -124,8 +128,18 @@ public static class OpenTelemetryLoggingExtensions
         return builder.AddProcessor(serviceProvider => SetupBaggageLogRecordProcessor(serviceProvider, baggageKeyPredicate));
     }
 
-    private static BaggageLogRecordProcessor SetupBaggageLogRecordProcessor(IServiceProvider serviceProvider, Predicate<string> baggageKeyPredicate)
+    private static BaggageLogRecordProcessor SetupBaggageLogRecordProcessor(
+        IServiceProvider serviceProvider,
+        Predicate<string> baggageKeyPredicate)
     {
+        var configuration = serviceProvider.GetService<IConfiguration>();
+        var emitLogEventAttributes = configuration != null
+            && configuration.TryGetBoolValue(
+                OpenTelemetryExtensionsEventSource.Log,
+                "OTEL_DOTNET_EXPERIMENTAL_OTLP_EMIT_EVENT_LOG_ATTRIBUTES",
+                out var emit)
+            && emit;
+
         return new BaggageLogRecordProcessor(
             baggageKey =>
             {
@@ -139,7 +153,8 @@ public static class OpenTelemetryLoggingExtensions
                     return false;
                 }
             },
-            GetLogRecordAttributeCountLimit(serviceProvider.GetService<IConfiguration>()));
+            GetLogRecordAttributeCountLimit(configuration),
+            emitLogEventAttributes);
     }
 
     private static int GetLogRecordAttributeCountLimit(IConfiguration? configuration)

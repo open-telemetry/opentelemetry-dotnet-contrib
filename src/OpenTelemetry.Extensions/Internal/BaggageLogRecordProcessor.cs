@@ -16,13 +16,20 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
     private const int ExceptionAttributeCount = 3;
     private const int EventIdAttributeCount = 1;
 
+    private const string OriginalFormatKey = "{OriginalFormat}";
+
     private readonly Predicate<string> baggageKeyPredicate;
     private readonly int attributeCountLimit;
+    private readonly bool emitLogEventAttributes;
 
-    public BaggageLogRecordProcessor(Predicate<string> baggageKeyPredicate, int attributeCountLimit = DefaultAttributeCountLimit)
+    public BaggageLogRecordProcessor(
+        Predicate<string> baggageKeyPredicate,
+        int attributeCountLimit,
+        bool emitLogEventAttributes)
     {
         this.baggageKeyPredicate = baggageKeyPredicate ?? throw new ArgumentNullException(nameof(baggageKeyPredicate));
         this.attributeCountLimit = attributeCountLimit;
+        this.emitLogEventAttributes = emitLogEventAttributes;
     }
 
     public static Predicate<string> AllowAllBaggageKeys => static (_) => true;
@@ -35,6 +42,25 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
         {
             this.AddBaggage(data, baggage);
         }
+    }
+
+    private static int CountRecordAttributes(LogRecord data, IReadOnlyList<KeyValuePair<string, object?>>? attributes)
+    {
+        var count = attributes?.Count ?? 0;
+        if (attributes != null && data.FormattedMessage == null)
+        {
+            // OTLP uses the original message template as the body when the record has no formatted message.
+            for (var i = 0; i < attributes.Count; i++)
+            {
+                var attribute = attributes[i];
+                if (attribute.Value is string && string.Equals(attribute.Key, OriginalFormatKey, StringComparison.Ordinal))
+                {
+                    count--;
+                }
+            }
+        }
+
+        return count;
     }
 
     private static bool ContainsKey(IReadOnlyList<KeyValuePair<string, object?>>? attributes, string key)
@@ -58,9 +84,9 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
         // OTLP writes scope attributes after record attributes. Reserve their
         // slots so that adding baggage cannot displace them.
         var recordAttributes = data.Attributes;
-        var room = Math.Max(0, this.attributeCountLimit - (recordAttributes?.Count ?? 0))
+        var room = Math.Max(0, this.attributeCountLimit - CountRecordAttributes(data, recordAttributes))
             - (data.Exception != null ? ExceptionAttributeCount : 0)
-            - (data.EventId.Id != 0 ? EventIdAttributeCount : 0);
+            - (this.emitLogEventAttributes && data.EventId.Id != 0 ? EventIdAttributeCount : 0);
         if (room <= 0)
         {
             return;
@@ -158,16 +184,24 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
                 // and skip baggage because its keys and attribute count are unknown.
                 this.Remaining = 0;
             }
-            else
-            {
-                this.ReserveKey(string.Empty);
-            }
+
+            // OTLP skips scalar scopes.
         }
 
         private void ReserveKey(string key)
         {
+            if (string.IsNullOrEmpty(key))
+            {
+                return;
+            }
+
             (this.keys ??= new()).Add(key);
-            this.Remaining--;
+
+            // OTLP does not write the scope's message template as an attribute.
+            if (!string.Equals(key, OriginalFormatKey, StringComparison.Ordinal))
+            {
+                this.Remaining--;
+            }
         }
     }
 }
