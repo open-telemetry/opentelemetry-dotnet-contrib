@@ -146,7 +146,7 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
 
     private sealed class ScopeAttributeBudget(int remaining)
     {
-        private List<string>? keys;
+        private HashSet<string>? keys;
 
         public int Remaining { get; private set; } = remaining;
 
@@ -195,7 +195,7 @@ internal sealed class BaggageLogRecordProcessor : BaseProcessor<LogRecord>
                 return;
             }
 
-            (this.keys ??= new()).Add(key);
+            (this.keys ??= new(StringComparer.Ordinal)).Add(key);
 
             // OTLP does not write the scope's message template as an attribute.
             if (!string.Equals(key, OriginalFormatKey, StringComparison.Ordinal))
