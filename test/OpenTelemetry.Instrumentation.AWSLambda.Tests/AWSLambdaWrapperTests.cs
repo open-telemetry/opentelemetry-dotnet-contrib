@@ -873,24 +873,166 @@ public class AWSLambdaWrapperTests : IDisposable
         Assert.Null(Baggage.GetBaggage("key1"));
     }
 
-    [Fact]
-    public void TraceSyncRestoresBaggageWhenActivityStopThrows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TraceRestoresBaggageWhenActivityStopThrows(bool asyncHandler)
     {
         var message = CreateSqsMessageWithBaggage("key1=value1");
+        var previousBaggage = Baggage.Current;
+        var ambientBaggage = previousBaggage.SetBaggage("ambient", "value");
+        Baggage.Current = ambientBaggage;
 
-        using var listener = new ActivityListener
+        try
         {
-            ShouldListenTo = source => source.Name == "OpenTelemetry.Instrumentation.AWSLambda",
-            Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = _ => throw new InvalidOperationException(),
-        };
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == AWSLambdaWrapper.ActivitySourceName,
+                Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = _ =>
+                {
+                    Baggage.SetBaggage("stop", "value");
+                    throw new InvalidOperationException();
+                },
+            };
 
-        ActivitySource.AddActivityListener(listener);
+            ActivitySource.AddActivityListener(listener);
 
-        Assert.Throws<InvalidOperationException>(
-            () => AWSLambdaWrapper.Trace(null, this.sampleHandlers.SampleHandlerSyncSqsMessage, message, this.sampleLambdaContext));
+            if (asyncHandler)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => AWSLambdaWrapper.TraceAsync(
+                    null,
+                    async (_, _) => await Task.Yield(),
+                    message,
+                    this.sampleLambdaContext));
+            }
+            else
+            {
+                Assert.Throws<InvalidOperationException>(() => AWSLambdaWrapper.Trace(
+                    null,
+                    this.sampleHandlers.SampleHandlerSyncSqsMessage,
+                    message,
+                    this.sampleLambdaContext));
+            }
 
-        Assert.Null(Baggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public async Task TraceAsyncIsolatesBaggageBetweenConcurrentInvocations()
+    {
+        var ambientBaggage = Baggage.Create(new Dictionary<string, string> { ["ambient"] = "value" });
+        Baggage.Current = ambientBaggage;
+
+        try
+        {
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddAWSLambdaConfigurations()
+                .Build()!;
+
+            var secondStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishSecond = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Baggage firstBaggage = default;
+            Baggage secondBaggage = default;
+            Baggage secondBaggageAfterFirstEnded = default;
+
+            // Both invocations start from the execution context of the test, as concurrent invocations
+            // start from the one of the Lambda runtime. The first carries baggage. The second has none,
+            // starts while the first is running and ends after it.
+#pragma warning disable CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
+            var first = AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                async (_, _) =>
+                {
+                    await secondStarted.Task;
+                    firstBaggage = Baggage.Current;
+                    await finishFirst.Task;
+                },
+                CreateSqsMessageWithBaggage("key1=value1"),
+                this.sampleLambdaContext);
+
+            var second = AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                async (_, _) =>
+                {
+                    secondBaggage = Baggage.Current;
+                    secondStarted.SetResult(true);
+                    await finishSecond.Task;
+                    secondBaggageAfterFirstEnded = Baggage.Current;
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+#pragma warning restore CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
+
+            finishFirst.SetResult(true);
+            await first;
+            finishSecond.SetResult(true);
+            await second;
+
+            Assert.Equal("value1", firstBaggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, secondBaggage);
+            Assert.Equal(ambientBaggage, secondBaggageAfterFirstEnded);
+            Assert.Equal(ambientBaggage, Baggage.Current);
+
+            // An invocation that starts after both ended.
+            Baggage laterBaggage = default;
+            await AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                (_, _) =>
+                {
+                    laterBaggage = Baggage.Current;
+                    return Task.CompletedTask;
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+
+            Assert.Equal(ambientBaggage, laterBaggage);
+        }
+        finally
+        {
+            Baggage.Current = default;
+        }
+    }
+
+    [Fact]
+    public void TraceSyncIsolatesBaggageSetByHandler()
+    {
+        var ambientBaggage = Baggage.Create(new Dictionary<string, string> { ["ambient"] = "value" });
+        Baggage.Current = ambientBaggage;
+
+        try
+        {
+            // What another invocation that starts from the same execution context sees.
+            var ambientContext = ExecutionContext.Capture()!;
+            Baggage handlerBaggage = default;
+            Baggage ambientBaggageDuringInvocation = default;
+
+            AWSLambdaWrapper.Trace(
+                null,
+                (_, _) =>
+                {
+                    Baggage.SetBaggage("key1", "value1");
+                    handlerBaggage = Baggage.Current;
+                    ExecutionContext.Run(ambientContext, _ => ambientBaggageDuringInvocation = Baggage.Current, null);
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+
+            Assert.Equal("value", handlerBaggage.GetBaggage("ambient"));
+            Assert.Equal("value1", handlerBaggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, ambientBaggageDuringInvocation);
+            Assert.Equal(ambientBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = default;
+        }
     }
 
     private static SQSEvent.SQSMessage CreateSqsMessageWithBaggage(string baggage)
