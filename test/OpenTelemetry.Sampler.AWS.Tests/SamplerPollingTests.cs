@@ -66,6 +66,11 @@ public class SamplerPollingTests
     private const string RuleWithFixedRateAboveOneJson = """{ "RuleName": "Poison", "Priority": 5, "FixedRate": 2.0, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1 }""";
     private const string RuleWithoutRuleNameJson = """{ "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1 }""";
     private const string RuleWithDuplicateRuleNameJson = """{ "RuleName": "Rule", "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1 }""";
+    private const string RuleWithTooManyAttributesJson = """{ "RuleName": "Invalid", "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1, "Attributes": { "a": "*", "b": "*", "c": "*", "d": "*", "e": "*", "f": "*" } }""";
+
+    private static readonly string RuleWithLongUrlPathJson = $$"""{ "RuleName": "Invalid", "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*{{new string('a', 128)}}", "Version": 1 }""";
+    private static readonly string RuleWithLongHostJson = $$"""{ "RuleName": "Invalid", "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*{{new string('a', 64)}}", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1 }""";
+    private static readonly string RuleWithLongAttributeJson = $$"""{ "RuleName": "Invalid", "Priority": 5, "FixedRate": 0.5, "ReservoirSize": 0, "Host": "*", "HTTPMethod": "*", "ResourceARN": "*", "ServiceName": "*", "ServiceType": "*", "URLPath": "*", "Version": 1, "Attributes": { "user_agent.original": "*{{new string('a', 32)}}" } }""";
 
     public static TheoryData<string, string?> MalformedTargetDocuments() => new()
     {
@@ -111,6 +116,10 @@ public class SamplerPollingTests
         { "new rule with FixedRate > 1", WithRule(RuleWithFixedRateAboveOneJson) },
         { "rule without RuleName", WithRule(RuleWithoutRuleNameJson) },
         { "rule with the RuleName of another rule", WithRule(RuleWithDuplicateRuleNameJson) },
+        { "rule with a URLPath longer than 128 characters", WithRule(RuleWithLongUrlPathJson) },
+        { "rule with a Host longer than 64 characters", WithRule(RuleWithLongHostJson) },
+        { "rule with an attribute value longer than 32 characters", WithRule(RuleWithLongAttributeJson) },
+        { "rule with more than 5 attributes", WithRule(RuleWithTooManyAttributesJson) },
     };
 
     [Theory]
