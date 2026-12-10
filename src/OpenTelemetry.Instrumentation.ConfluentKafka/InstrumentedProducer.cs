@@ -321,6 +321,17 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         ConfluentKafkaCommon.OperationDurationHistogram.Record(duration.TotalSeconds, in tags);
     }
 
+    private static void InjectTraceContext(Message<TKey, TValue> message, string key, string value)
+    {
+        // Headers.Remove allocates on every call, so it only runs when the key is present.
+        if (message.Headers.TryGetLastBytes(key, out _))
+        {
+            message.Headers.Remove(key);
+        }
+
+        message.Headers.Add(key, Encoding.UTF8.GetBytes(value));
+    }
+
     private Activity? StartPublishActivity(DateTimeOffset start, string topic, Message<TKey, TValue> message, int? partition = null)
     {
         if (!this.options.Traces)
@@ -390,12 +401,22 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         return activity;
     }
 
-    private void InjectActivity(Activity? activity, Message<TKey, TValue> message) =>
-        this.propagator.Inject(new PropagationContext(activity?.Context ?? default, Baggage.Current), message, this.InjectTraceContext);
-
-    private void InjectTraceContext(Message<TKey, TValue> message, string key, string value)
+    private void InjectActivity(Activity activity, Message<TKey, TValue> message)
     {
-        message.Headers ??= [];
-        message.Headers.Add(key, Encoding.UTF8.GetBytes(value));
+        // The application's Headers may be shared with other messages or threads, so
+        // the trace context is injected into a copy that only this message uses.
+        var headers = new Headers();
+        if (message.Headers is { } existing)
+        {
+            // Indexing avoids the enumerator that foreach allocates on every send.
+            for (var i = 0; i < existing.Count; i++)
+            {
+                var header = existing[i];
+                headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
+            }
+        }
+
+        message.Headers = headers;
+        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), message, InjectTraceContext);
     }
 }

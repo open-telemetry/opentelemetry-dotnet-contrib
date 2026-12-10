@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Text;
 using Confluent.Kafka;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -229,6 +230,100 @@ public class InstrumentedProducerTests
         Assert.NotNull(message.Headers);
         Assert.True(message.Headers.Count > 0, "Expected trace context headers to be injected.");
         Assert.Contains(message.Headers, h => h.Key == "traceparent");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_SameMessageTwice_ReplacesTraceContextHeader()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        var message = new Message<string, string> { Value = "hello" };
+        await instrumentedProducer.ProduceAsync("retry-topic", message, TestContext.Current.CancellationToken);
+        await instrumentedProducer.ProduceAsync("retry-topic", message, TestContext.Current.CancellationToken);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{activities[1].SpanId}-", Encoding.UTF8.GetString(traceparent.GetValueBytes()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithTraceContextHeader_ReplacesIt()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // For example, a message that forwards the headers of a consumed record.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "app-header", Encoding.UTF8.GetBytes("app-value") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{Assert.Single(activities).SpanId}-", Encoding.UTF8.GetString(traceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Single(message.Headers, h => h.Key == "app-header");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessagesSharingHeaders_LeavesSharedHeadersUnchanged()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // A Headers instance shared between messages can also be shared between threads,
+        // which is only safe while the producer does not write to it.
+        var shared = new Headers { { "app-header", Encoding.UTF8.GetBytes("app-value") } };
+        var first = new Message<string, string> { Value = "first", Headers = shared };
+        var second = new Message<string, string> { Value = "second", Headers = shared };
+        await instrumentedProducer.ProduceAsync("shared-headers-topic", first, TestContext.Current.CancellationToken);
+        await instrumentedProducer.ProduceAsync("shared-headers-topic", second, TestContext.Current.CancellationToken);
+
+        var header = Assert.Single(shared);
+        Assert.Equal("app-header", header.Key);
+
+        var firstTraceparent = Assert.Single(first.Headers, h => h.Key == "traceparent");
+        var secondTraceparent = Assert.Single(second.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{activities[0].SpanId}-", Encoding.UTF8.GetString(firstTraceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Contains($"-{activities[1].SpanId}-", Encoding.UTF8.GetString(secondTraceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Single(first.Headers, h => h.Key == "app-header");
     }
 
     [Fact]
