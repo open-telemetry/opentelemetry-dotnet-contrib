@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.11
+
+Released 2026-Dec-04
+
 * Fix a stack overflow, or excessive CPU usage, when processing deeply nested
   queries and control commands. Text that nests too deeply to be parsed safely
   is no longer parsed, so neither `db.query.summary` nor `db.query.text` is
@@ -15,6 +19,11 @@
 * Redact inline data containing `//` in control commands and preserve
   subsequent commands in database scripts.
   ([#6144](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6144))
+
+* Fix `db.namespace` being taken from the wrong part of the request, such as the
+  mapping name of a streaming ingestion. Omit the attribute when the trace
+  contains multiple `DatabaseName` field markers, including in query text.
+  ([#6168](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6168))
 
 ## 0.1.0-alpha.10
 

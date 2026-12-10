@@ -86,13 +86,13 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         bool recordException)
     {
         this.host = host;
-        this.FullServiceName = fullServiceName?.Trim('/') ?? "unknownservice/unknownmethod";
+        this.FullServiceName = GrpcTagHelper.RemoveLeadingSlash(fullServiceName ?? string.Empty);
         this.recordMessageEvents = recordMessageEvents;
         this.recordException = recordException;
     }
 
     /// <summary>
-    /// Gets the full name of the service.
+    /// Gets the full name of the service, or an empty string if it is not available.
     /// </summary>
     protected string FullServiceName { get; }
 
@@ -192,10 +192,10 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         List<KeyValuePair<string, object?>> tags = [new(SemanticConventions.AttributeRpcSystemName, GrpcTagHelper.RpcSystemGrpc)];
 
-        if (string.Equals(this.FullServiceName, GrpcTagHelper.GrpcMethodOther, StringComparison.Ordinal))
+        if (GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
         {
             tags.Add(new(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther));
-            tags.Add(new(SemanticConventions.AttributeRpcMethodOriginal, this.FullServiceName));
+            tags.Add(new(SemanticConventions.AttributeRpcMethodOriginal, this.FullServiceName.Length > 0 ? this.FullServiceName : null));
         }
         else
         {
@@ -227,7 +227,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         this.activity = activity;
 
-        if (activity != null && string.Equals(this.FullServiceName, GrpcTagHelper.GrpcMethodOther, StringComparison.Ordinal))
+        if (activity != null && GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
         {
             activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
         }
@@ -347,7 +347,19 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             this.activity.SetTag(SemanticConventions.AttributeErrorType, grpcStatusName);
         }
 
+        // Stopping an Activity makes the Activity that was current when it was started the current one.
+        // The Activity of a client RPC is not left as the current one and the call may be completed or
+        // disposed by a different operation than the one that started it, so unless the Activity of the
+        // RPC is the current one, keep the current Activity of the execution context it is stopped on.
+        var current = Activity.Current;
+
         this.activity.Stop();
+
+        if (current != this.activity && current != Activity.Current)
+        {
+            // An Activity that has been stopped cannot be made the current one again.
+            Activity.Current = current is { IsStopped: true } ? null : current;
+        }
     }
 
     /// <summary>
@@ -423,7 +435,9 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             // Only log once per call so a peer cannot also flood the log.
             if (Interlocked.Exchange(ref this.messageEventLimitLogged, 1) == 0)
             {
-                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(this.FullServiceName, MaxMessageEvents);
+                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcMethodOther,
+                    MaxMessageEvents);
             }
 
             return;

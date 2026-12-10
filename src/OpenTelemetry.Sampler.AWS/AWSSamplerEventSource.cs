@@ -37,4 +37,8 @@ internal sealed class AWSSamplerEventSource : EventSource
     [Event(7, Message = "Ignoring the LastRuleModification of the sampling targets as it is not a valid time.", Level = EventLevel.Warning)]
     public void InvalidLastRuleModification()
         => this.WriteEvent(7);
+
+    [Event(8, Message = "Ignoring {0} sampling rules of the lowest priority as there are more than {1} sampling rules.", Level = EventLevel.Warning)]
+    public void TooManySamplingRules(int ignoredRules, int maxRules)
+        => this.WriteEvent(8, ignoredRules, maxRules);
 }

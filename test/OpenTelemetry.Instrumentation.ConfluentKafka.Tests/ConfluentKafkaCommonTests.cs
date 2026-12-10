@@ -70,6 +70,38 @@ public class ConfluentKafkaCommonTests
         Assert.Equal(expected, actual);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("lkc-abc123")]
+    [InlineData("5L6g3nShT-eMCtK--X86sw")]
+    public void ValidateClusterId_ReturnsClusterId(string? clusterId)
+    {
+        var actual = ConfluentKafkaCommon.ValidateClusterId(clusterId);
+
+        Assert.Same(clusterId, actual);
+    }
+
+    [Fact]
+    public void ValidateClusterId_ReturnsClusterIdAtMaximumLength()
+    {
+        var clusterId = new string('a', ConfluentKafkaCommon.MaxClusterIdLength);
+
+        var actual = ConfluentKafkaCommon.ValidateClusterId(clusterId);
+
+        Assert.Same(clusterId, actual);
+    }
+
+    [Theory]
+    [InlineData(ConfluentKafkaCommon.MaxClusterIdLength + 1)]
+    [InlineData(1_000_000)]
+    public void ValidateClusterId_IgnoresOverLongClusterId(int length)
+    {
+        var actual = ConfluentKafkaCommon.ValidateClusterId(new string('a', length));
+
+        Assert.Null(actual);
+    }
+
     [Fact]
     public void FormatMessageKey_DoesNotSplitSurrogatePairWhenTruncating()
     {

@@ -294,6 +294,72 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates that disposing a call which was started by another operation
+    /// does not replace the current Activity with the one of that operation.
+    /// </summary>
+    /// <param name="currentActivityIsStopped">Whether the current Activity has been stopped when the call is disposed.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisposingCallStartedByAnotherOperationDoesNotChangeCurrentActivity(bool currentActivityIsStopped)
+    {
+        using var server = FoobarService.Start();
+        var testTags = new TestActivityTags();
+        using var activityListener = new InterceptorActivityListener(testTags);
+        var interceptorOptions = new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags };
+        var client = FoobarService.ConstructRpcClient(server.Target, new ClientTracingInterceptor(interceptorOptions));
+
+        AsyncServerStreamingCall<FoobarResponse> call;
+
+        // One operation starts the call and leaves it in-flight.
+        using (var startingActivity = new Activity("starting"))
+        {
+            startingActivity.SetIdFormat(ActivityIdFormat.W3C);
+            startingActivity.Start();
+
+            call = client.ServerStreaming(FoobarService.DefaultRequestMessage, cancellationToken: TestContext.Current.CancellationToken);
+
+            Assert.Equal(startingActivity, Activity.Current);
+        }
+
+        // Another operation disposes it.
+        using var disposingActivity = new Activity("disposing");
+        disposingActivity.SetIdFormat(ActivityIdFormat.W3C);
+        disposingActivity.Start();
+
+        if (currentActivityIsStopped)
+        {
+            // An execution context which outlives its Activity, such as background work, keeps it as the current one.
+            var executionContext = ExecutionContext.Capture();
+            Assert.NotNull(executionContext);
+
+            disposingActivity.Stop();
+
+            ExecutionContext.Run(
+                executionContext,
+                _ =>
+                {
+                    Assert.Equal(disposingActivity, Activity.Current);
+
+                    call.Dispose();
+
+                    // A stopped Activity cannot be made current again.
+                    Assert.Null(Activity.Current);
+                },
+                null);
+        }
+        else
+        {
+            call.Dispose();
+
+            Assert.Equal(disposingActivity, Activity.Current);
+        }
+
+        Assert.NotNull(activityListener.Activity);
+        Assert.True(activityListener.Activity.IsStopped);
+    }
+
+    /// <summary>
     /// Validates that non protobuf payloads do not cause interceptor failures
     /// when message event recording is enabled.
     /// </summary>
@@ -325,6 +391,61 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
         var activity = activityListener.Activity;
         ValidateCommonActivityTags(activity, FoobarService.UnaryMethod);
         Assert.Empty(activity!.Events);
+    }
+
+    /// <summary>
+    /// Validates that a call without a method creates an activity named
+    /// after the RPC system.
+    /// </summary>
+    [Fact]
+    public void BlockingUnaryCallWithoutMethodCreatesActivityNamedGrpc()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            default(ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>),
+            static (request, _) => request);
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(GrpcTagHelper.RpcSystemGrpc, activity.OperationName);
+    }
+
+    /// <summary>
+    /// Validates the name of the activity that a call creates for its method.
+    /// </summary>
+    /// <param name="serviceName">The service name of the method.</param>
+    /// <param name="methodName">The name of the method.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    [Theory]
+    [InlineData("/Service", "other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("Service", "other", "Service/other")]
+    public void BlockingUnaryCallCreatesActivityNamedForMethod(string serviceName, string methodName, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var method = new Method<NonProtobufPayload, NonProtobufPayload>(
+            MethodType.Unary,
+            serviceName,
+            methodName,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller,
+            NonProtobufGrpcTestHelpers.PayloadMarshaller);
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(method, "localhost", default),
+            static (request, _) => request);
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
     }
 
     /// <summary>

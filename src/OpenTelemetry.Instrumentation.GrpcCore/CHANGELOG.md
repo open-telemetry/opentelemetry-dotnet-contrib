@@ -31,6 +31,15 @@
 * **Breaking Change**: Message events no longer have `message.compressed_size`.
   ([#6102](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6102))
 
+* Fixed `rpc.method` and the span name for a call with no method, or with a
+  method path that is not in the `/service/method` form. They are now `_OTHER`
+  and `grpc`, and `rpc.method_original` has the method name.
+  ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
+
+* Fixed disposing a client call changing the current `Activity` of the
+  operation that disposes it.
+  ([#6179](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6179))
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

@@ -323,7 +323,7 @@ public class ClientTracingInterceptor : Interceptor
             // gRPC Core just doesn't have the hooks to do this as far as I can tell.
             var parentContext = this.parentActivity?.Context ?? default;
             var rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
-                this.FullServiceName,
+                GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
                 ActivityKind.Client,
                 parentContext,
                 tags: this.CreateActivityTags(options.AdditionalTags, options.ChannelTarget));

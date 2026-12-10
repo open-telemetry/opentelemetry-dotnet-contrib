@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Extracted shared client and server span attribute generation and reused RPC
+  method metadata.
+  ([#6172](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6172))
+
 ## 1.21.0-beta.2
 
 Released 2026-Dec-02

@@ -23,6 +23,8 @@ public class AWSLambdaInstrumentationOptions
     /// </summary>
     /// <remarks>
     /// Currently, the only event type to which this applies is SQS.
+    /// Baggage is only taken from the record when all records of the event carry the same baggage,
+    /// as the baggage of one record does not apply to the other records of a batch.
     /// </remarks>
     public bool SetParentFromBatch { get; set; }
 
@@ -37,6 +39,16 @@ public class AWSLambdaInstrumentationOptions
     /// and it applies process-wide rather than per-provider.
     /// </remarks>
     public Action<Activity, object?, ILambdaContext>? EnrichWithInput { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether exceptions thrown by the Lambda handler are
+    /// recorded as <c>exception</c> events on the invocation Activity. Default value is false.
+    /// </summary>
+    /// <remarks>
+    /// Exception messages and stack traces can contain data from the function input,
+    /// so they are not recorded by default.
+    /// </remarks>
+    public bool RecordException { get; set; }
 
     /// <inheritdoc cref="AWSLambda.SemanticConventionVersion"/>
     public SemanticConventionVersion SemanticConventionVersion { get; set; } = AWSSemanticConventions.DefaultSemanticConventionVersion;

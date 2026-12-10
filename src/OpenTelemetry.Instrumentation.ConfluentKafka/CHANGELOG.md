@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.6.0-alpha.2
+
+Released 2026-Dec-04
+
 * Allow `ConsumeAndProcessMessageAsync` to be used with any
   `IConsumer<TKey, TValue>` implementation (such as test doubles in unit tests)
   instead of throwing `ArgumentException` when the consumer is not an internal
@@ -13,6 +17,10 @@
   the maximum length Kafka allows, is now omitted from the producer metrics
   and spans.
   ([#6151](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6151))
+
+* A cluster id reported by the broker that is longer than 256 characters is now
+  omitted from the `kafka.cluster.id` span attribute.
+  ([#6171](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6171))
 
 ## 0.6.0-alpha.1
 
