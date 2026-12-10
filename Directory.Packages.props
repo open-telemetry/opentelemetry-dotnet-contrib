@@ -59,7 +59,7 @@
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="[4.7.1,)" />
     <PackageVersion Include="System.ServiceModel.Primitives" Version="[4.7.0,)" />
     <PackageVersion Include="System.Text.Encodings.Web" Version="[4.7.2,)" />
-    <PackageVersion Include="System.Text.Json" Version="[10.0.0,)" />
+    <PackageVersion Include="System.Text.Json" Version="[10.0.16,)" />
   </ItemGroup>
   <!-- Version overrides for specific netX.0 TFMs -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+
 ## 1.21.0
 
 Released 2026-Nov-11
