@@ -59,7 +59,7 @@
     <PackageVersion Include="System.Security.Cryptography.Xml" Version="[4.7.1,)" />
     <PackageVersion Include="System.ServiceModel.Primitives" Version="[4.7.0,)" />
     <PackageVersion Include="System.Text.Encodings.Web" Version="[4.7.2,)" />
-    <PackageVersion Include="System.Text.Json" Version="[10.0.0,)" />
+    <PackageVersion Include="System.Text.Json" Version="[10.0.16,)" />
   </ItemGroup>
   <!-- Version overrides for specific netX.0 TFMs -->
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
@@ -121,6 +121,12 @@
     <PackageVersion Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.16" />
     <PackageVersion Include="Microsoft.AspNetCore.TestHost" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Azure.Kusto.Data" Version="14.2.4" />
+    <!--
+      TODO: Remove this version once the affected test projects can drop their
+      direct references and resolve a patched version transitively.
+      Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+    -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="8.0.0" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.16" />
