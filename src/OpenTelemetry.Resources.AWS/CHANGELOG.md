@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-* Fixed `AWSECSDetector` not reporting `container.id` on Amazon ECS on
-  Fargate, where the container id in the cgroup path is
-  `<task id>-<number>` instead of 64 hexadecimal characters.
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+  ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
+* `AWSECSDetector` also reads the Amazon ECS on Fargate container id
+  (`<task id>-<number>`) from the cgroup file.
   ([#6202](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6202))
 
 ## 1.21.0

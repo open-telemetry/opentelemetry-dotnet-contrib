@@ -22,7 +22,7 @@ public class CgroupContainerIdParserTests
         { $"11:cpu:/ecs/55091c13b8a14c4e84b5ef3a9f3e1fd0/{FargateId}", FargateId },
         { "11:cpu:/ecs/55091c13b8a14c4e84b5ef3a9f3e1fd0/55091c13b8a14c4e84b5ef3a9f3e1fd0-0", "55091c13b8a14c4e84b5ef3a9f3e1fd0-0" },
         //// The parser does not compare the task id in the path with the prefix of the container id, as in the ECS metadata samples.
-        { "11:cpu:/ecs/cd189a933e5849daa93386466019ab50/e9028f8d3b4c4f6a9c1d2e3f4a5b6c7d-2495160603", "e9028f8d3b4c4f6a9c1d2e3f4a5b6c7d-2495160603" },
+        { "11:cpu:/ecs/cd189a933e5849daa93386466019ab50/e9028f8d5d8e4f258373e7b93ce9a3c3-2495160603", "e9028f8d5d8e4f258373e7b93ce9a3c3-2495160603" },
 
         //// The existing rules win over the Fargate form.
         { "11:cpu:/ecs/55091c13b8a14c4e84b5ef3a9f3e1fd0/55091c13b8a14c4e84b5ef3a9f3e1fd0-1234567890123456789012345678901234567890123456789012345678901234", "1234567890123456789012345678901234567890123456789012345678901234" },
