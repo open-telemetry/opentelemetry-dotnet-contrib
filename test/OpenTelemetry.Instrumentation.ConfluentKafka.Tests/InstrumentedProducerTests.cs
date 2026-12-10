@@ -292,6 +292,68 @@ public class InstrumentedProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_MessageWithTraceState_RemovesItWithTraceParent()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // The forwarded tracestate belongs to the forwarded traceparent, and the producer's span has no tracestate.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(message.Headers, h => h.Key == "tracestate");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithBaggageAndNoCurrentBaggage_KeepsIt()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // The consumer instrumentation does not set Baggage.Current, so a forwarded
+        // baggage header is the only copy of the upstream baggage.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "baggage", Encoding.UTF8.GetBytes("key=value") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        var baggage = Assert.Single(message.Headers, h => h.Key == "baggage");
+        Assert.Equal("key=value", Encoding.UTF8.GetString(baggage.GetValueBytes()));
+    }
+
+    [Fact]
     public async Task ProduceAsync_MessagesSharingHeaders_LeavesSharedHeadersUnchanged()
     {
         var activities = new List<Activity>();

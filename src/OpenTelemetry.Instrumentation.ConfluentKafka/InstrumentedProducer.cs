@@ -321,15 +321,27 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         ConfluentKafkaCommon.OperationDurationHistogram.Record(duration.TotalSeconds, in tags);
     }
 
-    private static void InjectTraceContext(Message<TKey, TValue> message, string key, string value)
+    private static void InjectTraceContext(Headers headers, string key, string value)
     {
-        // Headers.Remove allocates on every call, so it only runs when the key is present.
-        if (message.Headers.TryGetLastBytes(key, out _))
+        RemoveHeader(headers, key);
+
+        // A tracestate belongs to the traceparent it was sent with, and the propagator
+        // writes one only when the new context has one.
+        if (string.Equals(key, "traceparent", StringComparison.Ordinal))
         {
-            message.Headers.Remove(key);
+            RemoveHeader(headers, "tracestate");
         }
 
-        message.Headers.Add(key, Encoding.UTF8.GetBytes(value));
+        headers.Add(key, Encoding.UTF8.GetBytes(value));
+    }
+
+    private static void RemoveHeader(Headers headers, string key)
+    {
+        // Headers.Remove allocates on every call, so it only runs when the key is present.
+        if (headers.TryGetLastBytes(key, out _))
+        {
+            headers.Remove(key);
+        }
     }
 
     private Activity? StartPublishActivity(DateTimeOffset start, string topic, Message<TKey, TValue> message, int? partition = null)
@@ -404,7 +416,8 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
     private void InjectActivity(Activity activity, Message<TKey, TValue> message)
     {
         // The application's Headers may be shared with other messages or threads, so
-        // the trace context is injected into a copy that only this message uses.
+        // the trace context is injected into a copy that only this send uses, and the
+        // copy is assigned only once it is complete.
         var headers = new Headers();
         if (message.Headers is { } existing)
         {
@@ -412,11 +425,13 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
             for (var i = 0; i < existing.Count; i++)
             {
                 var header = existing[i];
+
+                // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
                 headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
             }
         }
 
+        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
         message.Headers = headers;
-        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), message, InjectTraceContext);
     }
 }
