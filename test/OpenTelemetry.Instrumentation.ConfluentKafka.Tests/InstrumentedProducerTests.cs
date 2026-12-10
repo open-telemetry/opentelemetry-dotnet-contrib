@@ -389,6 +389,32 @@ public class InstrumentedProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_MessageWithCustomHeader_CopiesIt()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // Confluent.Kafka 2.16.0 added Headers.Add(IHeader). The minimum supported
+        // version lacks it, so the header is added through the backing list.
+        var headers = new Headers();
+        ((List<IHeader>)headers.BackingList).Add(new CustomHeader("app-header", Encoding.UTF8.GetBytes("app-value")));
+        var message = new Message<string, string> { Value = "hello", Headers = headers };
+        await instrumentedProducer.ProduceAsync("custom-header-topic", message, TestContext.Current.CancellationToken);
+
+        var header = Assert.Single(message.Headers, h => h.Key == "app-header");
+        Assert.Equal("app-value", Encoding.UTF8.GetString(header.GetValueBytes()));
+    }
+
+    [Fact]
     public async Task ProduceAsync_MessagesSharingHeaders_LeavesSharedHeadersUnchanged()
     {
         var activities = new List<Activity>();
@@ -584,6 +610,13 @@ public class InstrumentedProducerTests
 
         // One point for each of the sent messages counter and the operation duration histogram.
         Assert.True(partitionPoints >= 2, "Expected the metrics of the rejected topic to be recorded without the topic name.");
+    }
+
+    private sealed class CustomHeader(string key, byte[] value) : IHeader
+    {
+        public string Key => key;
+
+        public byte[] GetValueBytes() => value;
     }
 
     private sealed class FakeProducer<TKey, TValue> : IProducer<TKey, TValue>
