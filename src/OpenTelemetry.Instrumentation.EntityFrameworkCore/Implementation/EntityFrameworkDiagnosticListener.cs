@@ -273,7 +273,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private const int MinimumPruneThreshold = 64;
 
         private readonly object gate = new();
-        private readonly HashSet<WeakReference<CommandActivities>> pendingCommands = [];
+        private readonly LinkedList<WeakReference<CommandActivities>> pendingCommands = new();
         private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
         private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
         private readonly PropertyFetcher<Exception> exceptionFetcher = new("Exception");
@@ -328,13 +328,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             {
                 var activities = this.activeCommands.GetValue(command, static _ => new());
                 activities.Add(commandId, activity);
-                this.pendingCommands.Add(activities.WeakReference);
+                if (activities.PendingNode.List == null)
+                {
+                    this.pendingCommands.AddLast(activities.PendingNode);
+                }
 
                 // Commands without completion events can be collected. The weak index is used
                 // only to determine whether the source needs to publish terminal events.
                 if (this.pendingCommands.Count >= this.pruneThreshold)
                 {
-                    this.pendingCommands.RemoveWhere(static reference => !reference.TryGetTarget(out _));
+                    this.PruneCollectedCommands();
                     this.pruneThreshold = Math.Max(MinimumPruneThreshold, this.pendingCommands.Count * 2);
                 }
 
@@ -351,9 +354,30 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
             lock (this.gate)
             {
-                this.pendingCommands.RemoveWhere(static reference => !reference.TryGetTarget(out _));
+                // After the last provider is disposed, this predicate runs for every terminal
+                // event. Probe the front and only visit nodes that must be removed.
+                while (this.pendingCommands.First is { } first && !first.Value.TryGetTarget(out _))
+                {
+                    this.pendingCommands.RemoveFirst();
+                }
+
                 this.hasPendingCommands = this.pendingCommands.Count != 0;
                 return this.hasPendingCommands;
+            }
+        }
+
+        private void PruneCollectedCommands()
+        {
+            var pending = this.pendingCommands.First;
+            while (pending != null)
+            {
+                var next = pending.Next;
+                if (!pending.Value.TryGetTarget(out _))
+                {
+                    this.pendingCommands.Remove(pending);
+                }
+
+                pending = next;
             }
         }
 
@@ -369,7 +393,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 var pending = activities.Take(commandId);
                 if (pending != null)
                 {
-                    this.pendingCommands.Remove(activities.WeakReference);
+                    this.pendingCommands.Remove(activities.PendingNode);
                     this.hasPendingCommands = this.pendingCommands.Count != 0;
                 }
 
@@ -408,10 +432,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         public CommandActivities()
         {
-            this.WeakReference = new(this);
+            this.PendingNode = new(new WeakReference<CommandActivities>(this));
         }
 
-        public WeakReference<CommandActivities> WeakReference { get; }
+        public LinkedListNode<WeakReference<CommandActivities>> PendingNode { get; }
 
         public void Add(Guid commandId, Activity activity)
         {
