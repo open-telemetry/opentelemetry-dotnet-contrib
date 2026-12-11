@@ -13,6 +13,7 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
     private readonly Func<string, object?, object?, bool>? isEnabledFilter;
     private readonly Action<string, string, Exception> logUnknownException;
     private long disposed;
+    private int subscriptionStarted;
     private IDisposable? allSourcesSubscription;
 
     public DiagnosticSourceSubscriber(
@@ -47,7 +48,29 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
     }
 
     public void Subscribe()
-        => this.allSourcesSubscription ??= DiagnosticListener.AllListeners.Subscribe(this);
+    {
+        if (Interlocked.Read(ref this.disposed) != 0
+            || Interlocked.CompareExchange(ref this.subscriptionStarted, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            Volatile.Write(ref this.allSourcesSubscription, DiagnosticListener.AllListeners.Subscribe(this));
+        }
+        catch
+        {
+            Volatile.Write(ref this.subscriptionStarted, 0);
+            throw;
+        }
+
+        // AllListeners can call OnNext before returning the subscription.
+        if (Interlocked.Read(ref this.disposed) != 0)
+        {
+            Interlocked.Exchange(ref this.allSourcesSubscription, null)?.Dispose();
+        }
+    }
 
     public void OnNext(DiagnosticListener value)
     {
@@ -60,8 +83,14 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
 
             lock (this.listenerSubscriptions)
             {
-                this.listenerSubscriptions.Add(subscription);
+                if (Interlocked.Read(ref this.disposed) == 0)
+                {
+                    this.listenerSubscriptions.Add(subscription);
+                    return;
+                }
             }
+
+            subscription.Dispose();
         }
     }
 
@@ -100,11 +129,10 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
             this.listenerSubscriptions.Clear();
         }
 
+        var allSourcesSubscription = Interlocked.Exchange(ref this.allSourcesSubscription, null);
         if (disposing)
         {
-            this.allSourcesSubscription?.Dispose();
+            allSourcesSubscription?.Dispose();
         }
-
-        this.allSourcesSubscription = null;
     }
 }
