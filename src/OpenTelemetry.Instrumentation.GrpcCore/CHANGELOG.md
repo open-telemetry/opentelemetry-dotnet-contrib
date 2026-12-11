@@ -3,8 +3,8 @@
 ## Unreleased
 
 * Fixed async client calls leaving their span as the current `Activity` when the
-  caller's current `Activity` has stopped. Later calls from the same caller now
-  start their own traces instead of becoming children of the previous call.
+  caller's current `Activity` has stopped. Preserve the caller's activity during
+  disposal and finish RPC spans if setup or telemetry recording fails.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 ## 1.0.0-beta.21

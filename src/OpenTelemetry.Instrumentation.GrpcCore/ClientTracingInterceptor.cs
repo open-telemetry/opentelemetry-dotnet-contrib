@@ -45,6 +45,7 @@ public class ClientTracingInterceptor : Interceptor
         try
         {
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
+            rpcScope.StartActivity(this.options);
             rpcScope.RecordRequest(request);
             var response = continuation(request, rpcScope.Context);
             rpcScope.RecordResponse(response);
@@ -79,31 +80,10 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning  disable CA2000
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
+            rpcScope.StartActivity(this.options);
             rpcScope.RecordRequest(request);
             var responseContinuation = continuation(request, rpcScope.Context);
-            var responseAsync = responseContinuation.ResponseAsync.ContinueWith(
-                responseTask =>
-                {
-                    try
-                    {
-                        var response = responseTask.Result;
-                        rpcScope.RecordResponse(response);
-                        rpcScope.Complete();
-                        return response;
-                    }
-                    catch (AggregateException ex)
-                    {
-                        if (ex.InnerException != null)
-                        {
-                            rpcScope.CompleteWithException(ex.InnerException);
-                            throw ex.InnerException;
-                        }
-
-                        rpcScope.CompleteWithException(ex);
-                        throw;
-                    }
-                },
-                TaskScheduler.Current);
+            var responseAsync = TrackResponse(responseContinuation.ResponseAsync, rpcScope);
 
             return new AsyncUnaryCall<TResponse>(
                 responseAsync,
@@ -138,35 +118,14 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning disable CA2000
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
+            rpcScope.StartActivity(this.options);
             var responseContinuation = continuation(rpcScope.Context);
             var clientRequestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
                 rpcScope.RecordRequest,
                 onException: rpcScope.CompleteWithException);
 
-            var responseAsync = responseContinuation.ResponseAsync.ContinueWith(
-                responseTask =>
-                {
-                    try
-                    {
-                        var response = responseTask.Result;
-                        rpcScope.RecordResponse(response);
-                        rpcScope.Complete();
-                        return response;
-                    }
-                    catch (AggregateException ex)
-                    {
-                        if (ex.InnerException != null)
-                        {
-                            rpcScope.CompleteWithException(ex.InnerException);
-                            throw ex.InnerException;
-                        }
-
-                        rpcScope.CompleteWithException(ex);
-                        throw;
-                    }
-                },
-                TaskScheduler.Current);
+            var responseAsync = TrackResponse(responseContinuation.ResponseAsync, rpcScope);
 
             return new AsyncClientStreamingCall<TRequest, TResponse>(
                 clientRequestStreamProxy,
@@ -203,6 +162,7 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning disable CA2000
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
+            rpcScope.StartActivity(this.options);
             rpcScope.RecordRequest(request);
             var responseContinuation = continuation(request, rpcScope.Context);
 
@@ -245,6 +205,7 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning disable CA2000
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
+            rpcScope.StartActivity(this.options);
             var responseContinuation = continuation(rpcScope.Context);
 
             var requestStreamProxy = new ClientStreamWriterProxy<TRequest>(
@@ -277,6 +238,34 @@ public class ClientTracingInterceptor : Interceptor
         }
     }
 
+    private static Task<TResponse> TrackResponse<TRequest, TResponse>(
+        Task<TResponse> response,
+        ClientRpcScope<TRequest, TResponse> scope)
+        where TRequest : class
+        where TResponse : class
+        => response.ContinueWith(
+            responseTask =>
+            {
+                try
+                {
+                    var result = responseTask.Result;
+                    scope.RecordResponse(result);
+                    scope.Complete();
+                    return result;
+                }
+                catch (AggregateException ex) when (ex.InnerException is { } innerException)
+                {
+                    scope.CompleteWithException(innerException);
+                    throw innerException;
+                }
+                catch (Exception ex)
+                {
+                    scope.CompleteWithException(ex);
+                    throw;
+                }
+            },
+            TaskScheduler.Current);
+
     /// <summary>
     /// A class to help track the lifetime of a client-side RPC.
     /// </summary>
@@ -297,11 +286,6 @@ public class ClientTracingInterceptor : Interceptor
         private readonly Activity? parentActivity;
 
         /// <summary>
-        /// The activity of the RPC.
-        /// </summary>
-        private readonly Activity? rpcActivity;
-
-        /// <summary>
         /// Initializes a new instance of the <see cref="ClientRpcScope{TRequest, TResponse}" /> class.
         /// </summary>
         /// <param name="context">The context.</param>
@@ -310,10 +294,20 @@ public class ClientTracingInterceptor : Interceptor
             : base(context.Host, context.Method?.FullName, options.RecordMessageEvents, options.RecordException)
         {
             this.Context = context;
-
-            // Capture the current activity.
             this.parentActivity = Activity.Current;
+        }
 
+        /// <summary>
+        /// Gets the context.
+        /// </summary>
+        public ClientInterceptorContext<TRequest, TResponse> Context { get; private set; }
+
+        /// <summary>
+        /// Starts the client activity and injects its context into the call headers.
+        /// </summary>
+        /// <param name="options">The interceptor options.</param>
+        public void StartActivity(ClientTracingInterceptorOptions options)
+        {
             // Short-circuit if nobody is listening
             if (!GrpcCoreInstrumentation.ActivitySource.HasListeners())
             {
@@ -327,7 +321,7 @@ public class ClientTracingInterceptor : Interceptor
             // If this call happened after some kind of async context await then a restore wouldn't be necessary.
             // gRPC Core just doesn't have the hooks to do this as far as I can tell.
             var parentContext = this.parentActivity?.Context ?? default;
-            var rpcActivity = this.rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
+            var rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
                 GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
                 ActivityKind.Client,
                 parentContext,
@@ -343,8 +337,10 @@ public class ClientTracingInterceptor : Interceptor
                 rpcActivity.SetIdFormat(ActivityIdFormat.W3C);
             }
 
+            this.SetActivity(rpcActivity);
             rpcActivity.Start();
 
+            var context = this.Context;
             var callOptions = context.Options;
 
             // Do NOT mutate incoming call headers, make a new copy.
@@ -361,35 +357,14 @@ public class ClientTracingInterceptor : Interceptor
             // replace the CallOptions
             callOptions = callOptions.WithHeaders(metadata);
 
-            this.SetActivity(rpcActivity);
             options.Propagator.Inject(new PropagationContext(rpcActivity.Context, Baggage.Current), callOptions.Headers, MetadataSetter);
             this.Context = new ClientInterceptorContext<TRequest, TResponse>(context.Method!, context.Host, callOptions);
         }
 
         /// <summary>
-        /// Gets the context.
-        /// </summary>
-        public ClientInterceptorContext<TRequest, TResponse> Context { get; }
-
-        /// <summary>
         /// Restores the parent activity.
         /// </summary>
         public void RestoreParentActivity()
-        {
-            if (this.parentActivity is { IsStopped: true })
-            {
-                // A stopped Activity cannot be made current again, so assigning it is ignored and the
-                // Activity of the RPC would stay current for the caller, which would then become the
-                // parent of every RPC the caller goes on to make. Clear it instead.
-                if (this.rpcActivity is not null && Activity.Current == this.rpcActivity)
-                {
-                    Activity.Current = null;
-                }
-
-                return;
-            }
-
-            Activity.Current = this.parentActivity;
-        }
+            => RestoreActivity(this.parentActivity, this.RpcActivity);
     }
 }

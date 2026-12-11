@@ -409,6 +409,36 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
         }
     }
 
+    [Fact]
+    public void AsyncUnaryCallStopsActivityWhenPropagationFails()
+    {
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var failure = new InvalidOperationException("Could not inject trace context.");
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            Propagator = new TestTextMapPropagator { OnInject = (_, _, _) => throw failure },
+        });
+        var context = new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+            NonProtobufGrpcTestHelpers.UnaryMethod,
+            "localhost",
+            default);
+
+        using var listener = new InterceptorActivityListener(testTags);
+        var exception = Assert.Throws<InvalidOperationException>(() => interceptor.AsyncUnaryCall(
+            new NonProtobufPayload(),
+            context,
+            static (_, _) => throw new InvalidOperationException("The call continuation was invoked.")));
+
+        Assert.Same(failure, exception);
+        var activity = listener.Activity;
+        Assert.NotNull(activity);
+        Assert.True(activity.IsStopped);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Same(parent, Activity.Current);
+    }
+
     /// <summary>
     /// Validates that non protobuf payloads do not cause interceptor failures
     /// when message event recording is enabled.

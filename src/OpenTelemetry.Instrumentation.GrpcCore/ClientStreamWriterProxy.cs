@@ -61,10 +61,9 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     /// <inheritdoc/>
     public async Task WriteAsync(T message)
     {
-        this.onWrite?.Invoke(message);
-
         try
         {
+            this.onWrite?.Invoke(message);
             await this.writer.WriteAsync(message).ConfigureAwait(false);
         }
         catch (Exception e)
@@ -77,10 +76,9 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     /// <inheritdoc/>
     public async Task CompleteAsync()
     {
-        this.onComplete?.Invoke();
-
         try
         {
+            this.onComplete?.Invoke();
             await this.writer.CompleteAsync().ConfigureAwait(false);
         }
         catch (Exception e)

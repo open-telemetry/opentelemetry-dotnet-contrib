@@ -97,6 +97,11 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     protected string FullServiceName { get; }
 
     /// <summary>
+    /// Gets the activity owned by this scope.
+    /// </summary>
+    protected Activity? RpcActivity => this.activity;
+
+    /// <summary>
     /// Records a request message.
     /// </summary>
     /// <param name="request">The request.</param>
@@ -178,6 +183,33 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
 
         // If not already completed this will mark the Activity as cancelled.
         this.StopActivity((int)StatusCode.Cancelled);
+    }
+
+    /// <summary>
+    /// Restores an activity or clears the supplied replacement if restoration is rejected.
+    /// </summary>
+    /// <param name="activityToRestore">The activity originally current in this execution context.</param>
+    /// <param name="activityToClear">The activity to clear if it remains current after restoration.</param>
+    protected static void RestoreActivity(Activity? activityToRestore, Activity? activityToClear)
+    {
+        if (Activity.Current == activityToRestore)
+        {
+            return;
+        }
+
+        if (activityToRestore is not { IsStopped: true })
+        {
+            Activity.Current = activityToRestore;
+        }
+
+        // The setter may reject an activity that stops during restoration.
+        // Leave an activity chosen by a CurrentChanged observer during successful restoration.
+        if (activityToClear is not null &&
+            Activity.Current == activityToClear &&
+            activityToRestore is { IsStopped: true })
+        {
+            Activity.Current = null;
+        }
     }
 
     /// <summary>
@@ -347,18 +379,25 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             this.activity.SetTag(SemanticConventions.AttributeErrorType, grpcStatusName);
         }
 
-        // Stopping an Activity makes the Activity that was current when it was started the current one.
-        // The Activity of a client RPC is not left as the current one and the call may be completed or
-        // disposed by a different operation than the one that started it, so unless the Activity of the
-        // RPC is the current one, keep the current Activity of the execution context it is stopped on.
+        // Stop restores the activity that was current when the RPC started. If the RPC
+        // completes on another operation, preserve that operation's current activity.
         var current = Activity.Current;
-
-        this.activity.Stop();
-
-        if (current != this.activity && current != Activity.Current)
+        try
         {
-            // An Activity that has been stopped cannot be made the current one again.
-            Activity.Current = current is { IsStopped: true } ? null : current;
+            this.activity.Stop();
+        }
+        finally
+        {
+            var afterStop = Activity.Current;
+            if (current != this.activity)
+            {
+                RestoreActivity(current, afterStop);
+            }
+            else if (afterStop == this.activity)
+            {
+                // A throwing stop observer can prevent Stop from clearing the RPC span.
+                Activity.Current = null;
+            }
         }
     }
 
@@ -377,14 +416,18 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             ? rpcException.StatusCode
             : StatusCode.Unknown;
 
-        if (this.activity.IsAllDataRequested && this.recordException)
+        try
         {
-            this.activity.AddException(exception);
+            if (this.activity.IsAllDataRequested && this.recordException)
+            {
+                this.activity.AddException(exception);
+            }
         }
-
-        // Defer to StopActivity to apply the span-kind specific status rules so that, for example,
-        // server spans do not report an error status for status codes the conventions consider successful.
-        this.StopActivity((int)grpcStatusCode, markAsCompleted: false);
+        finally
+        {
+            // An exception recorder can throw after the scope has been marked complete.
+            this.StopActivity((int)grpcStatusCode, markAsCompleted: false);
+        }
     }
 
     /// <summary>
