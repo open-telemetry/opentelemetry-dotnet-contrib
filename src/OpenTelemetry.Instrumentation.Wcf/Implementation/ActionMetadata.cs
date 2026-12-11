@@ -3,18 +3,13 @@
 
 namespace OpenTelemetry.Instrumentation.Wcf;
 
-internal sealed class ActionMetadata
+internal sealed class ActionMetadata(string? contractName, string operationName, bool isOneWay = false)
 {
-    public ActionMetadata(string? contractName, string operationName, bool isOneWay = false)
-    {
-        this.ContractName = contractName;
-        this.OperationName = operationName;
-        this.IsOneWay = isOneWay;
-    }
+    public string? ContractName { get; } = contractName;
 
-    public string? ContractName { get; set; }
+    public string OperationName { get; } = operationName;
 
-    public string OperationName { get; set; }
+    public string RpcMethod { get; } = WcfInstrumentationConstants.GetRpcMethod(contractName, operationName);
 
-    public bool IsOneWay { get; set; }
+    public bool IsOneWay { get; } = isOneWay;
 }

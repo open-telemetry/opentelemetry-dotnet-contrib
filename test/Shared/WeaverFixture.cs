@@ -38,12 +38,14 @@ public sealed class WeaverFixture : XunitContainerFixture<IContainer>
         // The gh_workflow_command diagnostic format does not render errors that are not policy
         // violations (such as failing to load the registry or to parse the input), so use the
         // default ansi format so that the cause of a non-zero exit code is visible in the output.
+        // Let the verifier apply test-specific suppressions before failing on policy findings.
         string[] command =
         [
             "sh",
             "-c",
             "set -eu; " +
-            $"/weaver/weaver registry live-check --registry {registryPath} --format json --input-source /weaver.json --input-format json --no-stream --diagnostic-format ansi --no-stats",
+            $"/weaver/weaver registry live-check --registry {registryPath} --format json " +
+            "--input-source /weaver.json --input-format json --no-stream --diagnostic-format ansi --no-stats --fail-on none",
         ];
 
         return await this.Container

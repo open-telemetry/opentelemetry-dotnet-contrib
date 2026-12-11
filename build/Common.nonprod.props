@@ -32,6 +32,16 @@
     <PackageReference Include="xunit.v3.mtp-v2" />
   </ItemGroup>
 
+  <!--
+    TODO: Remove this reference once Microsoft.Testing.Extensions.CodeCoverage and
+    BenchmarkDotNet both transitively require a patched System.Text.Json version
+    on .NET Framework.
+    Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+  -->
+  <ItemGroup Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework' AND ('$(IsTestProject)' == 'true' OR $(MSBuildProjectName.EndsWith('.Benchmarks')))">
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(IsTestProject)' == 'true' AND $(MSBuildProjectName.EndsWith('.FuzzTests'))">
     <PackageReference Include="FsCheck.Xunit.v3" />
   </ItemGroup>

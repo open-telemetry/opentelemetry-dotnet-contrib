@@ -6,6 +6,12 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!--
+      TODO: Remove this reference once the SSH.NET dependency from Testcontainers
+      requires a patched Microsoft.Bcl.Cryptography version on .NET Framework.
+      Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+    -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
     <PackageReference Include="OpenTelemetry.Exporter.InMemory" />
