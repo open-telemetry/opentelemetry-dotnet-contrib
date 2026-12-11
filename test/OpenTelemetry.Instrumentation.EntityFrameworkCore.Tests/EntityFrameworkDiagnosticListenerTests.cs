@@ -764,6 +764,34 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CommandActivityCompletesAfterProviderDisposal(bool detachedCompletion)
+    {
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .Build();
+
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        parent.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var interceptor = new DisposeProviderInterceptor(provider, parent, detachedCompletion);
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite(this.connection)
+            .AddInterceptors(interceptor)
+            .Options;
+
+        using var context = new ItemsContext(contextOptions);
+        var diagnosticSource = context.GetService<DiagnosticSource>();
+
+        context.Database.ExecuteSqlRaw("SELECT 1");
+
+        Assert.NotNull(interceptor.CommandActivity);
+        Assert.True(interceptor.CommandActivity.IsStopped);
+        Assert.Same(interceptor.CompletionActivity ?? parent, Activity.Current);
+        Assert.False(diagnosticSource.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void ThrowingActivityObserverPreservesCaller(bool throwOnStart)
@@ -1103,6 +1131,38 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
             DbConnection connection,
             ConnectionEventData eventData,
             InterceptionResult result) => throw new InvalidOperationException("Connection could not be opened.");
+    }
+
+    private sealed class DisposeProviderInterceptor(
+        TracerProvider provider,
+        Activity parent,
+        bool detachedCompletion) : DbCommandInterceptor, IDisposable
+    {
+        public Activity? CommandActivity { get; private set; }
+
+        public Activity? CompletionActivity { get; private set; }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result)
+        {
+            this.CommandActivity = Activity.Current;
+            provider.Dispose();
+
+            if (detachedCompletion)
+            {
+                Activity.Current = parent;
+                this.CompletionActivity = new Activity("completion").Start();
+            }
+
+            return result;
+        }
+
+        public void Dispose()
+        {
+            this.CompletionActivity?.Dispose();
+        }
     }
 
     /// <summary>

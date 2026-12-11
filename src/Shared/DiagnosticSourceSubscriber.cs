@@ -9,8 +9,7 @@ namespace OpenTelemetry.Instrumentation;
 internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<DiagnosticListener>
 {
     private readonly List<IDisposable> listenerSubscriptions;
-    private readonly Func<string, ListenerHandler> handlerFactory;
-    private readonly Func<DiagnosticListener, bool> diagnosticSourceFilter;
+    private readonly Func<DiagnosticListener, ListenerHandler?> handlerFactory;
     private readonly Func<string, object?, object?, bool>? isEnabledFilter;
     private readonly Action<string, string, Exception> logUnknownException;
     private long disposed;
@@ -29,12 +28,20 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
         Func<DiagnosticListener, bool> diagnosticSourceFilter,
         Func<string, object?, object?, bool>? isEnabledFilter,
         Action<string, string, Exception> logUnknownException)
+        : this(value => diagnosticSourceFilter(value) ? handlerFactory(value.Name) : null, isEnabledFilter, logUnknownException)
+    {
+        Guard.ThrowIfNull(handlerFactory);
+    }
+
+    public DiagnosticSourceSubscriber(
+        Func<DiagnosticListener, ListenerHandler?> handlerFactory,
+        Func<string, object?, object?, bool>? isEnabledFilter,
+        Action<string, string, Exception> logUnknownException)
     {
         Guard.ThrowIfNull(handlerFactory);
 
         this.listenerSubscriptions = [];
         this.handlerFactory = handlerFactory;
-        this.diagnosticSourceFilter = diagnosticSourceFilter;
         this.isEnabledFilter = isEnabledFilter;
         this.logUnknownException = logUnknownException;
     }
@@ -44,10 +51,8 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
 
     public void OnNext(DiagnosticListener value)
     {
-        if ((Interlocked.Read(ref this.disposed) == 0) &&
-            this.diagnosticSourceFilter(value))
+        if (Interlocked.Read(ref this.disposed) == 0 && this.handlerFactory(value) is { } handler)
         {
-            var handler = this.handlerFactory(value.Name);
             var listener = new DiagnosticSourceListener(handler, this.logUnknownException);
             var subscription = this.isEnabledFilter == null
                 ? value.Subscribe(listener)

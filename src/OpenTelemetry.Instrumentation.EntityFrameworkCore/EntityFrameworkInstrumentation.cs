@@ -12,8 +12,9 @@ internal class EntityFrameworkInstrumentation : IDisposable
     public EntityFrameworkInstrumentation(EntityFrameworkInstrumentationOptions? options)
     {
         this.diagnosticSourceSubscriber = new DiagnosticSourceSubscriber(
-            name => new EntityFrameworkDiagnosticListener(name, options),
-            listener => listener.Name == EntityFrameworkDiagnosticListener.DiagnosticSourceName,
+            listener => listener.Name == EntityFrameworkDiagnosticListener.DiagnosticSourceName
+                ? new EntityFrameworkDiagnosticListener(listener, options)
+                : null,
             static (eventName, _, _) => EntityFrameworkDiagnosticListener.IsHandledEvent(eventName),
             EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
         this.diagnosticSourceSubscriber.Subscribe();

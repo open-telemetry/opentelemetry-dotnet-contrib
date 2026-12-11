@@ -30,12 +30,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
     private static readonly string ActivityName = ActivitySource.Name + ".Execute";
 
-    // Track all spans for the command across provider registrations. Weak keys allow commands
-    // without completion events to be collected along with their instrumentation state.
+    // The source owns its completion observer, so disposal of a TracerProvider stops new spans
+    // without cutting off completion of commands that are already running.
 #if NET
-    private static readonly ConditionalWeakTable<DbCommand, CommandActivities> ActiveCommands = [];
+    private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = [];
 #else
-    private static readonly ConditionalWeakTable<DbCommand, CommandActivities> ActiveCommands = new();
+    private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
 #endif
 
     private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
@@ -43,35 +43,32 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     private readonly PropertyFetcher<object> dbContextFetcher = new("Context");
     private readonly PropertyFetcher<object> dbContextDatabaseFetcher = new("Database");
     private readonly PropertyFetcher<string> providerNameFetcher = new("ProviderName");
-    private readonly PropertyFetcher<Exception> exceptionFetcher = new("Exception");
-
     private readonly EntityFrameworkInstrumentationOptions options;
+    private readonly CompletionListener completionListener;
 
-    public EntityFrameworkDiagnosticListener(string sourceName, EntityFrameworkInstrumentationOptions? options)
-        : base(sourceName)
+    public EntityFrameworkDiagnosticListener(DiagnosticListener source, EntityFrameworkInstrumentationOptions? options)
+        : base(source.Name)
     {
         this.options = options ?? new EntityFrameworkInstrumentationOptions();
+
+        // Install once even if multiple TracerProviders register with the same source.
+        this.completionListener = CompletionListeners.GetValue(source, static listener => new(() => new(listener))).Value;
     }
 
     public override bool SupportsNullActivity => true;
 
     public override void OnEventWritten(string name, object? payload)
     {
-        switch (name)
+        if (name == EntityFrameworkCoreCommandExecuting)
         {
-            case EntityFrameworkCoreCommandExecuting:
-                this.StartCommandActivity(payload);
-                break;
-            case EntityFrameworkCoreCommandExecuted:
-            case EntityFrameworkCoreCommandCanceled:
-            case EntityFrameworkCoreCommandError:
-                this.CompleteCommandActivity(name, payload);
-                break;
+            this.StartCommandActivity(payload);
         }
     }
 
-    internal static bool IsHandledEvent(string eventName) => eventName is
-        EntityFrameworkCoreCommandExecuting or
+    internal static bool IsHandledEvent(string eventName)
+        => eventName == EntityFrameworkCoreCommandExecuting || IsCompletionEvent(eventName);
+
+    private static bool IsCompletionEvent(string eventName) => eventName is
         EntityFrameworkCoreCommandExecuted or
         EntityFrameworkCoreCommandCanceled or
         EntityFrameworkCoreCommandError;
@@ -145,59 +142,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 return;
             }
 
-            ActiveCommands.GetValue(command, static _ => new()).Add(commandId, activity);
+            this.completionListener.TrackCommandActivity(command, commandId, activity);
         }
         catch
         {
             StopCommandActivity(activity);
             throw;
-        }
-    }
-
-    private void CompleteCommandActivity(string name, object? payload)
-    {
-        if (!this.commandFetcher.TryFetch(payload, out var command)
-            || !ActiveCommands.TryGetValue(command, out var activities)
-            || !this.commandIdFetcher.TryFetch(payload, out var commandId))
-        {
-            return;
-        }
-
-        // DiagnosticSource calls subscribers in the same order at start and completion. Unwind
-        // all spans for this command in reverse order so a later span never reattaches a stopped one.
-        for (var pending = activities.Take(commandId); pending != null; pending = pending.Previous)
-        {
-            try
-            {
-                this.CompleteActivity(pending.Activity, name, payload);
-            }
-            catch (Exception ex)
-            {
-                EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, name, ex);
-            }
-        }
-    }
-
-    private void CompleteActivity(Activity activity, string name, object? payload)
-    {
-        try
-        {
-            if (name == EntityFrameworkCoreCommandError && activity.IsAllDataRequested)
-            {
-                if (this.exceptionFetcher.TryFetch(payload, out var exception))
-                {
-                    activity.SetStatus(ActivityStatusCode.Error);
-                    activity.SetTag(SemanticConventions.AttributeErrorType, exception.GetType().FullName);
-                }
-                else
-                {
-                    EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), name);
-                }
-            }
-        }
-        finally
-        {
-            StopCommandActivity(activity);
         }
     }
 
@@ -318,40 +268,173 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 
-    private sealed class CommandActivities
+    private sealed class CompletionListener : ListenerHandler
     {
+        private const int MinimumPruneThreshold = 64;
+
         private readonly object gate = new();
-        private Guid id;
-        private PendingActivity? latest;
+        private readonly HashSet<WeakReference<CommandActivities>> pendingCommands = [];
+        private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
+        private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
+        private readonly PropertyFetcher<Exception> exceptionFetcher = new("Exception");
 
-        public void Add(Guid commandId, Activity activity)
+#if NET
+        private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = [];
+#else
+        private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
+#endif
+
+        private volatile bool hasPendingCommands;
+        private int pruneThreshold = MinimumPruneThreshold;
+
+        public CompletionListener(DiagnosticListener source)
+            : base(source.Name)
         {
-            lock (this.gate)
-            {
-                // A provider can reuse its command after a failed execution with no completion event.
-                if (this.id != commandId)
-                {
-                    this.id = commandId;
-                    this.latest = null;
-                }
+            var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
+            _ = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
+        }
 
-                this.latest = new PendingActivity(activity, this.latest);
+        public override bool SupportsNullActivity => true;
+
+        public override void OnEventWritten(string name, object? payload)
+        {
+            // DiagnosticListener dispatches all written events to subscribed observers.
+            if (!this.hasPendingCommands
+                || !IsCompletionEvent(name)
+                || !this.commandFetcher.TryFetch(payload, out var command)
+                || !this.commandIdFetcher.TryFetch(payload, out var commandId))
+            {
+                return;
+            }
+
+            // DiagnosticSource calls subscribers in the same order at start and completion. Unwind
+            // all spans for this command in reverse order so a later span never reattaches a stopped one.
+            for (var pending = this.TakeCommandActivities(command, commandId); pending != null; pending = pending.Previous)
+            {
+                try
+                {
+                    this.CompleteActivity(pending.Activity, name, payload);
+                }
+                catch (Exception ex)
+                {
+                    EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, name, ex);
+                }
             }
         }
 
-        public PendingActivity? Take(Guid commandId)
+        public void TrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
         {
             lock (this.gate)
             {
-                if (this.id != commandId)
+                var activities = this.activeCommands.GetValue(command, static _ => new());
+                activities.Add(commandId, activity);
+                this.pendingCommands.Add(activities.WeakReference);
+
+                // Commands without completion events can be collected. The weak index is used
+                // only to determine whether the source needs to publish terminal events.
+                if (this.pendingCommands.Count >= this.pruneThreshold)
+                {
+                    this.pendingCommands.RemoveWhere(static reference => !reference.TryGetTarget(out _));
+                    this.pruneThreshold = Math.Max(MinimumPruneThreshold, this.pendingCommands.Count * 2);
+                }
+
+                this.hasPendingCommands = true;
+            }
+        }
+
+        private bool HasPendingCommands()
+        {
+            if (!this.hasPendingCommands)
+            {
+                return false;
+            }
+
+            lock (this.gate)
+            {
+                this.pendingCommands.RemoveWhere(static reference => !reference.TryGetTarget(out _));
+                this.hasPendingCommands = this.pendingCommands.Count != 0;
+                return this.hasPendingCommands;
+            }
+        }
+
+        private PendingActivity? TakeCommandActivities(DbCommand command, Guid commandId)
+        {
+            lock (this.gate)
+            {
+                if (!this.activeCommands.TryGetValue(command, out var activities))
                 {
                     return null;
                 }
 
-                var pending = this.latest;
-                this.latest = null;
+                var pending = activities.Take(commandId);
+                if (pending != null)
+                {
+                    this.pendingCommands.Remove(activities.WeakReference);
+                    this.hasPendingCommands = this.pendingCommands.Count != 0;
+                }
+
                 return pending;
             }
+        }
+
+        private void CompleteActivity(Activity activity, string name, object? payload)
+        {
+            try
+            {
+                if (name == EntityFrameworkCoreCommandError && activity.IsAllDataRequested)
+                {
+                    if (this.exceptionFetcher.TryFetch(payload, out var exception))
+                    {
+                        activity.SetStatus(ActivityStatusCode.Error);
+                        activity.SetTag(SemanticConventions.AttributeErrorType, exception.GetType().FullName);
+                    }
+                    else
+                    {
+                        EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), name);
+                    }
+                }
+            }
+            finally
+            {
+                StopCommandActivity(activity);
+            }
+        }
+    }
+
+    private sealed class CommandActivities
+    {
+        private Guid id;
+        private PendingActivity? latest;
+
+        public CommandActivities()
+        {
+            this.WeakReference = new(this);
+        }
+
+        public WeakReference<CommandActivities> WeakReference { get; }
+
+        public void Add(Guid commandId, Activity activity)
+        {
+            // A provider can reuse its command after a failed execution with no completion event.
+            if (this.id != commandId)
+            {
+                this.id = commandId;
+                this.latest = null;
+            }
+
+            this.latest = new PendingActivity(activity, this.latest);
+        }
+
+        public PendingActivity? Take(Guid commandId)
+        {
+            if (this.id != commandId)
+            {
+                return null;
+            }
+
+            var pending = this.latest;
+            this.latest = null;
+            return pending;
         }
     }
 
