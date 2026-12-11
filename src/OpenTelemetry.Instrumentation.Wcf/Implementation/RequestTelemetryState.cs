@@ -22,6 +22,12 @@ internal sealed class RequestTelemetryState
 
     public string? MessageId { get; set; }
 
+    public bool IsTracked { get; set; }
+
+    public bool RequiresCorrelation { get; set; }
+
+    public bool HasCompletionWork => this.Activity != null || this.SuppressionScope != null;
+
     /// <summary>
     /// Gets or sets the object (the channel) that sent the request, used to release its outstanding requests when it closes.
     /// </summary>
