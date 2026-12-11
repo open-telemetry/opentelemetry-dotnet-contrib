@@ -66,6 +66,9 @@ Released 2026-Dec-18
 * Disposed started async client calls when wrapping the call or restoring the
   caller's activity throws before the call can be returned.
 
+* Isolated new server RPCs from startup activity and baggage when the request
+  has no valid incoming trace context.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

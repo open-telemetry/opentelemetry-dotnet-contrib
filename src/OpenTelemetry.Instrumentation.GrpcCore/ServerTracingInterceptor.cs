@@ -235,11 +235,18 @@ public class ServerTracingInterceptor : Interceptor
 
             if (!nested)
             {
-                // A fresh holder is required even for empty baggage so writes in awaited helpers
-                // remain visible inside this RPC on SDKs that use a mutable holder.
-                var inheritedBaggage = Baggage.Current;
+                // Native gRPC can dispatch under the execution context that initialized its
+                // completion threads. Only an incoming header can provide a parent for a new RPC.
+                if (ambient is not null)
+                {
+                    Activity.Current = null;
+                }
+
+                parentContext = default;
+
+                // Even empty baggage needs an owned holder on SDKs that mutate it in place.
                 RuntimeContext.SetValue(BaggageSlotName, null);
-                Baggage.Current = hasListeners ? default : inheritedBaggage;
+                Baggage.Current = default;
 
                 if (hasListeners && context.RequestHeaders is { } metadata)
                 {
@@ -277,7 +284,7 @@ public class ServerTracingInterceptor : Interceptor
             {
                 CurrentServerCall.Value = new ServerCall(
                     context,
-                    ambient,
+                    Activity.Current,
                     hasListeners && activity is null ? parentContext : default);
             }
 

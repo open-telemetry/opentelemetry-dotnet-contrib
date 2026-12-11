@@ -11,6 +11,82 @@ namespace OpenTelemetry.Instrumentation.GrpcCore.Tests;
 [CollectionDefinition(nameof(GrpcCoreServerSamplingTests), DisableParallelization = true)]
 public class GrpcCoreServerSamplingTests
 {
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task NewServerCallsDoNotInheritTheAmbientContext(bool listen, bool invalidTraceHeader)
+    {
+        using var bootstrap = new Activity("bootstrap").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var previousBaggage = Baggage.Current;
+        Baggage.SetBaggage("scope", "bootstrap");
+        try
+        {
+            var source = GrpcCoreInstrumentation.ActivitySource;
+            Assert.False(source.HasListeners());
+            using var observer = listen
+                ? new ActivityListener
+                {
+                    ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+                    Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+                }
+                : null;
+            if (observer != null)
+            {
+                ActivitySource.AddActivityListener(observer);
+            }
+
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                Propagator = new TraceContextPropagator(),
+            });
+
+            Task<string> InvokeAsync()
+            {
+                var headers = new Metadata();
+                if (invalidTraceHeader)
+                {
+                    headers.Add("traceparent", "invalid");
+                }
+
+                return interceptor.UnaryServerHandler(
+                    new NonProtobufPayload(),
+                    new TestServerCallContext(headers),
+                    (message, _) =>
+                    {
+                        var activity = Activity.Current;
+                        if (listen)
+                        {
+                            Assert.NotNull(activity);
+                            Assert.Null(activity.ParentId);
+                            Assert.NotEqual(bootstrap.RootId, activity.RootId);
+                        }
+                        else
+                        {
+                            Assert.Null(activity);
+                        }
+
+                        Assert.Null(Baggage.GetBaggage("scope"));
+                        return Task.FromResult(activity?.RootId ?? string.Empty);
+                    });
+            }
+
+            var first = await InvokeAsync();
+            var second = await InvokeAsync();
+            if (listen)
+            {
+                Assert.NotEqual(first, second);
+            }
+
+            Assert.Same(bootstrap, Activity.Current);
+            Assert.Equal("bootstrap", Baggage.GetBaggage("scope"));
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
     [Fact]
     public async Task NestedServerInterceptorKeepsAnInterveningLocalParentWhenTheOuterSpanWasDropped()
     {
@@ -42,7 +118,7 @@ public class GrpcCoreServerSamplingTests
             context,
             (message, _) =>
             {
-                Assert.Same(ambient, Activity.Current);
+                Assert.Null(Activity.Current);
                 return inner.UnaryServerHandler(
                     message,
                     context,
@@ -62,6 +138,8 @@ public class GrpcCoreServerSamplingTests
                             });
                     });
             });
+
+        Assert.Same(ambient, Activity.Current);
     }
 
     [Fact]
