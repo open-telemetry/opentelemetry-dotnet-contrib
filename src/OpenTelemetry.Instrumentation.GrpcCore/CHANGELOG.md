@@ -55,6 +55,9 @@ Released 2026-Dec-18
 * Isolated baggage set by a server handler even when the request contains no
   baggage.
 
+* Fixed ambient tracing context and baggage hiding the remote context sent with
+  a server request.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

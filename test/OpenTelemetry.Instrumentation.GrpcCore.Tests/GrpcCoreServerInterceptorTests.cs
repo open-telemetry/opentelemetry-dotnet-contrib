@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
@@ -198,6 +199,11 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         Baggage.Current = default;
         try
         {
+            // The newer SDK's isolated baggage flow deliberately hides a child's writes.
+            await SetHandlerBaggageAsync();
+            var expectedInHandler = Baggage.GetBaggage(Key);
+            Baggage.ClearBaggage();
+
             var testTags = new TestActivityTags();
             var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
             {
@@ -212,9 +218,8 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
                 new TestServerCallContext([]),
                 async (message, _) =>
                 {
-                    await Task.Yield();
-                    Baggage.SetBaggage(Key, "local");
-                    Assert.Equal("local", Baggage.GetBaggage(Key));
+                    await SetHandlerBaggageAsync();
+                    Assert.Equal(expectedInHandler, Baggage.GetBaggage(Key));
                     return message;
                 });
 
@@ -232,6 +237,95 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         {
             Baggage.Current = previous;
         }
+
+        static async Task SetHandlerBaggageAsync()
+        {
+            await Task.Yield();
+            Baggage.SetBaggage(Key, "local");
+        }
+    }
+
+    [Fact]
+    public async Task UnaryServerHandlerUsesIncomingContextWithAnAmbientActivityAndBaggage()
+    {
+        using var ambient = new Activity("ambient").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var previousBaggage = Baggage.Current;
+        Baggage.SetBaggage("origin", "ambient");
+        try
+        {
+            var remote = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+            var headers = new Metadata { { "baggage", "origin=remote" } };
+            new TraceContextPropagator().Inject(
+                new PropagationContext(remote, default),
+                headers,
+                static (metadata, key, value) => metadata.Add(key, value));
+
+            var testTags = new TestActivityTags();
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                Propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]),
+                AdditionalTags = testTags.Tags,
+            });
+            using var listener = new InterceptorActivityListener(testTags);
+
+            await interceptor.UnaryServerHandler(
+                new NonProtobufPayload(),
+                new TestServerCallContext(headers),
+                (message, _) =>
+                {
+                    Assert.Equal("remote", Baggage.GetBaggage("origin"));
+                    return Task.FromResult(message);
+                });
+
+            Assert.NotNull(listener.Activity);
+            Assert.Equal(remote.TraceId, listener.Activity.TraceId);
+            Assert.Equal(remote.SpanId, listener.Activity.ParentSpanId);
+            Assert.Same(ambient, Activity.Current);
+            Assert.Equal("ambient", Baggage.GetBaggage("origin"));
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public async Task UnaryServerHandlersForTheSameCallKeepTheirLocalParentAndBaggage()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+        {
+            Propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]),
+            AdditionalTags = testTags.Tags,
+        });
+        using var listener = new InterceptorActivityListener(testTags);
+        var headers = new Metadata
+        {
+            { "traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+            { "baggage", "origin=remote" },
+        };
+
+        await interceptor.UnaryServerHandler(
+            new NonProtobufPayload(),
+            new TestServerCallContext(headers),
+            async (message, context) =>
+            {
+                var parent = Activity.Current;
+                Assert.NotNull(parent);
+                Baggage.SetBaggage("origin", "outer");
+                var result = await interceptor.UnaryServerHandler(
+                    message,
+                    context,
+                    static (nested, _) =>
+                    {
+                        Assert.Equal("outer", Baggage.GetBaggage("origin"));
+                        return Task.FromResult(nested);
+                    });
+
+                Assert.NotNull(listener.Activity);
+                Assert.Equal(parent.SpanId, listener.Activity.ParentSpanId);
+                return result;
+            });
     }
 
     /// <summary>
