@@ -290,7 +290,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
-    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandCreated, true)]
+    [InlineData("Microsoft.EntityFrameworkCore.Database.Command.CommandCreated", false)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, true)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, true)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandCanceled, true)]
@@ -678,6 +678,134 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         Assert.DoesNotContain(eventListener.Events, e => e.EventId == 2);
     }
 
+    [Fact]
+    public void ConnectionOpenFailuresPreserveCallerActivity()
+    {
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite("Data Source=:memory:")
+            .AddInterceptors(new ConnectionOpenFailureInterceptor())
+            .Options;
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+
+        for (var i = 0; i < 3; i++)
+        {
+            using var context = new ItemsContext(contextOptions);
+            Assert.Throws<InvalidOperationException>(() => context.Database.ExecuteSqlRaw("select 1"));
+            Assert.Same(caller, Activity.Current);
+        }
+
+        Assert.Empty(exportedItems);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SampledNestedCommandCompletesOnlyItsOwnActivity(bool innerCommandFails)
+    {
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var innerCommandText = innerCommandFails ? "select * from no_table" : "select 1";
+        var interceptor = new NestedCommandInterceptor(this.contextOptions, innerCommandText);
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite(this.connection)
+            .AddInterceptors(interceptor)
+            .Options;
+
+        using var context = new ItemsContext(contextOptions);
+        _ = context.Set<Item>().OrderBy(e => e.Name).ToList();
+
+        Assert.Equal(EntityFrameworkDiagnosticListener.ActivitySource.Name, interceptor.SourceAfterInnerCommand);
+        Assert.False(interceptor.StoppedAfterInnerCommand);
+        Assert.Equal(2, exportedItems.Count);
+        Assert.Same(exportedItems[1], exportedItems[0].Parent);
+        Assert.Equal(innerCommandFails ? ActivityStatusCode.Error : ActivityStatusCode.Unset, exportedItems[0].Status);
+        Assert.Equal(ActivityStatusCode.Unset, exportedItems[1].Status);
+    }
+
+    [Fact]
+    public void MultipleTracerProvidersUnwindCommandActivitiesInReverseOrder()
+    {
+        var exportedItems = new List<Activity>();
+        using var first = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation(options =>
+                options.EnrichWithIDbCommand = (activity, _) => activity.SetTag("test.provider", "first"))
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+        using var second = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation(options =>
+                options.EnrichWithIDbCommand = (activity, _) => activity.SetTag("test.provider", "second"))
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var context = new ItemsContext(this.contextOptions);
+
+        context.Database.ExecuteSqlRaw("select 1");
+
+        Assert.Same(caller, Activity.Current);
+        Assert.Equal(2, exportedItems.Count);
+        Assert.Same(exportedItems[1], exportedItems[0].Parent);
+        Assert.Same(caller, exportedItems[1].Parent);
+        Assert.Contains(exportedItems, activity => Equals(activity.GetTagItem("test.provider"), "first"));
+        Assert.Contains(exportedItems, activity => Equals(activity.GetTagItem("test.provider"), "second"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThrowingActivityObserverPreservesCaller(bool throwOnStart)
+    {
+        var activitySource = EntityFrameworkDiagnosticListener.ActivitySource;
+        var observerCalls = 0;
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == activitySource.Name,
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStarted = _ => ThrowIf(throwOnStart),
+            ActivityStopped = _ => ThrowIf(!throwOnStart),
+        };
+
+        ActivitySource.AddActivityListener(activityListener);
+
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var context = new ItemsContext(this.contextOptions);
+
+        for (var i = 0; i < 3; i++)
+        {
+            context.Database.ExecuteSqlRaw("select 1");
+            Assert.Same(caller, Activity.Current);
+        }
+
+        Assert.Equal(3, observerCalls);
+
+        void ThrowIf(bool stop)
+        {
+            if (stop)
+            {
+                observerCalls++;
+                throw new InvalidOperationException("The listener failed.");
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -967,6 +1095,14 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         context.AddRange(one, two, three);
 
         context.SaveChanges();
+    }
+
+    private sealed class ConnectionOpenFailureInterceptor : DbConnectionInterceptor
+    {
+        public override InterceptionResult ConnectionOpening(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result) => throw new InvalidOperationException("Connection could not be opened.");
     }
 
     /// <summary>

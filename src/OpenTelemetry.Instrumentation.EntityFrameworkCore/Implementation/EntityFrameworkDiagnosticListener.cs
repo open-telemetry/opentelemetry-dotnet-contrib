@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Data;
+using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using OpenTelemetry.Internal;
@@ -14,7 +15,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 {
     internal const string DiagnosticSourceName = "Microsoft.EntityFrameworkCore";
 
-    internal const string EntityFrameworkCoreCommandCreated = "Microsoft.EntityFrameworkCore.Database.Command.CommandCreated";
     internal const string EntityFrameworkCoreCommandExecuting = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
     internal const string EntityFrameworkCoreCommandExecuted = "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuted";
     internal const string EntityFrameworkCoreCommandCanceled = "Microsoft.EntityFrameworkCore.Database.Command.CommandCanceled";
@@ -30,28 +30,22 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
     private static readonly string ActivityName = ActivitySource.Name + ".Execute";
 
-    private static readonly object IgnoredCommandMarker = new();
+    // Track all spans for the command across provider registrations. Weak keys allow commands
+    // without completion events to be collected along with their instrumentation state.
+#if NET
+    private static readonly ConditionalWeakTable<DbCommand, CommandActivities> ActiveCommands = [];
+#else
+    private static readonly ConditionalWeakTable<DbCommand, CommandActivities> ActiveCommands = new();
+#endif
 
-    private readonly PropertyFetcher<object> commandFetcher = new("Command");
-    private readonly PropertyFetcher<object> connectionFetcher = new("Connection");
+    private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
+    private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
     private readonly PropertyFetcher<object> dbContextFetcher = new("Context");
     private readonly PropertyFetcher<object> dbContextDatabaseFetcher = new("Database");
     private readonly PropertyFetcher<string> providerNameFetcher = new("ProviderName");
-    private readonly PropertyFetcher<object> dataSourceFetcher = new("DataSource");
-    private readonly PropertyFetcher<object> databaseFetcher = new("Database");
-    private readonly PropertyFetcher<CommandType> commandTypeFetcher = new("CommandType");
-    private readonly PropertyFetcher<string> commandTextFetcher = new("CommandText");
     private readonly PropertyFetcher<Exception> exceptionFetcher = new("Exception");
 
     private readonly EntityFrameworkInstrumentationOptions options;
-
-    // Commands without an activity, removed again when the command completes.
-    // Weak keys, so a command that never raises a completion event isn't kept alive.
-#if NET
-    private readonly ConditionalWeakTable<object, object> ignoredCommands = [];
-#else
-    private readonly ConditionalWeakTable<object, object> ignoredCommands = new();
-#endif
 
     public EntityFrameworkDiagnosticListener(string sourceName, EntityFrameworkInstrumentationOptions? options)
         : base(sourceName)
@@ -63,292 +57,229 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
     public override void OnEventWritten(string name, object? payload)
     {
-        var activity = Activity.Current;
+        switch (name)
+        {
+            case EntityFrameworkCoreCommandExecuting:
+                this.StartCommandActivity(payload);
+                break;
+            case EntityFrameworkCoreCommandExecuted:
+            case EntityFrameworkCoreCommandCanceled:
+            case EntityFrameworkCoreCommandError:
+                this.CompleteCommandActivity(name, payload);
+                break;
+        }
+    }
+
+    internal static bool IsHandledEvent(string eventName) => eventName is
+        EntityFrameworkCoreCommandExecuting or
+        EntityFrameworkCoreCommandExecuted or
+        EntityFrameworkCoreCommandCanceled or
+        EntityFrameworkCoreCommandError;
+
+    private static void StopCommandActivity(Activity activity)
+    {
+        if (!ReferenceEquals(Activity.Current, activity))
+        {
+            // Activity.Stop restores the context from Start even when this event runs under a
+            // different activity. Let the builder restore the completion context synchronously,
+            // including when it contains a stopped activity or context flow is suppressed.
+            var callback = new StopActivityCallback(activity);
+            AsyncTaskMethodBuilder.Create().Start(ref callback);
+            return;
+        }
+
+        try
+        {
+            activity.Stop();
+        }
+        finally
+        {
+            // A throwing stop observer can prevent the runtime from unwinding this activity.
+            if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
+            {
+                Activity.Current = activity.Parent;
+                if (ReferenceEquals(Activity.Current, activity))
+                {
+                    Activity.Current = null;
+                }
+            }
+        }
+    }
+
+    private void StartCommandActivity(object? payload)
+    {
+        if (!this.commandFetcher.TryFetch(payload, out var command) || !this.commandIdFetcher.TryFetch(payload, out var commandId))
+        {
+            EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), EntityFrameworkCoreCommandExecuting);
+            return;
+        }
 
         var activitySource =
             this.options.EmitNewAttributes && this.options.EmitOldAttributes ? ActivitySourceBoth :
             this.options.EmitNewAttributes ? ActivitySourceNew :
             ActivitySource;
 
-        switch (name)
+        // Start after the connection opened, immediately before the provider executes the command.
+        // A failed open can occur after CommandCreated with no matching command completion.
+        var activity = activitySource.CreateActivity(ActivityName, ActivityKind.Client);
+        if (activity == null)
         {
-            case EntityFrameworkCoreCommandCreated:
-                {
-                    activity = activitySource.StartActivity(ActivityName, ActivityKind.Client);
-                    if (activity == null)
-                    {
-                        // There is no listener or it decided not to sample the current request.
-                        // This also happens when instrumentation is suppressed. Later callbacks must
-                        // not enrich or stop an outer command's activity that is still current.
-                        if (this.commandFetcher.Fetch(payload) is { } ignoredCommand)
-                        {
-                            this.IgnoreCommand(ignoredCommand);
-                        }
+            return;
+        }
 
-                        return;
-                    }
+        try
+        {
+            activity.Start();
 
-                    var command = this.commandFetcher.Fetch(payload);
-                    if (command == null)
-                    {
-                        EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), name);
-                        activity.Stop();
-                        return;
-                    }
+            var connection = command.Connection;
+            var database = connection?.Database;
+            activity.DisplayName = database ?? activity.OperationName;
 
-                    var connection = this.connectionFetcher.Fetch(command);
-                    var database = (string)this.databaseFetcher.Fetch(connection);
-                    activity.DisplayName = database;
+            if (activity.IsAllDataRequested && !this.TryEnrichCommandActivity(activity, command, connection, database, payload))
+            {
+                activity.IsAllDataRequested = false;
+                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
 
-                    if (activity.IsAllDataRequested)
-                    {
-                        string? providerOrCommandName = null;
+                // Unwind before the provider executes so its spans can use the original parent.
+                StopCommandActivity(activity);
+                return;
+            }
 
-                        if (this.dbContextFetcher.Fetch(payload) is { } dbContext)
-                        {
-                            var dbContextDatabase = this.dbContextDatabaseFetcher.Fetch(dbContext);
-                            providerOrCommandName = this.providerNameFetcher.Fetch(dbContextDatabase);
-                        }
-                        else
-                        {
-                            // Try to infer the database name from the command
-                            // type if the DbContext is not available.
-                            providerOrCommandName = command.GetType().FullName;
-                        }
-
-                        this.AddDbSystemNameTag(activity, providerOrCommandName);
-
-                        // The data source of an embedded database, such as SQLite, is the path to its file
-                        // rather than a server address, so parsing it would yield a meaningless value (e.g. the
-                        // first directory of the path). The Semantic Conventions say to omit server.address
-                        // when a safe, stable value cannot be determined from the client configuration.
-                        var dataSource = (string)this.dataSourceFetcher.Fetch(connection);
-                        if (!string.IsNullOrEmpty(dataSource) &&
-                            EntityFrameworkProviderInfo.HasServerAddressDataSource(providerOrCommandName))
-                        {
-                            var connectionDetails = SqlConnectionDetails.ParseFromDataSource(dataSource);
-
-                            var serverAddress = connectionDetails.ServerHostName ?? connectionDetails.ServerIpAddress;
-                            if (!string.IsNullOrEmpty(serverAddress))
-                            {
-                                this.AddTag(activity, ("peer.service", SemanticConventions.AttributeServerAddress), serverAddress);
-
-                                if (this.options.EmitNewAttributes && connectionDetails.BoxedPort is { } port)
-                                {
-                                    activity.AddTag(SemanticConventions.AttributeServerPort, port);
-                                }
-                            }
-                        }
-
-                        this.AddTag(activity, (SemanticConventions.AttributeDbName, SemanticConventions.AttributeDbNamespace), database);
-                    }
-                }
-
-                break;
-
-            case EntityFrameworkCoreCommandExecuting:
-                {
-                    if (this.IsCommandIgnored(payload))
-                    {
-                        return;
-                    }
-
-                    if (activity == null)
-                    {
-                        EntityFrameworkInstrumentationEventSource.Log.NullActivity(name);
-                        return;
-                    }
-
-                    if (activity.Source != activitySource)
-                    {
-                        return;
-                    }
-
-                    if (activity.IsAllDataRequested)
-                    {
-                        var command = this.commandFetcher.Fetch(payload);
-                        string? providerName = null;
-
-                        try
-                        {
-                            if (this.dbContextFetcher.Fetch(payload) is { } dbContext)
-                            {
-                                var dbContextDatabase = this.dbContextDatabaseFetcher.Fetch(dbContext);
-                                providerName = this.providerNameFetcher.Fetch(dbContextDatabase);
-                            }
-
-                            if (command is IDbCommand typedCommand && this.options.Filter?.Invoke(providerName, typedCommand) == false)
-                            {
-                                EntityFrameworkInstrumentationEventSource.Log.CommandIsFilteredOut(activity.OperationName);
-                                this.DiscardFilteredActivity(activity, command);
-                                return;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            EntityFrameworkInstrumentationEventSource.Log.CommandFilterException(ex);
-                            this.DiscardFilteredActivity(activity, command);
-                            return;
-                        }
-
-                        if (this.options.EmitNewAttributes && this.options.SetDbQueryParameters)
-                        {
-                            SqlParameterProcessor.AddQueryParameters(activity, command);
-                        }
-
-                        if (this.commandTypeFetcher.Fetch(command) is CommandType commandType)
-                        {
-                            var commandText = this.commandTextFetcher.Fetch(command);
-                            switch (commandType)
-                            {
-                                case CommandType.StoredProcedure:
-                                    DatabaseSemanticConventionHelper.ApplyConventionsForStoredProcedure(
-                                        activity,
-                                        commandText,
-                                        this.options.EmitOldAttributes,
-                                        this.options.EmitNewAttributes);
-                                    break;
-
-                                case CommandType.Text:
-                                    EntityFrameworkQueryTextProcessor.Apply(activity, commandText, providerName, this.options.EmitOldAttributes, this.options.EmitNewAttributes);
-                                    break;
-
-                                case CommandType.TableDirect:
-                                default:
-                                    break;
-                            }
-                        }
-
-                        try
-                        {
-                            if (command is IDbCommand typedCommand)
-                            {
-                                this.options.EnrichWithIDbCommand?.Invoke(activity, typedCommand);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            EntityFrameworkInstrumentationEventSource.Log.EnrichmentException(nameof(EntityFrameworkCoreCommandExecuting), ex);
-                        }
-                    }
-                }
-
-                break;
-
-            case EntityFrameworkCoreCommandExecuted:
-            case EntityFrameworkCoreCommandCanceled:
-                {
-                    // This command has no activity. Activity.Current may belong to an outer EF command.
-                    if (this.IsCommandIgnored(payload, remove: true))
-                    {
-                        return;
-                    }
-
-                    if (activity == null)
-                    {
-                        EntityFrameworkInstrumentationEventSource.Log.NullActivity(name);
-                        return;
-                    }
-
-                    if (activity.Source == activitySource)
-                    {
-                        activity.Stop();
-                    }
-
-                    // For some reason this EF event comes before the SQLClient SqlMicrosoftAfterExecuteCommand event.
-                    // EF span should not be parent of any other span except SQLClient, because of that it can be closed safely.
-                    // Can result in a slightly strange timeline where the EF span finishes before its child SQLClient but based on EventSource's it is true.
-                    if (activity.Parent?.Source == activitySource)
-                    {
-                        activity.Parent.Stop();
-                    }
-                }
-
-                break;
-
-            case EntityFrameworkCoreCommandError:
-                {
-                    if (this.IsCommandIgnored(payload, remove: true))
-                    {
-                        return;
-                    }
-
-                    if (activity == null)
-                    {
-                        EntityFrameworkInstrumentationEventSource.Log.NullActivity(name);
-                        return;
-                    }
-
-                    if (activity.Source != activitySource)
-                    {
-                        return;
-                    }
-
-                    try
-                    {
-                        if (activity.IsAllDataRequested)
-                        {
-                            if (this.exceptionFetcher.Fetch(payload) is { } exception)
-                            {
-                                activity.SetStatus(ActivityStatusCode.Error);
-                                activity.SetTag(SemanticConventions.AttributeErrorType, exception.GetType().FullName);
-                            }
-                            else
-                            {
-                                EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), name);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        activity.Stop();
-                    }
-                }
-
-                break;
-            default:
-                break;
+            ActiveCommands.GetValue(command, static _ => new()).Add(commandId, activity);
+        }
+        catch
+        {
+            StopCommandActivity(activity);
+            throw;
         }
     }
 
-    internal static bool IsHandledEvent(string eventName) => eventName switch
+    private void CompleteCommandActivity(string name, object? payload)
     {
-        EntityFrameworkCoreCommandCreated or
-        EntityFrameworkCoreCommandExecuting or
-        EntityFrameworkCoreCommandExecuted or
-        EntityFrameworkCoreCommandCanceled or
-        EntityFrameworkCoreCommandError => true,
-        _ => false,
-    };
-
-    private void DiscardFilteredActivity(Activity activity, object? command)
-    {
-        activity.IsAllDataRequested = false;
-        activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-
-        // Stop the activity now so that Activity.Current reverts to its parent. If it stayed
-        // current, spans started while the command executes (for example by an instrumented
-        // ADO.NET provider such as Npgsql or SqlClient) would get a parent that is not recorded
-        // and would be dropped by parent-based samplers.
-        activity.Stop();
-
-        // When the command completes, Activity.Current is this activity's parent: null, an unrelated
-        // activity, or the activity of an outer EF command. Remember the command so the completion
-        // callbacks neither report a missing activity nor stop or fail that parent.
-        if (command != null)
+        if (!this.commandFetcher.TryFetch(payload, out var command)
+            || !ActiveCommands.TryGetValue(command, out var activities)
+            || !this.commandIdFetcher.TryFetch(payload, out var commandId))
         {
-            this.IgnoreCommand(command);
+            return;
+        }
+
+        // DiagnosticSource calls subscribers in the same order at start and completion. Unwind
+        // all spans for this command in reverse order so a later span never reattaches a stopped one.
+        for (var pending = activities.Take(commandId); pending != null; pending = pending.Previous)
+        {
+            try
+            {
+                this.CompleteActivity(pending.Activity, name, payload);
+            }
+            catch (Exception ex)
+            {
+                EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, name, ex);
+            }
         }
     }
 
-    private void IgnoreCommand(object command)
-        => _ = this.ignoredCommands.GetValue(command, static _ => IgnoredCommandMarker);
+    private void CompleteActivity(Activity activity, string name, object? payload)
+    {
+        try
+        {
+            if (name == EntityFrameworkCoreCommandError && activity.IsAllDataRequested)
+            {
+                if (this.exceptionFetcher.TryFetch(payload, out var exception))
+                {
+                    activity.SetStatus(ActivityStatusCode.Error);
+                    activity.SetTag(SemanticConventions.AttributeErrorType, exception.GetType().FullName);
+                }
+                else
+                {
+                    EntityFrameworkInstrumentationEventSource.Log.NullPayload(nameof(EntityFrameworkDiagnosticListener), name);
+                }
+            }
+        }
+        finally
+        {
+            StopCommandActivity(activity);
+        }
+    }
 
-    // Keep markers through CommandExecuting and remove them when the command completes.
-    private bool IsCommandIgnored(object? payload, bool remove = false)
-        => this.commandFetcher.Fetch(payload) is { } command
-        && this.ignoredCommands.TryGetValue(command, out _)
-        && (!remove || this.ignoredCommands.Remove(command));
+    private bool TryEnrichCommandActivity(
+        Activity activity,
+        DbCommand command,
+        DbConnection? connection,
+        string? database,
+        object? payload)
+    {
+        string? providerName = null;
+        if (this.dbContextFetcher.TryFetch(payload, out var dbContext))
+        {
+            var dbContextDatabase = this.dbContextDatabaseFetcher.Fetch(dbContext);
+            providerName = this.providerNameFetcher.Fetch(dbContextDatabase);
+        }
+
+        var providerOrCommandName = dbContext == null ? command.GetType().FullName : providerName;
+        this.AddDbSystemNameTag(activity, providerOrCommandName);
+
+        // Embedded databases such as SQLite use DataSource for a path, not a server address.
+        if (EntityFrameworkProviderInfo.HasServerAddressDataSource(providerOrCommandName)
+            && connection?.DataSource is { Length: > 0 } dataSource)
+        {
+            var connectionDetails = SqlConnectionDetails.ParseFromDataSource(dataSource);
+            var serverAddress = connectionDetails.ServerHostName ?? connectionDetails.ServerIpAddress;
+            if (!string.IsNullOrEmpty(serverAddress))
+            {
+                this.AddTag(activity, ("peer.service", SemanticConventions.AttributeServerAddress), serverAddress);
+                if (this.options.EmitNewAttributes && connectionDetails.BoxedPort is { } port)
+                {
+                    activity.AddTag(SemanticConventions.AttributeServerPort, port);
+                }
+            }
+        }
+
+        this.AddTag(activity, (SemanticConventions.AttributeDbName, SemanticConventions.AttributeDbNamespace), database);
+
+        try
+        {
+            if (this.options.Filter?.Invoke(providerName, command) == false)
+            {
+                EntityFrameworkInstrumentationEventSource.Log.CommandIsFilteredOut(activity.OperationName);
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            EntityFrameworkInstrumentationEventSource.Log.CommandFilterException(ex);
+            return false;
+        }
+
+        if (this.options.EmitNewAttributes && this.options.SetDbQueryParameters)
+        {
+            SqlParameterProcessor.AddQueryParameters(activity, command);
+        }
+
+        switch (command.CommandType)
+        {
+            case CommandType.StoredProcedure:
+                DatabaseSemanticConventionHelper.ApplyConventionsForStoredProcedure(
+                    activity,
+                    command.CommandText,
+                    this.options.EmitOldAttributes,
+                    this.options.EmitNewAttributes);
+                break;
+            case CommandType.Text:
+                EntityFrameworkQueryTextProcessor.Apply(activity, command.CommandText, providerName, this.options.EmitOldAttributes, this.options.EmitNewAttributes);
+                break;
+        }
+
+        try
+        {
+            this.options.EnrichWithIDbCommand?.Invoke(activity, command);
+        }
+        catch (Exception ex)
+        {
+            EntityFrameworkInstrumentationEventSource.Log.EnrichmentException(nameof(EntityFrameworkCoreCommandExecuting), ex);
+        }
+
+        return true;
+    }
 
     private void AddTag(Activity activity, (string Old, string New) attributes, string? value)
         => this.AddTag(activity, attributes, (value, value));
@@ -378,5 +309,56 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         }
 
         this.AddTag(activity, (SemanticConventions.AttributeDbSystem, SemanticConventions.AttributeDbSystemName), values);
+    }
+
+    private readonly struct StopActivityCallback(Activity activity) : IAsyncStateMachine
+    {
+        public void MoveNext() => activity.Stop();
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
+    }
+
+    private sealed class CommandActivities
+    {
+        private readonly object gate = new();
+        private Guid id;
+        private PendingActivity? latest;
+
+        public void Add(Guid commandId, Activity activity)
+        {
+            lock (this.gate)
+            {
+                // A provider can reuse its command after a failed execution with no completion event.
+                if (this.id != commandId)
+                {
+                    this.id = commandId;
+                    this.latest = null;
+                }
+
+                this.latest = new PendingActivity(activity, this.latest);
+            }
+        }
+
+        public PendingActivity? Take(Guid commandId)
+        {
+            lock (this.gate)
+            {
+                if (this.id != commandId)
+                {
+                    return null;
+                }
+
+                var pending = this.latest;
+                this.latest = null;
+                return pending;
+            }
+        }
+    }
+
+    private sealed class PendingActivity(Activity activity, PendingActivity? previous)
+    {
+        public Activity Activity { get; } = activity;
+
+        public PendingActivity? Previous { get; } = previous;
     }
 }
