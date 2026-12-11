@@ -56,7 +56,7 @@ public class ServerTracingInterceptor : Interceptor
                 rpcScope.RecordRequest(request);
                 var response = await continuation(request, context).ConfigureAwait(false);
                 rpcScope.RecordResponse(response);
-                rpcScope.Complete();
+                rpcScope.Complete(context.Status.StatusCode);
                 return response;
             }
             catch (Exception e)
@@ -91,7 +91,7 @@ public class ServerTracingInterceptor : Interceptor
 
                 var response = await continuation(requestStreamReaderProxy, context).ConfigureAwait(false);
                 rpcScope.RecordResponse(response);
-                rpcScope.Complete();
+                rpcScope.Complete(context.Status.StatusCode);
                 return response;
             }
             catch (Exception e)
@@ -128,7 +128,7 @@ public class ServerTracingInterceptor : Interceptor
                     rpcScope.RecordResponse);
 
                 await continuation(request, responseStreamProxy, context).ConfigureAwait(false);
-                rpcScope.Complete();
+                rpcScope.Complete(context.Status.StatusCode);
             }
             catch (Exception e)
             {
@@ -162,7 +162,7 @@ public class ServerTracingInterceptor : Interceptor
                     rpcScope.RecordResponse);
 
                 await continuation(requestStreamReaderProxy, responseStreamProxy, context).ConfigureAwait(false);
-                rpcScope.Complete();
+                rpcScope.Complete(context.Status.StatusCode);
             }
             catch (Exception e)
             {

@@ -150,6 +150,29 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         }
     }
 
+    [Theory]
+    [InlineData(FoobarService.UnaryMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.UnaryMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.ClientStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.ClientStreamingMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.ServerStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.ServerStreamingMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.DuplexStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.DuplexStreamingMethod, StatusCode.InvalidArgument)]
+    public async Task ServerHandlerRecordsAssignedStatusOnNormalReturn(string method, StatusCode status)
+    {
+        Func<Foobar.FoobarClient, Metadata?, Task> invoke = method switch
+        {
+            FoobarService.UnaryMethod => FoobarService.MakeUnaryAsyncRequest,
+            FoobarService.ClientStreamingMethod => FoobarService.MakeClientStreamingRequest,
+            FoobarService.ServerStreamingMethod => FoobarService.MakeServerStreamingRequest,
+            FoobarService.DuplexStreamingMethod => FoobarService.MakeDuplexStreamingRequest,
+            _ => throw new ArgumentOutOfRangeException(nameof(method)),
+        };
+
+        await TestHandlerFailure(invoke, method, statusCode: status, returnWithStatus: true);
+    }
+
     /// <summary>
     /// Validates that baggage extracted from the request headers is only
     /// visible to the RPC it was sent with and does not overwrite the baggage
@@ -526,11 +549,15 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     /// <param name="clientRequestFunc">The specific client request function.</param>
     /// <param name="expectedMethodName">The expected gRPC method name.</param>
     /// <param name="additionalMetadata">The additional metadata, if any.</param>
+    /// <param name="statusCode">The failure status code sent by the server.</param>
+    /// <param name="returnWithStatus">Whether the handler returns normally with the failure status.</param>
     /// <returns>A Task.</returns>
     private static async Task TestHandlerFailure(
         Func<Foobar.FoobarClient, Metadata?, Task> clientRequestFunc,
         string expectedMethodName,
-        Metadata? additionalMetadata = null)
+        Metadata? additionalMetadata = null,
+        StatusCode statusCode = StatusCode.ResourceExhausted,
+        bool returnWithStatus = false)
     {
         // starts the server with the server interceptor
         var testTags = new TestActivityTags();
@@ -538,27 +565,37 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         using var server = FoobarService.Start(new ServerTracingInterceptor(interceptorOptions));
 
         using var activityListener = new InterceptorActivityListener(testTags);
-        var client = FoobarService.ConstructRpcClient(
-            server.Target,
-            additionalMetadata:
-            [
-                new Metadata.Entry("traceparent", FoobarService.DefaultTraceparentWithSampling),
-                new Metadata.Entry(FoobarService.RequestHeaderFailWithStatusCode, StatusCode.ResourceExhausted.ToString()),
-                new Metadata.Entry(FoobarService.RequestHeaderErrorDescription, "fubar"),
-            ]);
+        var metadata = new Metadata
+        {
+            { "traceparent", FoobarService.DefaultTraceparentWithSampling },
+            { FoobarService.RequestHeaderFailWithStatusCode, statusCode.ToString() },
+            { FoobarService.RequestHeaderErrorDescription, "fubar" },
+        };
+        if (returnWithStatus)
+        {
+            metadata.Add(FoobarService.RequestHeaderReturnWithStatusCode, "true");
+        }
 
-        await Assert.ThrowsAsync<RpcException>(async () => await clientRequestFunc(client, additionalMetadata).ConfigureAwait(false));
+        var client = FoobarService.ConstructRpcClient(server.Target, additionalMetadata: metadata);
+        var exception = await Assert.ThrowsAsync<RpcException>(
+            async () => await clientRequestFunc(client, additionalMetadata).ConfigureAwait(false));
+        Assert.Equal(statusCode, exception.StatusCode);
 
         var activity = activityListener.Activity;
 
         GrpcCoreClientInterceptorTests.ValidateCommonActivityTags(
             activity,
             expectedMethodName,
-            StatusCode.ResourceExhausted,
+            statusCode,
             interceptorOptions.RecordMessageEvents,
-            interceptorOptions.RecordException);
+            recordedExceptions: !returnWithStatus);
 
         Assert.NotNull(activity);
+        if (returnWithStatus)
+        {
+            Assert.Empty(activity.Events);
+        }
+
         Assert.Equal(FoobarService.DefaultParentFromTraceparentHeader.SpanId, activity.ParentSpanId);
     }
 

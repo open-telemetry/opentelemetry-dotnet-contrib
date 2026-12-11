@@ -144,17 +144,21 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     }
 
     /// <summary>
-    /// Completes the RPC.
+    /// Completes a successful RPC.
     /// </summary>
     public void Complete()
-    {
-        if (this.activity == null)
-        {
-            return;
-        }
+        => this.Complete(StatusCode.OK);
 
-        // The overall Span status should remain unset however the grpc status code attribute is required
-        this.StopActivity((int)StatusCode.OK);
+    /// <summary>
+    /// Completes the RPC with the assigned gRPC status.
+    /// </summary>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    public void Complete(StatusCode statusCode)
+    {
+        if (this.activity != null)
+        {
+            this.StopActivity((int)statusCode);
+        }
     }
 
     /// <summary>

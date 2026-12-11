@@ -61,6 +61,8 @@ Released 2026-Dec-18
 * Preserved outbound trace context and baggage when an active parent exists and
   the OpenTelemetry SDK drops the client span.
 
+* Recorded the status assigned by server handlers that return normally.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11
