@@ -1,8 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Web;
 using System.Web.Routing;
@@ -14,45 +12,21 @@ namespace OpenTelemetry.Instrumentation.AspNet.Implementation;
 /// </summary>
 internal sealed class HttpRequestRouteHelper
 {
-    /// <summary>
-    /// The maximum number of distinct templates with <c>{controller}</c> and/or <c>{action}</c>
-    /// replaced by a route value that are remembered. It is deliberately below the default
-    /// per-metric cardinality limit of the OpenTelemetry SDK, although the number of series is
-    /// also multiplied by the request method, status code and so on.
-    /// </summary>
-    internal const int MaxResolvedTemplates = 512;
-
     private readonly PropertyFetcher<object> routeFetcher = new("Route");
     private readonly PropertyFetcher<string> routeTemplateFetcher = new("RouteTemplate");
-
-    // Templates that had their {controller}/{action} tokens replaced, and that were seen on a request that was
-    // actually served. The key is compared ignoring case because MVC and WebAPI resolve controller and action
-    // names that way, so the first spelling seen is the one that is reported for all of them.
-    private readonly ConcurrentDictionary<string, string> resolvedTemplates = new(StringComparer.OrdinalIgnoreCase);
-
-    // Serializes the additions to resolvedTemplates so that the limit is exact. Lookups do not take the lock.
-    private readonly object resolvedTemplatesLock = new();
-    private int resolvedTemplatesCount;
 
     /// <summary>
     /// Extracts the route template from the <see cref="HttpRequest"/>.
     /// </summary>
     /// <remarks>
-    /// The <c>controller</c> and <c>action</c> route values of a conventional route are taken from the
-    /// URL by System.Web routing before it is known whether such a controller or action exists, so they
-    /// are controlled by the client and cannot be used as they are for <c>http.route</c>, which must be
-    /// low-cardinality. They are only substituted into the template once the same template has been
-    /// seen on a request that completed successfully (which proves the names resolve to something that
-    /// exists); until then, and for requests that do not resolve to anything (for example a 404), the
-    /// <c>{controller}</c> and <c>{action}</c> tokens are left in place.
+    /// The <c>controller</c> and <c>action</c> route values of a conventional route can come
+    /// from the URL before a controller or action has been selected. Only substitute a
+    /// framework-verified name or a configured default that matches the bound route value.
     /// </remarks>
     /// <param name="request">The <see cref="HttpRequest"/> being processed.</param>
-    /// <param name="isSuccessful">
-    /// Whether the request completed successfully (a status code below 400 and no unhandled error).
-    /// Only the route values of such requests are trusted to be names of an existing controller and action.
-    /// </param>
+    /// <param name="context">The context that can contain the framework's action selection.</param>
     /// <returns>The route template or <see langword="null"/>.</returns>
-    internal string? GetRouteTemplate(HttpRequestBase request, bool isSuccessful)
+    internal string? GetRouteTemplate(HttpRequestBase request, HttpContextBase? context = null)
     {
         var routeData = request.RequestContext?.RouteData;
         if (routeData == null)
@@ -67,60 +41,43 @@ internal sealed class HttpRequestRouteHelper
 
             if (msSubRoutes is Array { Length: >= 1 } attributeRouting)
             {
-                // There could be more than one subroute, each with a different method.
-                // But the template is the same across them, so we simply take the template
-                // from the first route.
-                var subRouteData = attributeRouting.GetValue(0);
+                // The selected action is not available here. Only use the route if every
+                // candidate has the same template, regardless of its HTTP method.
+                for (var index = 0; index < attributeRouting.Length; index++)
+                {
+                    var subRouteData = attributeRouting.GetValue(index);
+                    _ = this.routeFetcher.TryFetch(subRouteData, out var route);
+                    if (!this.routeTemplateFetcher.TryFetch(route, out var candidate) || candidate == null)
+                    {
+                        return null;
+                    }
 
-                _ = this.routeFetcher.TryFetch(subRouteData, out var route);
-                _ = this.routeTemplateFetcher.TryFetch(route, out template);
+                    if (index > 0 && !string.Equals(template, candidate, StringComparison.Ordinal))
+                    {
+                        return null;
+                    }
+
+                    template = candidate;
+                }
             }
         }
         else if (routeData.Route is Route route)
         {
             // MVC + WebAPI traditional routing & MVC attribute routing flow here.
-            template = this.PrepareRouteTemplate(route, routeData, isSuccessful);
+            template = BuildRouteTemplate(route, routeData, VerifiedRouteCapture.GetSelection(context, routeData));
         }
 
         return template;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool CompareStringToSubstring(string example, string target, int start, int end)
+    private static string BuildRouteTemplate(Route route, RouteData routeData, VerifiedRouteCapture.Selection? selection)
     {
-        if (end - start - 1 != example.Length)
-        {
-            return false;
-        }
-
-        for (var i = 0; i < example.Length; i++)
-        {
-            if (target[start + 1 + i] != example[i])
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static string BuildRouteTemplate(Route route, RouteData routeData, bool substituteRouteValues, out bool substituted)
-    {
-        const string controllerToken = "controller";
-        const string actionToken = "action";
-
-        substituted = false;
-
         var template = route.Url;
         if (string.IsNullOrEmpty(template))
         {
             return template;
         }
 
-        var controller = routeData.Values[controllerToken] as string;
-        var action = routeData.Values[actionToken] as string;
-        var hasController = substituteRouteValues && !string.IsNullOrWhiteSpace(controller);
-        var hasAction = substituteRouteValues && !string.IsNullOrWhiteSpace(action);
         var sb = new StringBuilder(template.Length);
 
         var i = 0;
@@ -131,30 +88,21 @@ internal sealed class HttpRequestRouteHelper
                 var end = template.IndexOf('}', i + 1);
                 if (end != -1)
                 {
-                    if (hasController && CompareStringToSubstring(controllerToken, template, i, end))
+                    var defaults = route.Defaults;
+                    var values = routeData.Values;
+                    var token = template.Substring(i + 1, end - i - 1);
+
+                    if (defaults != null && defaults.ContainsKey(token) && !values.ContainsKey(token))
                     {
-                        sb.Append(controller);
-                        substituted = true;
+                        // Ignore defaults with no values.
                     }
-                    else if (hasAction && CompareStringToSubstring(actionToken, template, i, end))
+                    else if (GetTrustedName(token, defaults, values, selection) is { } name)
                     {
-                        sb.Append(action);
-                        substituted = true;
+                        sb.Append(name);
                     }
                     else
                     {
-                        var defaults = route.Defaults;
-                        var values = routeData.Values;
-                        var token = template.Substring(i + 1, end - i - 1);
-
-                        if (defaults != null && defaults.ContainsKey(token) && !values.ContainsKey(token))
-                        {
-                            // Ignore defaults with no values.
-                        }
-                        else
-                        {
-                            sb.Append('{').Append(token).Append('}');
-                        }
+                        sb.Append('{').Append(token).Append('}');
                     }
 
                     i = end + 1;
@@ -176,40 +124,33 @@ internal sealed class HttpRequestRouteHelper
         return sb.ToString(0, len);
     }
 
-    private string PrepareRouteTemplate(Route route, RouteData routeData, bool isSuccessful)
+    private static string? GetTrustedName(
+        string token,
+        RouteValueDictionary? defaults,
+        RouteValueDictionary values,
+        VerifiedRouteCapture.Selection? selection)
     {
-        var template = BuildRouteTemplate(route, routeData, substituteRouteValues: true, out var substituted);
-        if (!substituted)
+        var isController = string.Equals(token, "controller", StringComparison.OrdinalIgnoreCase);
+        if (!isController && !string.Equals(token, "action", StringComparison.OrdinalIgnoreCase))
         {
-            return template;
+            return null;
         }
 
-        if (this.resolvedTemplates.TryGetValue(template, out var resolved))
+        var boundName = values[token] as string;
+        var configuredName = defaults?[token] as string;
+        if (!string.IsNullOrWhiteSpace(configuredName) &&
+            string.Equals(configuredName, boundName, StringComparison.OrdinalIgnoreCase))
         {
-            return resolved;
+            return configuredName;
         }
 
-        if (isSuccessful && Volatile.Read(ref this.resolvedTemplatesCount) < MaxResolvedTemplates)
+        var verifiedName = isController ? selection?.Controller : selection?.Action;
+        if (!string.IsNullOrWhiteSpace(verifiedName) &&
+            string.Equals(verifiedName, boundName, StringComparison.OrdinalIgnoreCase))
         {
-            lock (this.resolvedTemplatesLock)
-            {
-                // Check again as the template could have been added, or the limit reached, while waiting for the lock.
-                if (this.resolvedTemplates.TryGetValue(template, out resolved))
-                {
-                    return resolved;
-                }
-
-                var count = this.resolvedTemplatesCount;
-                if (count < MaxResolvedTemplates)
-                {
-                    this.resolvedTemplates[template] = template;
-                    Volatile.Write(ref this.resolvedTemplatesCount, count + 1);
-                    return template;
-                }
-            }
+            return verifiedName;
         }
 
-        // The names have not been proven to exist, so they must not be used. Report the template itself.
-        return BuildRouteTemplate(route, routeData, substituteRouteValues: false, out _);
+        return null;
     }
 }

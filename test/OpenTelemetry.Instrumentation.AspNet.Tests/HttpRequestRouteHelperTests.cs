@@ -24,10 +24,7 @@ public class HttpRequestRouteHelperTests
         };
 
         var routeHelper = new HttpRequestRouteHelper();
-
-        var template = routeHelper.GetRouteTemplate(new HttpRequestWrapper(request), isSuccessful: true);
-
-        Assert.Equal("custom/{value}", template);
+        Assert.Equal("custom/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
     }
 
     [Fact]
@@ -45,164 +42,141 @@ public class HttpRequestRouteHelperTests
         };
 
         var routeHelper = new HttpRequestRouteHelper();
-
-        var template = routeHelper.GetRouteTemplate(new HttpRequestWrapper(request), isSuccessful: true);
-
-        Assert.Equal("custom/{controller}/{action}/{value}", template);
+        Assert.Equal("custom/{controller}/{action}/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
     }
 
     [Fact]
-    public void GetRouteTemplate_DoesNotUseRouteValuesOfRequestsThatWereNotServed()
+    public void GetRouteTemplate_DoesNotTrustControllerAndActionRouteValues()
     {
         var routeHelper = new HttpRequestRouteHelper();
 
-        // The controller and action route values are taken from the URL before it is known whether they exist.
+        // A handler can complete a request before a controller or action is selected.
+        Assert.Equal(
+            "{controller}/{action}/{id}",
+            routeHelper.GetRouteTemplate(CreateConventionalRequest("Unverified", "Action", "1")));
+        Assert.Equal(
+            "{controller}/{action}/{id}",
+            routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", "2")));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_UsesConfiguredControllerAndActionDefaults()
+    {
+        var routeHelper = new HttpRequestRouteHelper();
+
+        Assert.Equal(
+            "Home/Index/{id}",
+            routeHelper.GetRouteTemplate(CreateConventionalRequest("home", "INDEX", "1")));
+
+        // A value that differs from the configured default is still unverified.
+        Assert.Equal(
+            "Home/{action}/{id}",
+            routeHelper.GetRouteTemplate(CreateConventionalRequest("Home", "Unknown", "1")));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_UsesSelectionOnlyForTheOriginalRouteAndBoundValues()
+    {
+        const string Template = "{controller}/{action}/{id}";
+        var context = new HttpContextWrapper(RouteTestHelper.BuildHttpContext("http://localhost/orders/DETAILS/1", 1, Template, "GET"));
+        var routeHelper = new HttpRequestRouteHelper();
+        var request = context.Request;
+        var routeData = request.RequestContext.RouteData;
+        VerifiedRouteCapture.Enable(context);
+
+        VerifiedRouteCapture.Record(context, routeData, "Orders", "Details");
+        Assert.Equal("Orders/Details/{id}", routeHelper.GetRouteTemplate(request, context));
+
+        routeData.Values["action"] = "Unhandled";
+        Assert.Equal("Orders/{action}/{id}", routeHelper.GetRouteTemplate(request, context));
+
+        var unrelatedContext = new HttpContextWrapper(RouteTestHelper.BuildHttpContext("http://localhost/orders/DETAILS/1", 1, Template, "GET"));
+        Assert.Equal(Template, routeHelper.GetRouteTemplate(unrelatedContext.Request, unrelatedContext));
+
+        // A transfer can replace the route within the same System.Web request.
+        request.RequestContext.RouteData = unrelatedContext.Request.RequestContext.RouteData;
+        Assert.Equal(Template, routeHelper.GetRouteTemplate(request, context));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_DoesNotSubstituteEmptyDefaults()
+    {
+        const string Template = "Products/{action}";
+        var route = new Route(Template, new RouteValueDictionary { ["action"] = string.Empty }, routeHandler: null);
+        var routeData = new RouteData { Route = route };
+        routeData.Values["action"] = string.Empty;
+
+        Assert.Equal(Template, new HttpRequestRouteHelper().GetRouteTemplate(CreateRequest(routeData)));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_OmitsAmbiguousWebApiAttributeSubroutes()
+    {
+        var routeHelper = new HttpRequestRouteHelper();
+        var routeData = new RouteData();
+        routeData.Values["MS_SubRoutes"] = new[]
+        {
+            new { Route = new { RouteTemplate = "orders/{id}" } },
+            new { Route = new { RouteTemplate = "items/{id}" } },
+        };
+
+        Assert.Null(routeHelper.GetRouteTemplate(CreateRequest(routeData)));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_UsesSharedWebApiAttributeSubrouteTemplate()
+    {
+        var routeHelper = new HttpRequestRouteHelper();
+        var routeData = new RouteData();
+        routeData.Values["MS_SubRoutes"] = new[]
+        {
+            new { Route = new { RouteTemplate = "orders/{id}" } },
+            new { Route = new { RouteTemplate = "orders/{id}" } },
+        };
+
+        Assert.Equal("orders/{id}", routeHelper.GetRouteTemplate(CreateRequest(routeData)));
+    }
+
+    [Fact]
+    public void GetRouteTemplate_UsesOneRouteForManyControllerAndActionValues()
+    {
+        var routeHelper = new HttpRequestRouteHelper();
         var templates = new HashSet<string?>();
+
         for (var i = 0; i < 2001; i++)
         {
-            templates.Add(routeHelper.GetRouteTemplate(CreateConventionalRequest($"x{i}", $"y{i}", id: null), isSuccessful: false));
+            templates.Add(routeHelper.GetRouteTemplate(CreateConventionalRequest($"c{i}", $"a{i}", "1")));
         }
 
-        Assert.Equal("{controller}/{action}", Assert.Single(templates));
+        Assert.Equal("{controller}/{action}/{id}", Assert.Single(templates));
     }
 
     [Fact]
-    public void GetRouteTemplate_DoesNotUseRouteValuesOfUnknownNamesWhenOtherNamesAreKnown()
+    public void GetRouteTemplate_OmitsUnusedDefaultParameters()
     {
         var routeHelper = new HttpRequestRouteHelper();
 
-        Assert.Equal("Home/Index/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Home", "Index", "1"), isSuccessful: true));
-
-        // A name that has not been served is not used, even though others have been, and neither is a partial match.
-        Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("x", "y", "1"), isSuccessful: false));
-        Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Home", "Missing", "1"), isSuccessful: false));
-        Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Missing", "Index", "1"), isSuccessful: false));
+        Assert.Equal(
+            "{controller}/{action}",
+            routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", id: null)));
     }
 
     [Fact]
-    public void GetRouteTemplate_UsesRouteValuesOnceTheyHaveBeenServed()
+    public void GetRouteTemplate_NormalizesTrailingSlashes()
     {
-        var routeHelper = new HttpRequestRouteHelper();
-
-        // Not served yet, so the template is reported.
-        Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", "1"), isSuccessful: false));
-
-        Assert.Equal("Orders/Details/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", "1"), isSuccessful: true));
-
-        // Once served, the name is used for every outcome and for every id.
-        Assert.Equal("Orders/Details/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", "2"), isSuccessful: true));
-        Assert.Equal("Orders/Details/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", "3"), isSuccessful: false));
-
-        // A different shape of the template (no id) is only used once it has been served as well.
-        Assert.Equal("{controller}/{action}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", id: null), isSuccessful: false));
-        Assert.Equal("Orders/Details", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", id: null), isSuccessful: true));
-        Assert.Equal("Orders/Details", routeHelper.GetRouteTemplate(CreateConventionalRequest("Orders", "Details", id: null), isSuccessful: false));
-    }
-
-    [Fact]
-    public void GetRouteTemplate_ReportsOneSpellingOfEachControllerAndAction()
-    {
-        var routeHelper = new HttpRequestRouteHelper();
-
-        Assert.Equal("Home/Index/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("Home", "Index", "1"), isSuccessful: true));
-
-        // MVC and WebAPI resolve the names ignoring case, so these requests succeed too.
-        var templates = new HashSet<string?>();
-        foreach (var (controller, action) in new[] { ("HOME", "INDEX"), ("HOME", "index"), ("home", "INDEX"), ("home", "index"), ("Home", "Index") })
-        {
-            templates.Add(routeHelper.GetRouteTemplate(CreateConventionalRequest(controller, action, "1"), isSuccessful: true));
-        }
-
-        Assert.Equal("Home/Index/{id}", Assert.Single(templates));
-    }
-
-    [Fact]
-    public void GetRouteTemplate_LimitsTheNumberOfRouteValuesThatAreUsed()
-    {
-        var routeHelper = new HttpRequestRouteHelper();
-
-        // Even if the request is reported as served for every name, the number of names that are used is bounded.
-        var templates = new HashSet<string?>();
-        for (var i = 0; i < HttpRequestRouteHelper.MaxResolvedTemplates * 2; i++)
-        {
-            templates.Add(routeHelper.GetRouteTemplate(CreateConventionalRequest($"x{i}", "Index", "1"), isSuccessful: true));
-        }
-
-        Assert.Equal(HttpRequestRouteHelper.MaxResolvedTemplates + 1, templates.Count);
-        Assert.Contains("{controller}/{action}/{id}", templates);
-
-        // The names that were used before the limit was reached continue to be used.
-        Assert.Equal("x0/Index/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("x0", "Index", "1"), isSuccessful: false));
-        Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(CreateConventionalRequest("late", "Index", "1"), isSuccessful: true));
-    }
-
-    [Fact]
-    public async Task GetRouteTemplate_LimitsTheNumberOfRouteValuesThatAreUsedWhenRequestsAreConcurrent()
-    {
-        const int Threads = 16;
-        const int RequestsPerThread = HttpRequestRouteHelper.MaxResolvedTemplates;
-
-        for (var attempt = 0; attempt < 20; attempt++)
-        {
-            var routeHelper = new HttpRequestRouteHelper();
-            var results = new string?[Threads * RequestsPerThread];
-
-            // Release all of the threads at once so that they race to add names while the limit is reached.
-            using var start = new ManualResetEventSlim(initialState: false);
-            var tasks = new Task[Threads];
-            for (var t = 0; t < Threads; t++)
-            {
-                var thread = t;
-                tasks[t] = Task.Factory.StartNew(
-                    () =>
-                    {
-                        start.Wait();
-                        for (var i = 0; i < RequestsPerThread; i++)
-                        {
-                            var index = (thread * RequestsPerThread) + i;
-                            results[index] = routeHelper.GetRouteTemplate(CreateConventionalRequest($"c{index}", "Index", "1"), isSuccessful: true);
-                        }
-                    },
-                    TestContext.Current.CancellationToken,
-                    TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default);
-            }
-
-            start.Set();
-            await Task.WhenAll(tasks);
-
-            var used = results.Where(r => r is not "{controller}/{action}/{id}").ToList();
-
-            Assert.Equal(HttpRequestRouteHelper.MaxResolvedTemplates, used.Count);
-            Assert.Equal(HttpRequestRouteHelper.MaxResolvedTemplates, used.Distinct().Count());
-
-            // Every name that was used is remembered, and no others.
-            var remembered = Enumerable.Range(0, results.Length)
-                .Count(i => routeHelper.GetRouteTemplate(CreateConventionalRequest($"c{i}", "Index", "1"), isSuccessful: false) is not "{controller}/{action}/{id}");
-
-            Assert.Equal(HttpRequestRouteHelper.MaxResolvedTemplates, remembered);
-        }
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void GetRouteTemplate_DoesNotDependOnTheOutcomeForTemplatesWithoutControllerOrAction(bool isSuccessful)
-    {
-        var routeHelper = new HttpRequestRouteHelper();
-
         var request = new HttpRequest(string.Empty, "http://localhost/custom/value", string.Empty)
         {
             RequestContext = new RequestContext
             {
                 RouteData = new RouteData
                 {
-                    Route = new Route("custom/{value}", routeHandler: null),
+                    Route = new Route("custom/{value}/", routeHandler: null),
                 },
             },
         };
 
-        Assert.Equal("custom/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request), isSuccessful));
+        var routeHelper = new HttpRequestRouteHelper();
+        Assert.Equal("custom/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
     }
 
     private static HttpRequestWrapper CreateConventionalRequest(string controller, string action, string? id)
@@ -227,6 +201,16 @@ public class HttpRequestRouteHelperTests
         }
 
         var request = new HttpRequest(string.Empty, $"http://localhost/{controller}/{action}/{id}", string.Empty)
+        {
+            RequestContext = new RequestContext { RouteData = routeData },
+        };
+
+        return new HttpRequestWrapper(request);
+    }
+
+    private static HttpRequestWrapper CreateRequest(RouteData routeData)
+    {
+        var request = new HttpRequest(string.Empty, "http://localhost/orders/1", string.Empty)
         {
             RequestContext = new RequestContext { RouteData = routeData },
         };
