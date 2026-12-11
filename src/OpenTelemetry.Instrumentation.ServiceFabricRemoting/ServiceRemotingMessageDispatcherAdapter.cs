@@ -15,6 +15,8 @@ namespace OpenTelemetry.Instrumentation.ServiceFabricRemoting;
 /// </summary>
 public sealed class ServiceRemotingMessageDispatcherAdapter : IServiceRemotingMessageHandler, IDisposable
 {
+    internal const int MaxMethodNameLength = 256;
+
     private static readonly TextMapPropagator Propagator = Propagators.DefaultTextMapPropagator;
 
     private readonly IServiceRemotingMessageHandler innerDispatcher;
@@ -73,7 +75,9 @@ public sealed class ServiceRemotingMessageDispatcherAdapter : IServiceRemotingMe
             var parentContext = Propagator.Extract(default, requestMessageHeader, ServiceFabricRemotingUtils.ExtractTraceContextFromRequestMessageHeader);
             Baggage.Current = parentContext.Baggage;
 
-            var activityName = requestMessageHeader?.MethodName ?? ServiceFabricRemotingActivitySource.IncomingRequestActivityName;
+            var activityName = requestMessageHeader?.MethodName is { Length: <= MaxMethodNameLength } methodName
+                ? methodName
+                : ServiceFabricRemotingActivitySource.IncomingRequestActivityName;
 
             using (var activity = ServiceFabricRemotingActivitySource.ActivitySource.StartActivity(activityName, ActivityKind.Server, parentContext.ActivityContext))
             {

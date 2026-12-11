@@ -230,10 +230,7 @@ public class GenevaLogExporterTests
 
                         var exported = Assert.Single(exportedData);
 
-                        fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                            exported,
-                            MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                            TestContext.Current.CancellationToken);
+                        fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
                         actualTableName = (fluentdData as object[])[0] as string;
                         Assert.Equal(mapping.Value, actualTableName);
@@ -251,10 +248,7 @@ public class GenevaLogExporterTests
 
                 var data = Assert.Single(exportedData);
 
-                fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                    data,
-                    MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                    TestContext.Current.CancellationToken);
+                fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
                 actualTableName = (fluentdData as object[])[0] as string;
                 Assert.Equal(defaultLogTable, actualTableName);
@@ -356,10 +350,7 @@ public class GenevaLogExporterTests
 
                     var exported = Assert.Single(exportedData);
 
-                    fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                        exported,
-                        MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                        TestContext.Current.CancellationToken);
+                    fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
                     actualTableName = (fluentdData as object[])[0] as string;
                     userInitializedCategoryToTableNameMappings.TryGetValue(mapping.Key, out var expectedTableNme);
@@ -377,10 +368,7 @@ public class GenevaLogExporterTests
 
                 var exported = Assert.Single(exportedData);
 
-                fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                    exported,
-                    MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                    TestContext.Current.CancellationToken);
+                fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
                 actualTableName = (fluentdData as object[])[0] as string;
                 var expectedTableName = string.Empty;
@@ -465,10 +453,7 @@ public class GenevaLogExporterTests
             var logRecord = Assert.Single(exportedLogs);
             var exported = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exported,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
@@ -596,10 +581,7 @@ public class GenevaLogExporterTests
             var logRecord = Assert.Single(exportedLogs);
             var exported = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exported,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
 
@@ -620,10 +602,7 @@ public class GenevaLogExporterTests
             logRecord = Assert.Single(exportedLogs);
             exported = Assert.Single(exportedData);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exported,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
 
@@ -644,10 +623,7 @@ public class GenevaLogExporterTests
             logRecord = Assert.Single(exportedLogs);
             exported = Assert.Single(exportedData);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exported,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
 
@@ -671,10 +647,7 @@ public class GenevaLogExporterTests
             logRecord = Assert.Single(exportedLogs);
             exported = Assert.Single(exportedData);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exported,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exported.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
         }
@@ -809,10 +782,7 @@ public class GenevaLogExporterTests
             {
                 var serializedLog = exporter.SerializeLogRecord(logRecord);
 
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                    serializedLog,
-                    MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                    TestContext.Current.CancellationToken);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(serializedLog.AsSpan());
 
                 this.AssertFluentdForwardModeForLogRecord(exporterOptions, resource, fluentdData, logRecord);
             }
@@ -902,10 +872,7 @@ public class GenevaLogExporterTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             Assert.Equal("cloud.role from prepopulated", GetField(fluentdData, "env_cloud_role"));
         }
@@ -960,10 +927,7 @@ public class GenevaLogExporterTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             Assert.Equal("cloud.role from resource", GetField(fluentdData, "env_cloud_role"));
         }
@@ -1031,10 +995,7 @@ public class GenevaLogExporterTests
             // the number of bytes received over the socket should match the number of bytes of data exported
             Assert.Equal(data.Count, receivedDataSize);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
 
@@ -1059,10 +1020,7 @@ public class GenevaLogExporterTests
             // the number of bytes received over the socket should match the number of bytes of data exported
             Assert.Equal(data.Count, receivedDataSize);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             this.AssertFluentdForwardModeForLogRecord(exporterOptions, resourceBuilder.Build(), fluentdData, logRecord);
         }
@@ -1129,10 +1087,7 @@ public class GenevaLogExporterTests
             // VALIDATE
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var exceptionType = GetField(fluentdData, "env_ex_type");
             var exceptionMessage = GetField(fluentdData, "env_ex_msg");
@@ -1219,10 +1174,7 @@ public class GenevaLogExporterTests
             // VALIDATE
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var eventName = GetField(fluentdData, "env_name");
 
@@ -1244,10 +1196,7 @@ public class GenevaLogExporterTests
 
             data = Assert.Single(exportedData);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             eventName = GetField(fluentdData, "env_name");
 
@@ -1268,10 +1217,7 @@ public class GenevaLogExporterTests
 
             data = Assert.Single(exportedData);
 
-            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             eventName = GetField(fluentdData, "env_name");
             Assert.Equal(hasTableNameMapping ? "CustomTableName" : "Log", eventName);
@@ -1362,10 +1308,7 @@ public class GenevaLogExporterTests
             // VALIDATE
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
@@ -1463,10 +1406,7 @@ public class GenevaLogExporterTests
             // VALIDATE
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
             var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;
@@ -1671,10 +1611,7 @@ public class GenevaLogExporterTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
             var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;
@@ -1761,10 +1698,7 @@ public class GenevaLogExporterTests
                 logger.LogInformation("Hello from {Food} {Price}.", "artichoke", 3.99); // structured logging
             }
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exportedData[0],
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exportedData[0].AsSpan());
 
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
             var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;
@@ -1857,10 +1791,7 @@ public class GenevaLogExporterTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
             var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Data points whose line protocol record is longer than 65,535 bytes are now
+  dropped and reported through the `OpenTelemetry-Exporter-InfluxDB` event
+  source instead of causing the write request containing them to fail.
+  ([#6153](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6153))
+
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+  ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
 ## 1.0.0-alpha.18
 
 Released 2026-Nov-11

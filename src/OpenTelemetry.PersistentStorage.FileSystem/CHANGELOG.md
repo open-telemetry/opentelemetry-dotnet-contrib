@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+## 1.3.0
+
+Released 2026-Dec-07
+
+* Hardened `FileBlobProvider`.
+  * **Breaking:** When running on .NET on non-Windows platforms, a directory in
+    the path of the storage directory which is writable by its group or by
+    other users is no longer accepted even if it has the sticky bit set (such
+    as `/tmp`), and a directory or symbolic link whose owner cannot be
+    determined is no longer accepted. Use a directory which only the
+    application's user can write to, or disable the checks by using the
+    `FileBlobProvider(string path, bool checkPermissions)` constructor with
+    `checkPermissions` set to `false`.
+  * When running on .NET on non-Windows platforms, the storage directory and
+    any directory in its path that does not exist are now created accessible
+    to the current user only, instead of the missing parent directories being
+    created with the default permissions. This could also cause creating the
+    `FileBlobProvider` to fail when the umask of the process left them
+    writable by other users. Directories that already exist are not changed,
+    so those created by earlier versions need their permissions restricted
+    manually.
+  * When running on .NET on non-Windows platforms, the directories in the path
+    of the storage directory are now created one at a time, once the directory
+    above has passed the checks, instead of before the directory they are
+    created in is checked.
+  ([#6162](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6162))
+
+* The `net10.0` and `net11.0` assemblies on non-Windows platforms now verify
+  the storage directory before reading, leasing, writing or removing a blob.
+  Leasing or claiming a blob checks for an existing destination before
+  renaming and avoids the copy fallback on permission errors.
+  ([#6186](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6186))
+
+* On Linux, the `net10.0` and `net11.0` assemblies check whether the current
+  user can set a directory's last access time to its existing value when the
+  current user's UID can also be reported for another owner. The provider
+  verifies the containing directory before following a symbolic link, then
+  verifies the resolved path. A directory is rejected if the required
+  timestamp check fails, including on a read-only file system.
+  ([#6187](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6187))
+
 ## 1.2.0
 
 Released 2026-Nov-11

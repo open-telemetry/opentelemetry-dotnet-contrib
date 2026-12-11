@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Owin;
+using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Owin.Implementation;
 using OpenTelemetry.Internal;
@@ -17,6 +18,7 @@ namespace OpenTelemetry.Instrumentation.Owin;
 internal sealed class DiagnosticsMiddleware : OwinMiddleware
 {
     private const string ContextKey = "__OpenTelemetry.Context__";
+    private const string BaggageSlotName = "otel.baggage";
 
     private static readonly Func<IOwinRequest, string, IEnumerable<string>> OwinRequestHeaderValuesGetter =
         static (request, name) => request.Headers.GetValues(name);
@@ -98,6 +100,19 @@ internal sealed class DiagnosticsMiddleware : OwinMiddleware
         {
             owinContext.Environment[ContextKey] = activity;
 
+            if (textMapPropagator is not TraceContextPropagator)
+            {
+                // Setting Baggage.Current updates the baggage holder of the current execution
+                // context in place. A holder that already exists where the host was started is
+                // inherited by every request, so remove it to make the assignment below create
+                // a holder for this request only. This is done before anything below can throw
+                // so that RequestEnd only ever clears the holder of this request. Reading
+                // Baggage.Current first ensures that the baggage slot is registered.
+                _ = Baggage.Current;
+                RuntimeContext.SetValue(BaggageSlotName, null);
+                Baggage.Current = ctx.Baggage;
+            }
+
             var request = owinContext.Request;
 
             // Note: Display name is intentionally set to a low cardinality
@@ -144,11 +159,6 @@ internal sealed class DiagnosticsMiddleware : OwinMiddleware
                         OwinInstrumentationEventSource.Log.EnrichmentException(ex);
                     }
                 }
-            }
-
-            if (textMapPropagator is not TraceContextPropagator)
-            {
-                Baggage.Current = ctx.Baggage;
             }
         }
     }
