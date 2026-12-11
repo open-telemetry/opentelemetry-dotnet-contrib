@@ -11,6 +11,79 @@ namespace OpenTelemetry.Instrumentation.GrpcCore.Tests;
 
 public class GrpcCoreActivityLifetimeTests
 {
+#if NET
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterceptedStreamsForwardTheSelectedWriteOverload(bool serverWrites)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var writer = new CancellableStreamWriter();
+        var payload = new ThrowingPayload(null);
+
+        if (serverWrites)
+        {
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                AdditionalTags = testTags.Tags,
+                RecordMessageEvents = true,
+            });
+            await interceptor.ServerStreamingServerHandler(
+                payload,
+                writer,
+                new TestServerCallContext([]),
+                (_, stream, _) => CheckWrites(stream));
+        }
+        else
+        {
+            var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+            {
+                AdditionalTags = testTags.Tags,
+                RecordMessageEvents = true,
+            });
+            var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var call = interceptor.AsyncClientStreamingCall(
+                CreateContext(MethodType.ClientStreaming),
+                _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    writer,
+                    response.Task,
+                    Task.FromResult(new Metadata()),
+                    static () => Status.DefaultSuccess,
+                    static () => [],
+                    () => response.TrySetResult(payload)));
+
+            await CheckWrites(call.RequestStream);
+            response.SetResult(payload);
+            Assert.Same(payload, await call.ResponseAsync);
+        }
+
+        AssertTerminalStatus(listener, "OK");
+
+        async Task CheckWrites(IAsyncStreamWriter<ThrowingPayload> stream)
+        {
+            await stream.WriteAsync(payload);
+            Assert.Equal(1, writer.DefaultWrites);
+
+            await stream.WriteAsync(payload, CancellationToken.None);
+            Assert.Equal(1, writer.TokenWrites);
+            Assert.Equal(CancellationToken.None, writer.LastToken);
+
+            using var cancellation = new CancellationTokenSource();
+            var write = stream.WriteAsync(payload, cancellation.Token);
+            Assert.Equal(2, writer.TokenWrites);
+            Assert.Equal(cancellation.Token, writer.LastToken);
+            Assert.Same(payload, writer.LastMessage);
+            Assert.False(write.IsCompleted);
+
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+            Assert.Equal(1, writer.DefaultWrites);
+        }
+    }
+
+#endif
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -455,6 +528,40 @@ public class GrpcCoreActivityLifetimeTests
         Assert.True(listener.Activity.IsStopped);
         Assert.Equal(expected, listener.Activity.GetTagItem("rpc.status_code"));
     }
+
+#if NET
+    private sealed class CancellableStreamWriter : IClientStreamWriter<ThrowingPayload>, IServerStreamWriter<ThrowingPayload>
+    {
+        public WriteOptions? WriteOptions { get; set; }
+
+        public ThrowingPayload? LastMessage { get; private set; }
+
+        public CancellationToken LastToken { get; private set; }
+
+        public int DefaultWrites { get; private set; }
+
+        public int TokenWrites { get; private set; }
+
+        public Task WriteAsync(ThrowingPayload message)
+        {
+            this.DefaultWrites++;
+            return Task.CompletedTask;
+        }
+
+        public Task CompleteAsync() => Task.CompletedTask;
+
+        Task IAsyncStreamWriter<ThrowingPayload>.WriteAsync(ThrowingPayload message, CancellationToken cancellationToken)
+        {
+            this.LastMessage = message;
+            this.LastToken = cancellationToken;
+            this.TokenWrites++;
+            return cancellationToken.CanBeCanceled
+                ? Task.Delay(Timeout.Infinite, cancellationToken)
+                : Task.CompletedTask;
+        }
+    }
+
+#endif
 
     private sealed class TestResponseStreamReader(Func<Task<bool>> moveNext) : IAsyncStreamReader<ThrowingPayload>
     {

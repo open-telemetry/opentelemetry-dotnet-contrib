@@ -62,8 +62,35 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
         set => this.writer.WriteOptions = value;
     }
 
+#if NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc/>
+    public Task WriteAsync(T message) => this.WriteCoreAsync(message, cancellationToken: null);
+
+    /// <inheritdoc/>
+    public Task WriteAsync(T message, CancellationToken cancellationToken) => this.WriteCoreAsync(message, cancellationToken);
+
+#endif
+
+    /// <inheritdoc/>
+    public async Task CompleteAsync()
+    {
+        try
+        {
+            await this.writer.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            this.onTransportException?.Invoke(e);
+            throw;
+        }
+    }
+
+#if NETSTANDARD2_1_OR_GREATER
+    private async Task WriteCoreAsync(T message, CancellationToken? cancellationToken)
+#else
     /// <inheritdoc/>
     public async Task WriteAsync(T message)
+#endif
     {
         try
         {
@@ -77,21 +104,14 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
 
         try
         {
+#if NETSTANDARD2_1_OR_GREATER
+            var write = cancellationToken is { } token
+                ? this.writer.WriteAsync(message, token)
+                : this.writer.WriteAsync(message);
+            await write.ConfigureAwait(false);
+#else
             await this.writer.WriteAsync(message).ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            this.onTransportException?.Invoke(e);
-            throw;
-        }
-    }
-
-    /// <inheritdoc/>
-    public async Task CompleteAsync()
-    {
-        try
-        {
-            await this.writer.CompleteAsync().ConfigureAwait(false);
+#endif
         }
         catch (Exception e)
         {

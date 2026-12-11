@@ -75,6 +75,9 @@ Released 2026-Dec-18
 * Fixed client spans reporting a premature status when an asynchronous call
   is disposed or a streaming write fails before the final status is available.
 
+* Forwarded cancellable writes through client and server stream proxies on
+  runtimes that support the gRPC cancellation-token overload.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

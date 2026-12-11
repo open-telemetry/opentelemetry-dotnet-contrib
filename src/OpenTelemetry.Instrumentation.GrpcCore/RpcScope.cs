@@ -322,7 +322,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     // See https://github.com/grpc/grpc/blob/v1.76.0/doc/naming.md.
     private static void AddServerTagsFromTarget(List<KeyValuePair<string, object?>> tags, string target)
     {
-        var colon = target.IndexOf(':');
+        var colon = target.AsSpan().IndexOf(':');
         var scheme = colon > 0 ? target.Substring(0, colon) : null;
         var rest = target.Substring(colon + 1);
 
@@ -353,12 +353,12 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             case "ipv4":
             case "ipv6":
                 if (string.Equals(scheme, "ipv6", StringComparison.Ordinal) &&
-                    !rest.StartsWith("[", StringComparison.Ordinal))
+                    (rest.Length == 0 || rest[0] != '['))
                 {
                     rest = $"[{rest}]";
                 }
 
-                if (rest.IndexOf(',') < 0 && TryAddServerTags(tags, rest))
+                if (rest.AsSpan().IndexOf(',') < 0 && TryAddServerTags(tags, rest))
                 {
                     return;
                 }
