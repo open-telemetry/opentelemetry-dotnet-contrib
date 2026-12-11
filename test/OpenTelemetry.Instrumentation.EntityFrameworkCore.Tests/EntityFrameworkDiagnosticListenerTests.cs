@@ -7,6 +7,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
@@ -1006,6 +1007,59 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
             Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbQuerySummary);
             Assert.Equal("main", activity.DisplayName);
         }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ShouldSanitizeQueryTextWithoutDbContext(bool emitOldAttributes, bool emitNewAttributes)
+    {
+        var exported = new List<Activity>();
+        var filteredProviders = new List<string?>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                  .AddInMemoryExporter(exported)
+                  .AddEntityFrameworkCoreInstrumentation(options =>
+                  {
+                      options.EmitOldAttributes = emitOldAttributes;
+                      options.EmitNewAttributes = emitNewAttributes;
+                      options.Filter = (provider, _) =>
+                      {
+                          filteredProviders.Add(provider);
+                          return true;
+                      };
+                  })
+                  .Build())
+        {
+            using var context = new ItemsContext(this.contextOptions);
+            var command = context.GetService<IRawSqlCommandBuilder>()
+                .Build("select * from Items where Name = 'ItemOne'");
+            var parameters = new RelationalCommandParameterObject(
+                context.GetService<IRelationalConnection>(),
+                parameterValues: null,
+                readerColumns: null,
+                context: null,
+                context.GetService<IRelationalCommandDiagnosticsLogger>());
+
+            command.ExecuteNonQuery(parameters);
+        }
+
+        var activity = Assert.Single(exported);
+        const string Expected = "select * from Items where Name = ?";
+
+        if (emitOldAttributes)
+        {
+            Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        }
+
+        if (emitNewAttributes)
+        {
+            Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+            Assert.Equal("select Items", activity.GetTagValue(SemanticConventions.AttributeDbQuerySummary));
+        }
+
+        Assert.Null(Assert.Single(filteredProviders));
     }
 
     private static SqliteConnection CreateInMemoryDatabase()

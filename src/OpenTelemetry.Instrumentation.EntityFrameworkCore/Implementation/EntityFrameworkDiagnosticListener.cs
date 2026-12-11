@@ -159,13 +159,13 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         object? payload)
     {
         string? providerName = null;
-        if (this.dbContextFetcher.TryFetch(payload, out var dbContext))
+        if (this.dbContextFetcher.TryFetch(payload, out var dbContext) && dbContext != null)
         {
             var dbContextDatabase = this.dbContextDatabaseFetcher.Fetch(dbContext);
             providerName = this.providerNameFetcher.Fetch(dbContextDatabase);
         }
 
-        var providerOrCommandName = dbContext == null ? command.GetType().FullName : providerName;
+        var providerOrCommandName = providerName ?? command.GetType().FullName;
         this.AddDbSystemNameTag(activity, providerOrCommandName);
 
         // Embedded databases such as SQLite use DataSource for a path, not a server address.
@@ -215,7 +215,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                     this.options.EmitNewAttributes);
                 break;
             case CommandType.Text:
-                EntityFrameworkQueryTextProcessor.Apply(activity, command.CommandText, providerName, this.options.EmitOldAttributes, this.options.EmitNewAttributes);
+                EntityFrameworkQueryTextProcessor.Apply(activity, command.CommandText, providerOrCommandName, this.options.EmitOldAttributes, this.options.EmitNewAttributes);
                 break;
         }
 
