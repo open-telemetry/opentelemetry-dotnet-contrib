@@ -89,6 +89,8 @@ Released 2026-Dec-18
 
 * Preserved RPC outcomes when an activity completion observer throws.
 
+* Propagated trace context and baggage without a GrpcCore activity listener.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

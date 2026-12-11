@@ -43,7 +43,8 @@ services.AddOpenTelemetry().WithTracing(x =>
 ```
 
 Once configured, the OpenTelemetry SDK will listen for the activities created
-by the client and server interceptors.
+by the client and server interceptors. The propagator also carries trace
+context and baggage when the GrpcCore activity source has no listeners.
 
 Create a client interceptor. To get `server.address` for calls that have no
 host, set `ChannelTarget` to the target of the channel:

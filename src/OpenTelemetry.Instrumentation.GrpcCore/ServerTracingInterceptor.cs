@@ -230,6 +230,11 @@ public class ServerTracingInterceptor : Interceptor
 
             if (!nested)
             {
+                // Install an empty request holder before Activity.CurrentChanged can run
+                // application code. A new RPC must not propagate the worker's baggage.
+                RuntimeContext.SetValue(ServerBaggageContext.SlotName, null);
+                Baggage.Current = default;
+
                 // Native gRPC can dispatch under the execution context that initialized its
                 // completion threads. Only an incoming header can provide a parent for a new RPC.
                 if (ambient is not null)
@@ -239,11 +244,7 @@ public class ServerTracingInterceptor : Interceptor
 
                 parentContext = default;
 
-                // Even empty baggage needs an owned holder on SDKs that mutate it in place.
-                RuntimeContext.SetValue(ServerBaggageContext.SlotName, null);
-                Baggage.Current = default;
-
-                if (hasListeners && context.RequestHeaders is { } metadata)
+                if (context.RequestHeaders is { } metadata)
                 {
                     // Start extraction with an empty context so ambient values do not hide the headers.
                     var propagationContext = options.Propagator.Extract(default, metadata, MetadataGetter);
@@ -274,9 +275,13 @@ public class ServerTracingInterceptor : Interceptor
                     ActivityKind.Server,
                     parentContext,
                     tags: this.CreateActivityTags(options.AdditionalTags));
-
-                this.SetActivity(activity);
             }
+            else if (!nested && parentContext.IsValid())
+            {
+                activity = ServerPropagationActivity.Create(parentContext);
+            }
+
+            this.SetActivity(activity);
 
             if (!nested)
             {

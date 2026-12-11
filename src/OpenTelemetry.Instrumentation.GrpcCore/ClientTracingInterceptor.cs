@@ -366,24 +366,17 @@ public class ClientTracingInterceptor : Interceptor
             // A reentrant outbound call can run before the baggage transition callback.
             ServerBaggageContext.SynchronizeCurrent();
 
-            // Short-circuit if nobody is listening
-            if (!GrpcCoreInstrumentation.ActivitySource.HasListeners())
-            {
-                return;
-            }
-
-            // We want to start an activity but don't activate it.
-            // After calling StartActivity, Activity.Current will be the new Activity.
-            // This scope is created synchronously before the RPC invocation starts and so this new Activity will overwrite
-            // the callers current Activity which isn't what we want. We need to restore the original immediately after doing this.
-            // If this call happened after some kind of async context await then a restore wouldn't be necessary.
-            // gRPC Core just doesn't have the hooks to do this as far as I can tell.
+            // Starting a client activity makes it current during invocation. The outer
+            // handler restores the caller's activity at handoff.
             var parentContext = this.parentActivity?.Context ?? default;
-            var rpcActivity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
-                GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
-                ActivityKind.Client,
-                parentContext,
-                tags: this.CreateActivityTags(options.AdditionalTags, options.ChannelTarget));
+            var hasListeners = GrpcCoreInstrumentation.ActivitySource.HasListeners();
+            var rpcActivity = hasListeners
+                ? GrpcCoreInstrumentation.ActivitySource.CreateActivity(
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
+                    ActivityKind.Client,
+                    parentContext,
+                    tags: this.CreateActivityTags(options.AdditionalTags, options.ChannelTarget))
+                : null;
 
             var outgoingContext = parentContext;
             if (rpcActivity != null)
@@ -397,10 +390,15 @@ public class ClientTracingInterceptor : Interceptor
                 rpcActivity.Start();
                 outgoingContext = rpcActivity.Context;
             }
-            else if (!parentContext.IsValid() ||
-                !CanPropagateWithoutActivity(options.Propagator, this.Context.Options.Headers))
+            else
             {
-                return;
+                // A passive interceptor can forward either trace context or baggage.
+                // Keep the existing conservative fallback when listeners declined a span.
+                var canPropagate = parentContext.IsValid() || (!hasListeners && Baggage.Current != default);
+                if (!canPropagate || !CanPropagateWithoutActivity(options.Propagator, this.Context.Options.Headers))
+                {
+                    return;
+                }
             }
 
             var context = this.Context;
@@ -417,7 +415,9 @@ public class ClientTracingInterceptor : Interceptor
 
             // A custom propagator can inspect the complete carrier and reuse the setter across calls.
             // Keep explicit metadata intact if a dynamically selected key changed an original entry.
-            if (rpcActivity == null && originalHeaders is { Count: > 0 } && !PreservedOriginalHeaders(originalHeaders, metadata))
+            if (rpcActivity == null &&
+                (metadata.Count == (originalHeaders?.Count ?? 0) ||
+                 (originalHeaders is { Count: > 0 } && !PreservedOriginalHeaders(originalHeaders, metadata))))
             {
                 return;
             }
