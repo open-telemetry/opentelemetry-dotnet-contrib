@@ -68,12 +68,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal static bool IsHandledEvent(string eventName)
         => eventName == EntityFrameworkCoreCommandExecuting || IsCompletionEvent(eventName);
 
-    private static bool IsCompletionEvent(string eventName) => eventName is
-        EntityFrameworkCoreCommandExecuted or
-        EntityFrameworkCoreCommandCanceled or
-        EntityFrameworkCoreCommandError;
-
-    private static void StopCommandActivity(Activity activity)
+    internal static void StopCommandActivity(Activity activity)
     {
         if (!ReferenceEquals(Activity.Current, activity))
         {
@@ -102,6 +97,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
         }
     }
+
+    private static bool IsCompletionEvent(string eventName) => eventName is
+        EntityFrameworkCoreCommandExecuted or
+        EntityFrameworkCoreCommandCanceled or
+        EntityFrameworkCoreCommandError;
 
     private void StartCommandActivity(object? payload)
     {
@@ -420,7 +420,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
             finally
             {
-                if (!DeferredCommandActivity.TryDefer(activity, StopCommandActivity))
+                if (!DeferredCommandActivity.TryDefer(activity))
                 {
                     StopCommandActivity(activity);
                 }

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
@@ -10,13 +9,13 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 internal static class DeferredCommandActivity
 {
     private static readonly object Gate = new();
-    private static readonly ConditionalWeakTable<Activity, DeferredStop> Pending = new();
-    private static readonly LinkedList<DeferredStop> PendingOrder = [];
+    private static readonly ConditionalWeakTable<Activity, LinkedListNode<WeakReference<Activity>>> Pending = new();
+    private static readonly LinkedList<WeakReference<Activity>> PendingOrder = [];
 
-    private static DeferredStop? firstPending;
+    private static WeakReference<Activity>? firstPending;
     private static long nextPruneAt = 64;
 
-    public static bool TryDefer(Activity activity, Action<Activity> stop)
+    public static bool TryDefer(Activity activity)
     {
         var current = Activity.Current;
         if (activity.IsStopped || ReferenceEquals(current, activity))
@@ -41,9 +40,12 @@ internal static class DeferredCommandActivity
             lock (Gate)
             {
                 var wasEmpty = PendingOrder.Count == 0;
-                var pending = new DeferredStop(activity, child, stop);
-                pending.Node = PendingOrder.AddLast(pending);
-                Pending.Add(activity, pending);
+
+                // The runtime reports the exact immediate child as Previous when it restores
+                // the EF activity. That child already owns its Parent, so only weakly track it.
+                var node = new LinkedListNode<WeakReference<Activity>>(new(child));
+                Pending.Add(child, node);
+                PendingOrder.AddLast(node);
 
                 if (PendingOrder.Count >= nextPruneAt)
                 {
@@ -60,7 +62,7 @@ internal static class DeferredCommandActivity
 
             // A descendant can be stopped by another thread before the handler is registered.
             // If that stop never reaches this handler, finish the EF activity normally.
-            return !child.IsStopped || !TryRemove(activity, out _);
+            return !child.IsStopped || !TryRemove(child);
         }
 
         return false;
@@ -69,17 +71,15 @@ internal static class DeferredCommandActivity
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
     {
         if (args is { Current: { } activity, Previous: { IsStopped: true } child }
+            && ReferenceEquals(child.Parent, activity)
             && ReferenceEquals(Activity.Current, activity)
-            && Pending.TryGetValue(activity, out var pending)
-            && pending.Child.TryGetTarget(out var expectedChild)
-            && ReferenceEquals(child, expectedChild)
-            && TryRemove(activity, out var claimed))
+            && TryRemove(child))
         {
             // The runtime has already restored the EF activity as current. It can now
             // unwind its own previous ambient activity, even if that activity is stopped.
             try
             {
-                claimed.Stop(activity);
+                EntityFrameworkDiagnosticListener.StopCommandActivity(activity);
             }
             catch (Exception ex)
             {
@@ -89,7 +89,7 @@ internal static class DeferredCommandActivity
                     ex);
             }
         }
-        else if (Volatile.Read(ref firstPending) is { IsLive: false })
+        else if (Volatile.Read(ref firstPending) is { } first && !first.TryGetTarget(out _))
         {
             lock (Gate)
             {
@@ -98,17 +98,22 @@ internal static class DeferredCommandActivity
         }
     }
 
-    private static bool TryRemove(Activity activity, [NotNullWhen(true)] out DeferredStop? pending)
+    private static bool TryRemove(Activity child)
     {
+        if (!Pending.TryGetValue(child, out var node))
+        {
+            return false;
+        }
+
         lock (Gate)
         {
-            if (!Pending.TryGetValue(activity, out pending))
+            if (node.List == null)
             {
                 return false;
             }
 
-            _ = Pending.Remove(activity);
-            PendingOrder.Remove(pending.Node!);
+            _ = Pending.Remove(child);
+            PendingOrder.Remove(node);
             UpdateSubscription();
             return true;
         }
@@ -121,30 +126,20 @@ internal static class DeferredCommandActivity
         for (var node = PendingOrder.First; node != null;)
         {
             var next = node.Next;
-            if (!node.Value.IsLive)
+            if (!node.Value.TryGetTarget(out _))
             {
-                RemoveAbandoned(node);
+                PendingOrder.Remove(node);
             }
 
             node = next;
         }
     }
 
-    private static void RemoveAbandoned(LinkedListNode<DeferredStop> node)
-    {
-        if (node.Value.Parent.TryGetTarget(out var activity))
-        {
-            _ = Pending.Remove(activity);
-        }
-
-        PendingOrder.Remove(node);
-    }
-
     private static void UpdateSubscription()
     {
-        while (PendingOrder.First is { Value.IsLive: false } head)
+        while (PendingOrder.First is { } head && !head.Value.TryGetTarget(out _))
         {
-            RemoveAbandoned(head);
+            PendingOrder.RemoveFirst();
         }
 
         Volatile.Write(ref firstPending, PendingOrder.First?.Value);
@@ -157,18 +152,5 @@ internal static class DeferredCommandActivity
         {
             nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
         }
-    }
-
-    private sealed class DeferredStop(Activity parent, Activity child, Action<Activity> stop)
-    {
-        public WeakReference<Activity> Parent { get; } = new(parent);
-
-        public WeakReference<Activity> Child { get; } = new(child);
-
-        public LinkedListNode<DeferredStop>? Node { get; set; }
-
-        public Action<Activity> Stop { get; } = stop;
-
-        public bool IsLive => this.Parent.TryGetTarget(out _) && this.Child.TryGetTarget(out _);
     }
 }

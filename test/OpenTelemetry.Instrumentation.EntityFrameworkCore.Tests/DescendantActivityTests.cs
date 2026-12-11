@@ -13,11 +13,12 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 public class DescendantActivityTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(bool stoppedCaller, bool nestedChild)
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(bool stoppedCaller, bool nestedChild, bool twoProviders)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -34,6 +35,9 @@ public class DescendantActivityTests
             .AddEntityFrameworkCoreInstrumentation()
             .AddInMemoryExporter(activities)
             .Build();
+        using var secondProvider = twoProviders
+            ? Sdk.CreateTracerProviderBuilder().AddEntityFrameworkCoreInstrumentation().Build()
+            : null;
 
         using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
         caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
@@ -55,12 +59,19 @@ public class DescendantActivityTests
             },
             null);
 
-        Assert.Equal(3, activities.Count);
-        Assert.All(activities, activity =>
+        Assert.Equal(twoProviders ? 6 : 3, activities.Count);
+        Assert.All(activities, activity => Assert.True(activity.IsStopped));
+
+        var outerActivities = activities.Where(activity => ReferenceEquals(activity.Parent, caller)).ToArray();
+        Assert.Equal(3, outerActivities.Length);
+
+        if (twoProviders)
         {
-            Assert.True(activity.IsStopped);
-            Assert.Same(caller, activity.Parent);
-        });
+            foreach (var outer in outerActivities)
+            {
+                Assert.Single(activities, activity => ReferenceEquals(activity.Parent, outer));
+            }
+        }
     }
 
     private sealed class CommandActivityInterceptor(bool nestedChild) : DbCommandInterceptor
