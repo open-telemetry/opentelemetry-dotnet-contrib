@@ -58,6 +58,9 @@ Released 2026-Dec-18
 * Fixed ambient tracing context and baggage hiding the remote context sent with
   a server request.
 
+* Preserved outbound trace context and baggage when an active parent exists and
+  the OpenTelemetry SDK drops the client span.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

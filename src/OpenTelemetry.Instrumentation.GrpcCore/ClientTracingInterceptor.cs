@@ -327,18 +327,23 @@ public class ClientTracingInterceptor : Interceptor
                 parentContext,
                 tags: this.CreateActivityTags(options.AdditionalTags, options.ChannelTarget));
 
-            if (rpcActivity == null)
+            var outgoingContext = parentContext;
+            if (rpcActivity != null)
+            {
+                if (!parentContext.IsValid())
+                {
+                    rpcActivity.SetIdFormat(ActivityIdFormat.W3C);
+                }
+
+                this.SetActivity(rpcActivity);
+                rpcActivity.Start();
+                outgoingContext = rpcActivity.Context;
+            }
+            else if (!parentContext.IsValid() ||
+                !CanPropagateWithoutActivity(options.Propagator, this.Context.Options.Headers))
             {
                 return;
             }
-
-            if (!parentContext.IsValid())
-            {
-                rpcActivity.SetIdFormat(ActivityIdFormat.W3C);
-            }
-
-            this.SetActivity(rpcActivity);
-            rpcActivity.Start();
 
             var context = this.Context;
             var callOptions = context.Options;
@@ -357,7 +362,7 @@ public class ClientTracingInterceptor : Interceptor
             // replace the CallOptions
             callOptions = callOptions.WithHeaders(metadata);
 
-            options.Propagator.Inject(new PropagationContext(rpcActivity.Context, Baggage.Current), callOptions.Headers, MetadataSetter);
+            options.Propagator.Inject(new PropagationContext(outgoingContext, Baggage.Current), callOptions.Headers, MetadataSetter);
             this.Context = new ClientInterceptorContext<TRequest, TResponse>(context.Method!, context.Host, callOptions);
         }
 
@@ -366,5 +371,18 @@ public class ClientTracingInterceptor : Interceptor
         /// </summary>
         public void RestoreParentActivity()
             => RestoreActivity(this.parentActivity, this.RpcActivity);
+
+        private static bool CanPropagateWithoutActivity(TextMapPropagator propagator, Metadata? headers)
+        {
+            // Preserve explicit propagation as a unit. Mixing an existing trace ID with the
+            // ambient parent's tracestate or custom propagator fields can create invalid context.
+            if (headers is not { Count: > 0 })
+            {
+                return true;
+            }
+
+            var fields = propagator.Fields;
+            return fields is not null && !headers.Any(entry => fields.Contains(entry.Key, StringComparer.OrdinalIgnoreCase));
+        }
     }
 }
