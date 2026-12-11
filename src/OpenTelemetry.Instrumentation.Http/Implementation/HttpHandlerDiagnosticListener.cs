@@ -145,9 +145,8 @@ internal sealed class HttpHandlerDiagnosticListener : ListenerHandler
 
                 if (request.RequestUri != null)
                 {
-                    var serverAuthority = HttpTagHelper.GetHttpRequestMessageServerAuthority(request.RequestUri, request.Headers.Host);
-                    activity.SetTag(SemanticConventions.AttributeServerAddress, serverAuthority.Address);
-                    activity.SetTag(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(serverAuthority.Port, cacheValue: true));
+                    activity.SetTag(SemanticConventions.AttributeServerAddress, request.RequestUri.Host);
+                    activity.SetTag(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(request.RequestUri.Port, cacheValue: true));
                     activity.SetTag(SemanticConventions.AttributeUrlFull, HttpTagHelper.GetUriTagValueFromRequestUri(request.RequestUri, this.options.DisableUrlQueryRedaction));
                 }
             }

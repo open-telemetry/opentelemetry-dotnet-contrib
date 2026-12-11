@@ -77,23 +77,33 @@ public class LegacyHttpAuthorityTests
         meterListener.SetMeasurementEventCallback<double>((_, _, tags, _) => measurements.Add(tags.ToArray()));
         meterListener.Start();
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri("http://origin.example:8081/resource"));
-        request.Headers.Host = "virtual.example:8080";
-        using var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Version = new Version(1, 1) };
-        using var activity = new Activity("test").Start();
-        activity.IsAllDataRequested = true;
+        var requestAuthorities = new[]
+        {
+            ("http://origin.example:8081/resource", 8081),
+            ("http://origin.example/resource", 80),
+        };
 
-        traceListenerType.GetMethod(nameof(HttpHandlerDiagnosticListener.OnStartActivity))!
-            .Invoke(traceListener, [activity, new { Request = request }]);
-        Assert.Equal("origin.example", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
-        Assert.Equal(8081, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+        foreach (var (requestUrl, expectedPort) in requestAuthorities)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(requestUrl));
+            request.Headers.Host = "virtual.example:8080";
+            using var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Version = new Version(1, 1) };
+            using var activity = new Activity("test").Start();
+            activity.IsAllDataRequested = true;
 
-        activity.Stop();
-        metricsListenerType.GetMethod(nameof(HttpHandlerMetricsDiagnosticListener.OnStopEventWritten))!
-            .Invoke(null, [activity, new { Request = request, Response = response }]);
-        var tags = Assert.Single(measurements).ToDictionary(tag => tag.Key, tag => tag.Value);
-        Assert.Equal("origin.example", tags[SemanticConventions.AttributeServerAddress]);
-        Assert.Equal(8081, tags[SemanticConventions.AttributeServerPort]);
+            traceListenerType.GetMethod(nameof(HttpHandlerDiagnosticListener.OnStartActivity))!
+                .Invoke(traceListener, [activity, new { Request = request }]);
+            Assert.Equal("origin.example", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+            Assert.Equal(expectedPort, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+
+            activity.Stop();
+            metricsListenerType.GetMethod(nameof(HttpHandlerMetricsDiagnosticListener.OnStopEventWritten))!
+                .Invoke(null, [activity, new { Request = request, Response = response }]);
+            var tags = Assert.Single(measurements).ToDictionary(tag => tag.Key, tag => tag.Value);
+            Assert.Equal("origin.example", tags[SemanticConventions.AttributeServerAddress]);
+            Assert.Equal(expectedPort, tags[SemanticConventions.AttributeServerPort]);
+            measurements.Clear();
+        }
     }
 }
 

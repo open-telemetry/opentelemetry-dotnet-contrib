@@ -40,6 +40,7 @@ internal static class HttpWebRequestActivitySource
         description: "Duration of HTTP client requests.",
         advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10] });
 
+    private static readonly PropertyInfo? UseCustomHostProperty = typeof(HttpWebRequest).GetProperty("UseCustomHost", BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly PropertyInfo? UsesProxySemanticsProperty = typeof(HttpWebRequest).GetProperty("UsesProxySemantics", BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly FieldInfo? WebExceptionInternalStatusField = typeof(WebException).GetField("m_InternalStatus", BindingFlags.NonPublic | BindingFlags.Instance);
 
@@ -161,28 +162,28 @@ internal static class HttpWebRequestActivitySource
     private static (string Address, int Port) GetServerAuthority(HttpWebRequest request)
     {
         var uri = request.RequestUri;
-        var host = request.Host;
-        if (string.Equals(host, uri.Authority, StringComparison.OrdinalIgnoreCase))
-        {
-            return (uri.Host, uri.Port);
-        }
-
         try
         {
-            // An HTTP proxy receives an absolute-form request target; its URI authority wins
-            // over Host. HTTPS tunnels use origin-form and return false here.
-            if (UsesProxySemanticsProperty?.GetValue(request) is true)
+            // The framework's internal CONNECT request exposes the proxy through Host, but
+            // serializes the destination as its authority. Only read an explicit Host override
+            // on an origin-form request.
+            if (UseCustomHostProperty?.GetValue(request) is true &&
+                UsesProxySemanticsProperty?.GetValue(request) is false &&
+                Uri.TryCreate(string.Concat(uri.Scheme, Uri.SchemeDelimiter, request.Host, "/"), UriKind.Absolute, out var hostUri) &&
+                string.IsNullOrEmpty(hostUri.UserInfo) &&
+                string.Equals(hostUri.AbsolutePath, "/", StringComparison.Ordinal) &&
+                string.IsNullOrEmpty(hostUri.Query) &&
+                string.IsNullOrEmpty(hostUri.Fragment))
             {
-                return (uri.Host, uri.Port);
+                return (hostUri.Host, hostUri.Port);
             }
         }
         catch (Exception ex)
         {
             HttpInstrumentationEventSource.Log.ExceptionInitializingInstrumentation(typeof(HttpWebRequestActivitySource).FullName, ex);
-            return (uri.Host, uri.Port);
         }
 
-        return HttpTagHelper.GetServerAuthority(uri, host);
+        return (uri.Host, uri.Port);
     }
 
     private static bool IsTerminalConnectionException(Exception? exception, bool onceFailed)
@@ -438,8 +439,9 @@ internal static class HttpWebRequestActivitySource
                 // wrapper in place so the framework still delivers the caller's callback.
                 // No response was requested and this request cannot be retried.
 
-                var exception = GetConnectionFailure(connectionFailure?.Cause, connectionFailure?.Status);
-                var completion = (DateTime.UtcNow, Stopwatch.GetTimestamp(), IsIntentionalAbort(reflection, request, exception));
+                var rawException = connectionFailure?.Cause;
+                var exception = GetConnectionFailure(rawException, connectionFailure?.Status);
+                var completion = (DateTime.UtcNow, Stopwatch.GetTimestamp(), IsIntentionalAbort(reflection, request, exception), rawException);
 
                 // Do not flow the teardown thread's context, which may belong to another request.
                 ThreadPool.UnsafeQueueUserWorkItem(
@@ -502,10 +504,13 @@ internal static class HttpWebRequestActivitySource
         // Both explicit abort and timeout use the same aborted state. A finite HttpWebRequest
         // timeout yields Timeout, while HttpClient sets Timeout.Infinite and uses Abort for both.
         // The framework can also wrap a transport failure in RequestCanceled.
-        return exception is WebException { Status: WebExceptionStatus.RequestCanceled, Response: null, InnerException: null } &&
+        return IsUnwrappedCancellation(exception) &&
             reflection.AbortedAccessor?.Invoke(request) == 1 &&
             request.Timeout != Timeout.Infinite;
     }
+
+    private static bool IsUnwrappedCancellation(Exception? exception)
+        => exception is WebException { Status: WebExceptionStatus.RequestCanceled, Response: null, InnerException: null };
 
     private static void ProcessResult(
         ReflectionHolder reflection,
@@ -517,7 +522,7 @@ internal static class HttpWebRequestActivitySource
         HttpWebRequest request,
         long startTimestamp,
         (string Address, int Port) serverAuthority,
-        (DateTime EndTimeUtc, long EndTimestamp, bool IntentionalAbort)? completion = null)
+        (DateTime EndTimeUtc, long EndTimestamp, bool IntentionalAbort, Exception? RawException)? completion = null)
     {
         HttpStatusCode? httpStatusCode = null;
         string? errorType = null;
@@ -565,9 +570,13 @@ internal static class HttpWebRequestActivitySource
                 {
                     errorType = GetErrorType(ex);
                     activityStatus = ActivityStatusCode.Error;
-                    if (activity != null)
+
+                    // The terminal path can derive an HTTP status without having the exception
+                    // that the framework will publish. Record only the raw exception available now.
+                    var rawException = completion is { } terminal ? terminal.RawException : ex;
+                    if (activity != null && rawException != null)
                     {
-                        AddExceptionEvent(ex, activity, completion?.EndTimeUtc);
+                        AddExceptionEvent(rawException, activity, completion?.EndTimeUtc);
                     }
                 }
             }
@@ -1227,23 +1236,53 @@ internal static class HttpWebRequestActivitySource
             var onceFailedAccessor = reflection?.OnceFailedAccessor;
             var connectionException = connectionInnerExceptionAccessor?.Invoke(connection);
             var connectionStatus = connectionErrorAccessor?.Invoke(connection);
+            HttpWebRequest? pipelinedCancellation = null;
+            if (oldList.Count > 1 &&
+                abortedAccessor != null &&
+                connectionStatus == WebExceptionStatus.RequestCanceled &&
+                IsUnwrappedCancellation(connectionException))
+            {
+                pipelinedCancellation = FindOnlyAbortedRequest(oldList, abortedAccessor);
+            }
+
             for (var i = 0; i < oldList.Count; i++)
             {
                 if (oldList[i] is HttpWebRequest request)
                 {
-                    // Connection retries pipelined requests and single requests whose body has not started.
-                    // A completed request stream on an aborted or non-retryable upload has no later callback.
-                    var terminalWriteFailure = oldList.Count == 1 &&
-                        connectionInnerExceptionAccessor != null &&
-                        abortedAccessor != null &&
-                        bodyStartedAccessor != null &&
-                        (abortedAccessor(request) != 0 ||
-                         (bodyStartedAccessor(request) &&
-                          IsTerminalConnectionException(connectionException, onceFailedAccessor?.Invoke(request) == true)));
+                    // Other requests in the pipeline can retry. A cancellation can identify the
+                    // aborted request, but the connection exception itself is shared across the list.
+                    var isPipelinedCancellation = request == pipelinedCancellation;
+                    var terminalWriteFailure = isPipelinedCancellation ||
+                        (oldList.Count == 1 &&
+                         connectionInnerExceptionAccessor != null &&
+                         abortedAccessor != null &&
+                         bodyStartedAccessor != null &&
+                         (abortedAccessor(request) != 0 ||
+                          (bodyStartedAccessor(request) &&
+                           IsTerminalConnectionException(connectionException, onceFailedAccessor?.Invoke(request) == true))));
 
-                    HookOrProcessResult(request, terminalWriteFailure ? connection : null, (connectionException, connectionStatus));
+                    HookOrProcessResult(request, terminalWriteFailure ? connection : null, (isPipelinedCancellation ? null : connectionException, connectionStatus));
                 }
             }
+        }
+
+        private static HttpWebRequest? FindOnlyAbortedRequest(ArrayList requests, Func<object, int> abortedAccessor)
+        {
+            HttpWebRequest? abortedRequest = null;
+            foreach (var entry in requests)
+            {
+                if (entry is HttpWebRequest request && abortedAccessor(request) != 0)
+                {
+                    if (abortedRequest != null)
+                    {
+                        return null;
+                    }
+
+                    abortedRequest = request;
+                }
+            }
+
+            return abortedRequest;
         }
     }
 

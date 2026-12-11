@@ -889,17 +889,18 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             var processResult = typeof(HttpWebRequestActivitySource).GetMethod("ProcessResult", BindingFlags.NonPublic | BindingFlags.Static)!;
             var endTime = DateTime.UtcNow.AddSeconds(-5);
             var endTimestamp = Stopwatch.GetTimestamp();
+            Exception exception = new WebException("upload failed", WebExceptionStatus.SendFailure);
             processResult.Invoke(null, [
                 reflection,
                 Task.CompletedTask,
                 null,
                 activity,
-                new WebException("upload failed", WebExceptionStatus.SendFailure),
+                exception,
                 false,
                 request,
                 endTimestamp,
                 (request.RequestUri.Host, request.RequestUri.Port),
-                (endTime, endTimestamp, false),
+                (endTime, endTimestamp, false, exception),
             ]);
 
             var exceptionEvent = Assert.Single(activity.Events);
@@ -1090,13 +1091,15 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task TestConnectionClearUsesFinalWebExceptionStatusAndEnrichesAfterTeardown()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TestConnectionClearUsesFinalStatusAndEnrichesWithRawException(bool hasRawException)
     {
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
         var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
-        var transportException = new IOException("send failed");
+        var transportException = hasRawException ? new IOException("send failed") : null;
         connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, WebExceptionStatus.SendFailure);
         connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, transportException);
 
@@ -1151,11 +1154,18 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             Assert.Equal(ActivityStatusCode.Error, activity.Status);
             Assert.Equal("send_failure", activity.GetTagValue(SemanticConventions.AttributeErrorType));
             Assert.Equal("send_failure", metricTags[SemanticConventions.AttributeErrorType]);
-            Assert.True(enrichmentRanAfterTeardown);
-            var webException = Assert.IsType<WebException>(enrichedException);
-            Assert.Equal(WebExceptionStatus.SendFailure, webException.Status);
-            Assert.Same(transportException, webException.InnerException);
-            Assert.Single(activity.Events);
+            if (hasRawException)
+            {
+                Assert.True(enrichmentRanAfterTeardown);
+                Assert.Same(transportException, enrichedException);
+                var exceptionEvent = Assert.Single(activity.Events);
+                Assert.Contains(exceptionEvent.Tags, pair => pair.Key == "exception.type" && pair.Value is "System.IO.IOException");
+            }
+            else
+            {
+                Assert.Null(enrichedException);
+                Assert.Empty(activity.Events);
+            }
         }
         finally
         {
@@ -1174,13 +1184,15 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task TestConnectionClearUsesRequestAbortExceptionWhenConnectionStatusDiffers()
+    [Theory]
+    [InlineData(false, WebExceptionStatus.Timeout)]
+    [InlineData(true, WebExceptionStatus.RequestCanceled)]
+    public async Task TestConnectionClearCompletesCallerAbort(bool pipelined, WebExceptionStatus connectionStatus)
     {
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
         var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
-        connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, WebExceptionStatus.Timeout);
+        connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, connectionStatus);
         connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(
             connection,
             new WebException("aborted by caller", WebExceptionStatus.RequestCanceled));
@@ -1198,24 +1210,22 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
         try
         {
-            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
-            request.Method = "POST";
-            request.Timeout = 10000;
-            typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, 1);
-            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
-            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
-
             using var stream = new MemoryStream();
-            typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
-                .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+            var requests = new System.Collections.ArrayList();
+            Activity? otherActivity = null;
+            if (pipelined)
+            {
+                requests.Add(CreateRequest("/other", aborted: false));
+                otherActivity = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+            }
+
+            requests.Add(CreateRequest("/abort", aborted: true));
             var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
             var writeList = (System.Collections.IList)Activator.CreateInstance(
                 writeListType,
                 BindingFlags.Public | NonPublicInstance,
                 null,
-                [new System.Collections.ArrayList { request }, connection],
+                [requests, connection],
                 null)!;
             lock (connection)
             {
@@ -1230,6 +1240,27 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             Assert.Empty(activity.Events);
             Assert.Null(enrichedException);
             Assert.True(await completion.Task >= 0);
+            Assert.EndsWith("/abort", Assert.IsType<string>(activity.GetTagValue(SemanticConventions.AttributeUrlFull)), StringComparison.Ordinal);
+
+            if (otherActivity != null)
+            {
+                Assert.False(otherActivity.IsStopped);
+            }
+
+            HttpWebRequest CreateRequest(string path, bool aborted)
+            {
+                var request = (HttpWebRequest)WebRequest.Create(new Uri(new Uri(this.BuildRequestUrl()), path));
+                request.Method = "POST";
+                request.Timeout = 10000;
+                typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, aborted ? 1 : 0);
+                var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+                var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+                typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+                HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+                typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+                    .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+                return request;
+            }
         }
         finally
         {
@@ -1616,6 +1647,83 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
         Assert.NotEqual(ActivityStatusCode.Unset, exceptionEvent.Value.Status);
         Assert.Null(exceptionEvent.Value.StatusDescription);
+    }
+
+    [Fact]
+    public async Task TestHttpsProxyConnectUsesTunnelDestinationAuthority()
+    {
+        const string TargetHost = "origin.example";
+        const int TargetPort = 7443;
+
+        var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+
+        try
+        {
+            var proxyPort = ((IPEndPoint)proxy.LocalEndpoint).Port;
+            using var eventRecords = new ActivitySourceRecorder();
+            var connectMetrics = new ConcurrentQueue<(object? Address, object? Port)>();
+            using var meterListener = ListenForDuration((_, _, tags, _) =>
+            {
+                var values = tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value);
+                if (values[SemanticConventions.AttributeHttpRequestMethod] is "CONNECT")
+                {
+                    connectMetrics.Enqueue((values[SemanticConventions.AttributeServerAddress], values[SemanticConventions.AttributeServerPort]));
+                }
+            });
+
+            var serverTask = Task.Run(ReadConnectRequest, TestContext.Current.CancellationToken);
+
+            var request = (HttpWebRequest)WebRequest.Create(new Uri($"https://{TargetHost}:{TargetPort}/"));
+            request.Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}", false);
+            request.Timeout = 5000;
+            var failure = await Assert.ThrowsAsync<WebException>(() => Task.Run(SendRequest, TestContext.Current.CancellationToken));
+
+            void SendRequest()
+            {
+                using var response = request.GetResponse();
+            }
+
+            Assert.Equal(WebExceptionStatus.ProtocolError, failure.Status);
+            Assert.Same(serverTask, await Task.WhenAny(serverTask, Task.Delay(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)));
+            var (requestLine, host) = await serverTask;
+            Assert.Equal($"CONNECT {TargetHost}:{TargetPort} HTTP/1.1", requestLine);
+            Assert.Equal($"Host: {TargetHost}:{TargetPort}", host);
+
+            var connect = Assert.Single(eventRecords.Records, record => record.Key == "Stop" && record.Value.DisplayName == "CONNECT").Value;
+            Assert.Equal(TargetHost, connect.GetTagValue(SemanticConventions.AttributeServerAddress));
+            Assert.Equal(TargetPort, connect.GetTagValue(SemanticConventions.AttributeServerPort));
+
+            var duration = Assert.Single(connectMetrics);
+            Assert.Equal(TargetHost, duration.Address);
+            Assert.Equal(TargetPort, duration.Port);
+        }
+        finally
+        {
+            proxy.Stop();
+        }
+
+        (string? RequestLine, string? Host) ReadConnectRequest()
+        {
+            using var client = proxy.AcceptTcpClient();
+            client.ReceiveTimeout = 5000;
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            var requestLine = reader.ReadLine();
+            string? host = null;
+            while (reader.ReadLine() is { Length: > 0 } header)
+            {
+                if (header.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
+                {
+                    host = header;
+                }
+            }
+
+            // Reject the tunnel so all traffic stays on loopback and no TLS server is needed.
+            var response = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            stream.Write(response, 0, response.Length);
+            return (requestLine, host);
+        }
     }
 
     [Fact]
