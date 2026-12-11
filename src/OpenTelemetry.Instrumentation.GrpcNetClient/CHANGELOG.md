@@ -13,6 +13,14 @@
   `rpc.method_original` has the method name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
+* **Breaking Change**: Fixed `server.address` and `server.port` for resolver
+  targets. A `dns:` target now gives the target host and port. A target with no
+  host, such as `static:///backend`, gives neither.
+  ([#6188](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6188))
+
+* Fixed `server.address` having square brackets for an IPv6 address.
+  ([#6188](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6188))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11
