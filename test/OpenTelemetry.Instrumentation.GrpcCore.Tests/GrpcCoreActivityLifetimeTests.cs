@@ -424,28 +424,70 @@ public class GrpcCoreActivityLifetimeTests
         AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
     }
 
-    [Fact]
-    public async Task DisposedUnaryResponseCanCompleteWithACanceledTaskAndAnExplicitTransportStatus()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DisposedClientResponseKeepsItsTaskStateAndTheExplicitTransportStatus(bool clientStreaming, bool faultedTask)
     {
         var testTags = new TestActivityTags();
         using var listener = new InterceptorActivityListener(testTags);
         var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
         var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var call = interceptor.AsyncUnaryCall(
-            new ThrowingPayload(null),
-            CreateContext(MethodType.Unary),
-            (_, _) => new AsyncUnaryCall<ThrowingPayload>(
-                response.Task,
-                Task.FromResult(new Metadata()),
-                static () => new Status(StatusCode.DeadlineExceeded, string.Empty),
-                static () => [],
-                static () => { }));
+        var headers = Task.FromResult(new Metadata());
 
-        call.Dispose();
-        response.TrySetCanceled(TestContext.Current.CancellationToken);
+        Task<ThrowingPayload> tracked;
+        if (clientStreaming)
+        {
+            using var call = interceptor.AsyncClientStreamingCall(
+                CreateContext(MethodType.ClientStreaming),
+                _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    new TestClientStreamWriter(),
+                    response.Task,
+                    headers,
+                    GetTransportStatus,
+                    static () => [],
+                    static () => { }));
+            tracked = call.ResponseAsync;
+        }
+        else
+        {
+            using var call = interceptor.AsyncUnaryCall(
+                new ThrowingPayload(null),
+                CreateContext(MethodType.Unary),
+                (_, _) => new AsyncUnaryCall<ThrowingPayload>(
+                    response.Task,
+                    headers,
+                    GetTransportStatus,
+                    static () => [],
+                    static () => { }));
+            tracked = call.ResponseAsync;
+        }
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.ResponseAsync);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        var exception = new OperationCanceledException(cancellation.Token);
+        if (faultedTask)
+        {
+            response.SetException(exception);
+        }
+        else
+        {
+            response.TrySetCanceled(cancellation.Token);
+        }
+
+        var observed = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tracked);
+        Assert.Equal(cancellation.Token, observed.CancellationToken);
+        Assert.Equal(faultedTask ? TaskStatus.Faulted : TaskStatus.Canceled, tracked.Status);
+        if (faultedTask)
+        {
+            Assert.Same(exception, observed);
+        }
+
         AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
+
+        static Status GetTransportStatus() => new(StatusCode.DeadlineExceeded, string.Empty);
     }
 
     [Fact]

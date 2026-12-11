@@ -261,14 +261,16 @@ public class ClientTracingInterceptor : Interceptor
                 catch (Exception ex)
                 {
                     scope.CompleteResponseFailure(ex, getStatus);
-                    throw;
+
+                    // Let Unwrap copy the transport task's terminal state and exceptions.
+                    return responseTask;
                 }
 
                 try
                 {
                     scope.RecordResponse(result);
                     scope.Complete();
-                    return result;
+                    return responseTask;
                 }
                 catch (Exception ex)
                 {
@@ -276,7 +278,7 @@ public class ClientTracingInterceptor : Interceptor
                     throw;
                 }
             },
-            TaskScheduler.Default);
+            TaskScheduler.Default).Unwrap();
     }
 
     private static void CleanupFailedHandoff<TRequest, TResponse>(

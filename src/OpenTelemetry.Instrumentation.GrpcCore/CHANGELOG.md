@@ -81,6 +81,9 @@ Released 2026-Dec-18
 * Kept message recording from failing an RPC when a protobuf message cannot
   report its size.
 
+* Preserved the canceled task state of client responses while recording the
+  terminal gRPC status.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11
