@@ -190,6 +190,50 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         Assert.Null(Baggage.GetBaggage("tenant"));
     }
 
+    [Fact]
+    public async Task UnaryServerHandlerKeepsItsBaggageWhenTheRequestHasNoBaggage()
+    {
+        const string Key = "handler-value";
+        var previous = Baggage.Current;
+        Baggage.Current = default;
+        try
+        {
+            var testTags = new TestActivityTags();
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                Propagator = new BaggagePropagator(),
+                AdditionalTags = testTags.Tags,
+            });
+            using var listener = new InterceptorActivityListener(testTags);
+
+            var request = new NonProtobufPayload();
+            await interceptor.UnaryServerHandler(
+                request,
+                new TestServerCallContext([]),
+                async (message, _) =>
+                {
+                    await Task.Yield();
+                    Baggage.SetBaggage(Key, "local");
+                    Assert.Equal("local", Baggage.GetBaggage(Key));
+                    return message;
+                });
+
+            Assert.Null(Baggage.GetBaggage(Key));
+            await interceptor.UnaryServerHandler(
+                request,
+                new TestServerCallContext([]),
+                static (message, _) =>
+                {
+                    Assert.Null(Baggage.GetBaggage(Key));
+                    return Task.FromResult(message);
+                });
+        }
+        finally
+        {
+            Baggage.Current = previous;
+        }
+    }
+
     /// <summary>
     /// Validates the name of the activity that a call starts for its method.
     /// </summary>

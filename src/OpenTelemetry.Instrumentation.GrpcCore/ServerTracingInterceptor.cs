@@ -184,6 +184,16 @@ public class ServerTracingInterceptor : Interceptor
         public ServerRpcScope(ServerCallContext context, ServerTracingInterceptorOptions options)
             : base(context.Host, context.Method, options.RecordMessageEvents, options.RecordException)
         {
+            // Older SDKs mutate the holder in place. Detach it within the async handler's
+            // execution context before the handler or propagator can write baggage.
+            var baggage = Baggage.Current;
+            RuntimeContext.SetValue(BaggageSlotName, null);
+
+            if (baggage != default)
+            {
+                Baggage.Current = baggage;
+            }
+
             if (!GrpcCoreInstrumentation.ActivitySource.HasListeners())
             {
                 return;
@@ -195,7 +205,7 @@ public class ServerTracingInterceptor : Interceptor
             var metadata = context.RequestHeaders;
             if (metadata != null)
             {
-                var propagationContext = options.Propagator.Extract(new PropagationContext(currentContext ?? default, Baggage.Current), metadata, MetadataGetter);
+                var propagationContext = options.Propagator.Extract(new PropagationContext(currentContext ?? default, baggage), metadata, MetadataGetter);
                 if (propagationContext.ActivityContext.IsValid())
                 {
                     currentContext = propagationContext.ActivityContext;
@@ -203,12 +213,6 @@ public class ServerTracingInterceptor : Interceptor
 
                 if (propagationContext.Baggage != default)
                 {
-                    // Setting Baggage.Current updates the baggage holder of the current execution
-                    // context in place. Every RPC starts in the execution context the gRPC environment
-                    // was created in, so a holder that already exists there is shared by all RPCs.
-                    // Remove it so that the assignment creates a holder for this RPC only. The slot is
-                    // registered by now because Baggage.Current was read above.
-                    RuntimeContext.SetValue(BaggageSlotName, null);
                     Baggage.Current = propagationContext.Baggage;
                 }
             }

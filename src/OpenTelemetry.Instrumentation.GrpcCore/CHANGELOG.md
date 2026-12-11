@@ -52,6 +52,9 @@ Released 2026-Dec-18
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Isolated baggage set by a server handler even when the request contains no
+  baggage.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11
