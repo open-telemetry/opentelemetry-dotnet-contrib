@@ -2,9 +2,20 @@
 
 ## Unreleased
 
-* Fixed async client calls leaving their span as the current `Activity` when the
-  caller's current `Activity` has stopped. Preserve the caller's activity during
-  disposal and finish RPC spans if setup or telemetry recording fails.
+* Isolated inbound RPCs from startup activity and baggage, including
+  ThreadLocal baggage across awaits.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
+* Fixed trace context and baggage propagation through repeated metadata and
+  reused client headers, including when the GrpcCore source has no listeners or
+  a client span is dropped.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
+* Preserved the caller's current activity during async client calls and
+  disposed calls that fail before handoff. Recorded final client and server
+  statuses, kept canceled responses canceled, and forwarded cancellable stream
+  writes on supported runtimes. Preserved RPC outcomes when message sizing or
+  activity completion observers fail.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 ## 1.0.0-beta.21
@@ -51,45 +62,6 @@ Released 2026-Dec-18
 
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
-
-* Isolated baggage set by a server handler even when the request contains no
-  baggage.
-
-* Fixed ambient tracing context and baggage hiding the remote context sent with
-  a server request.
-
-* Preserved outbound trace context and baggage when an active parent exists and
-  the OpenTelemetry SDK drops the client span.
-
-* Recorded the status assigned by server handlers that return normally.
-
-* Disposed started async client calls when wrapping the call or restoring the
-  caller's activity throws before the call can be returned.
-
-* Isolated new server RPCs from startup activity and baggage when the request
-  has no valid incoming trace context.
-
-* Fixed gRPC context propagation across repeated metadata fields and reused
-  client headers.
-
-* Fixed client spans reporting a premature status when an asynchronous call
-  is disposed or a streaming write fails before the final status is available.
-
-* Forwarded cancellable writes through client and server stream proxies on
-  runtimes that support the gRPC cancellation-token overload.
-
-* Kept message recording from failing an RPC when a protobuf message cannot
-  report its size.
-
-* Preserved the canceled task state of client responses while recording the
-  terminal gRPC status.
-
-* Isolated incoming request baggage across awaits when using the SDK's
-  ThreadLocal runtime context carrier.
-
-* Preserved RPC outcomes when an activity completion observer throws.
-
-* Propagated trace context and baggage without a GrpcCore activity listener.
 
 ## 1.0.0-beta.20
 
