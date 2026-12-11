@@ -40,6 +40,11 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
     private const string ReturnedRowsBaselinePropertyName = "otel.sqlclient.returned_rows_baseline";
     private const string ConnectionSnapshotPropertyName = "otel.sqlclient.connection_snapshot";
 
+#if NET
+    private static readonly object InjectedCommandMarker = new();
+    private static ConditionalWeakTable<IDbCommand, object>? injectedCommands;
+#endif
+
     private static ConcurrentDictionary<Type, Func<IDbConnection, IDictionary?>?>? retrieveStatisticsCache;
 
     private readonly PropertyFetcher<IDbCommand> commandFetcher = new("Command");
@@ -130,9 +135,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                     }
 
 #if NET
-                    // skip if this is an injected query
-                    if (options.EnableTraceContextPropagation &&
-                        command.CommandType is CommandType.Text && command.CommandText == SetContextSql)
+                    if (IsInjectedCommand(command))
                     {
                         return;
                     }
@@ -242,7 +245,16 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                         parameter.Value = Encoding.UTF8.GetBytes(traceparent);
                         setContextCommand.Parameters.Add(parameter);
 
-                        setContextCommand.ExecuteNonQuery();
+                        var commands = LazyInitializer.EnsureInitialized(ref injectedCommands);
+                        commands.Add(setContextCommand, InjectedCommandMarker);
+                        try
+                        {
+                            setContextCommand.ExecuteNonQuery();
+                        }
+                        finally
+                        {
+                            commands.Remove(setContextCommand);
+                        }
                     }
 #endif
 
@@ -289,9 +301,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                     _ = TryFetchCommand(this.commandFetcher, payload, out var command);
 
 #if NET
-                    // skip if this is an injected query
-                    if (options.EnableTraceContextPropagation && command != null &&
-                        command.CommandType is CommandType.Text && command.CommandText == SetContextSql)
+                    if (IsInjectedCommand(command))
                     {
                         return;
                     }
@@ -329,9 +339,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                     _ = TryFetchCommand(this.commandFetcher, payload, out var command);
 
 #if NET
-                    // skip if this is an injected query
-                    if (options.EnableTraceContextPropagation && command != null &&
-                        command.CommandType is CommandType.Text && command.CommandText == SetContextSql)
+                    if (IsInjectedCommand(command))
                     {
                         return;
                     }
@@ -383,6 +391,11 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                 break;
         }
     }
+
+#if NET
+    private static bool IsInjectedCommand(IDbCommand? command)
+        => command != null && Volatile.Read(ref injectedCommands)?.TryGetValue(command, out _) == true;
+#endif
 
     private static string FormatActivityTraceFlags(ActivityTraceFlags flags)
     {
