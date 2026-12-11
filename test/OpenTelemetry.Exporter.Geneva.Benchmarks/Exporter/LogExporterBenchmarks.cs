@@ -39,6 +39,7 @@ public class LogExporterBenchmarks
     private readonly ILogger logger;
     private readonly ILoggerFactory loggerFactory;
     private readonly MsgPackLogExporter exporter;
+    private readonly MsgPackLogExporter.SerializationBuffer serializationBuffer = new();
     private readonly LogRecord logRecord;
     private readonly Batch<LogRecord> batch;
 
@@ -118,7 +119,7 @@ public class LogExporterBenchmarks
 
     [Benchmark]
     public void SerializeLogRecord()
-        => this.exporter.SerializeLogRecord(this.logRecord);
+        => this.exporter.SerializeLogRecord(this.logRecord, this.serializationBuffer);
 
     [Benchmark]
     public void Export()
