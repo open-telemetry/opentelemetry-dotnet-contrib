@@ -107,20 +107,20 @@ internal sealed partial class AWSECSDetector : IResourceDetector
         using var httpClientHandler = new HttpClientHandler();
 
         var metadataV4ContainerResponse = ResourceDetectorUtils.SendOutRequest(metadataV4Url, HttpMethod.Get, null, RequestTimeout, httpClientHandler);
-        var metadataV4TaskResponse = ResourceDetectorUtils.SendOutRequest($"{metadataV4Url.TrimEnd('/')}/task", HttpMethod.Get, null, RequestTimeout, httpClientHandler);
-
         using var containerResponse = JsonDocument.Parse(metadataV4ContainerResponse);
-        using var taskResponse = JsonDocument.Parse(metadataV4TaskResponse);
 
-        // The cgroup file carries no usable container ID on Windows or on ECS Fargate
-        // (<32 hex>-<digits>). The ECS Metadata V4 container endpoint always carries the ID in "DockerId".
+        // Fall back to the container endpoint when the cgroup file is unavailable or has no usable container ID.
         // See https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4-response.html.
         if (!containerIdAlreadySet &&
             containerResponse.RootElement.TryGetProperty("DockerId", out var dockerIdElement) &&
+            dockerIdElement.ValueKind == JsonValueKind.String &&
             dockerIdElement.GetString() is string { Length: > 0 } dockerId)
         {
             resourceAttributes.AddAttributeContainerId(dockerId);
         }
+
+        var metadataV4TaskResponse = ResourceDetectorUtils.SendOutRequest($"{metadataV4Url.TrimEnd('/')}/task", HttpMethod.Get, null, RequestTimeout, httpClientHandler);
+        using var taskResponse = JsonDocument.Parse(metadataV4TaskResponse);
 
         if (!containerResponse.RootElement.TryGetProperty("ContainerARN", out var containerArnElement)
             || containerArnElement.GetString() is not string containerArn)
