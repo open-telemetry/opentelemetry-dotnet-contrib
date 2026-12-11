@@ -34,37 +34,31 @@ internal sealed class HttpRequestRouteHelper
             return null;
         }
 
-        string? template = null;
-        if (routeData.Values.TryGetValue("MS_SubRoutes", out var msSubRoutes))
+        if (!routeData.Values.TryGetValue("MS_SubRoutes", out var subRoutes))
         {
-            // WebAPI attribute routing flows here. Use reflection to not take a dependency on microsoft.aspnet.webapi.core\[version]\lib\[framework]\System.Web.Http.
-
-            if (msSubRoutes is Array { Length: >= 1 } attributeRouting)
-            {
-                // The selected action is not available here. Only use the route if every
-                // candidate has the same template, regardless of its HTTP method.
-                for (var index = 0; index < attributeRouting.Length; index++)
-                {
-                    var subRouteData = attributeRouting.GetValue(index);
-                    _ = this.routeFetcher.TryFetch(subRouteData, out var route);
-                    if (!this.routeTemplateFetcher.TryFetch(route, out var candidate) || candidate == null)
-                    {
-                        return null;
-                    }
-
-                    if (index > 0 && !string.Equals(template, candidate, StringComparison.Ordinal))
-                    {
-                        return null;
-                    }
-
-                    template = candidate;
-                }
-            }
+            return routeData.Route is Route route
+                ? BuildRouteTemplate(route, routeData, VerifiedRouteCapture.GetSelection(context, routeData))
+                : null;
         }
-        else if (routeData.Route is Route route)
+
+        if (subRoutes is not Array { Length: > 0 } attributeRoutes)
         {
-            // MVC + WebAPI traditional routing & MVC attribute routing flow here.
-            template = BuildRouteTemplate(route, routeData, VerifiedRouteCapture.GetSelection(context, routeData));
+            return null;
+        }
+
+        // Read Web API attribute routes without a dependency on System.Web.Http.
+        // Use the template only when every candidate agrees.
+        string? template = null;
+        for (var index = 0; index < attributeRoutes.Length; index++)
+        {
+            _ = this.routeFetcher.TryFetch(attributeRoutes.GetValue(index), out var route);
+            if (!this.routeTemplateFetcher.TryFetch(route, out var candidate) || candidate == null ||
+                (template != null && !string.Equals(template, candidate, StringComparison.Ordinal)))
+            {
+                return null;
+            }
+
+            template = candidate;
         }
 
         return template;
@@ -79,39 +73,40 @@ internal sealed class HttpRequestRouteHelper
         }
 
         var sb = new StringBuilder(template.Length);
+        var defaults = route.Defaults;
+        var values = routeData.Values;
 
-        var i = 0;
-        while (i < template.Length)
+        for (var index = 0; index < template.Length; index++)
         {
-            if (template[i] == '{')
+            if (template[index] != '{')
             {
-                var end = template.IndexOf('}', i + 1);
-                if (end != -1)
+                sb.Append(template[index]);
+                continue;
+            }
+
+            var end = template.IndexOf('}', index + 1);
+            if (end < 0)
+            {
+                sb.Append(template, index, template.Length - index);
+                break;
+            }
+
+            var token = template.Substring(index + 1, end - index - 1);
+
+            // Omit defaulted tokens with no bound value.
+            if (defaults == null || !defaults.ContainsKey(token) || values.ContainsKey(token))
+            {
+                if (GetTrustedName(token, defaults, values, selection) is { } name)
                 {
-                    var defaults = route.Defaults;
-                    var values = routeData.Values;
-                    var token = template.Substring(i + 1, end - i - 1);
-
-                    if (defaults != null && defaults.ContainsKey(token) && !values.ContainsKey(token))
-                    {
-                        // Ignore defaults with no values.
-                    }
-                    else if (GetTrustedName(token, defaults, values, selection) is { } name)
-                    {
-                        sb.Append(name);
-                    }
-                    else
-                    {
-                        sb.Append('{').Append(token).Append('}');
-                    }
-
-                    i = end + 1;
-                    continue;
+                    sb.Append(name);
+                }
+                else
+                {
+                    sb.Append(template, index, end - index + 1);
                 }
             }
 
-            sb.Append(template[i]);
-            i++;
+            index = end;
         }
 
         // Normalizes endings by removing trailing slashes.

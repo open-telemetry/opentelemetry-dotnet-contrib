@@ -62,8 +62,6 @@ internal sealed class HttpInListener : IDisposable
         }
     }
 
-    private string? GetRouteTemplate(HttpRequestBase request, HttpContextBase context) => this.routeHelper.GetRouteTemplate(request, context);
-
     private void RecordDuration(Activity? activity, HttpContextBase context, HttpRequestBase? request = null, HttpResponseBase? response = null, string? routeTemplate = null)
     {
         double duration;
@@ -136,7 +134,7 @@ internal sealed class HttpInListener : IDisposable
             tags.Add(SemanticConventions.AttributeNetworkProtocolVersion, protocolVersion);
         }
 
-        var template = routeTemplate ?? this.GetRouteTemplate(request, context);
+        var template = routeTemplate ?? this.routeHelper.GetRouteTemplate(request, context);
         if (!string.IsNullOrEmpty(template))
         {
             tags.Add(SemanticConventions.AttributeHttpRoute, template);
@@ -296,7 +294,7 @@ internal sealed class HttpInListener : IDisposable
                 activity.SetStatus(SpanHelper.ResolveActivityStatusForHttpStatusCode(activity.Kind, statusCode));
             }
 
-            template = this.GetRouteTemplate(request, context);
+            template = this.routeHelper.GetRouteTemplate(request, context);
 
             if (!string.IsNullOrEmpty(template))
             {

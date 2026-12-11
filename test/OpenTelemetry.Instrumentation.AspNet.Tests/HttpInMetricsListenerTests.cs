@@ -51,14 +51,7 @@ public class HttpInMetricsListenerTests
         await stopTask;
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var metricPoints = new List<MetricPoint>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            metricPoints.Add(point);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedItems));
 
         Assert.Equal(1L, metricPoint.GetHistogramCount());
         Assert.InRange(metricPoint.GetHistogramSum(), 0, 60);
@@ -106,19 +99,8 @@ public class HttpInMetricsListenerTests
         Assert.Equal(expectedRoute, span.GetTagItem("http.route"));
         Assert.Equal("GET " + expectedRoute, span.DisplayName);
 
-        var routeTags = new List<object?>();
-        foreach (var point in Assert.Single(exportedMetrics).GetMetricPoints())
-        {
-            foreach (var tag in point.Tags)
-            {
-                if (tag.Key == "http.route")
-                {
-                    routeTags.Add(tag.Value);
-                }
-            }
-        }
-
-        Assert.Equal(expectedRoute, Assert.Single(routeTags));
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedMetrics));
+        Assert.Equal(expectedRoute, GetRouteTag(metricPoint));
     }
 
     [Theory]
@@ -150,14 +132,7 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var metricPoints = new List<MetricPoint>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            metricPoints.Add(point);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedItems));
 
         Assert.Equal(1L, metricPoint.GetHistogramCount());
         Assert.True(metricPoint.GetHistogramSum() > 0, "Metric sum (duration) should be greater than 0.");
@@ -232,22 +207,15 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var item = Assert.Single(exportedItems);
-
-        var metricPoints = new List<MetricPoint>();
-        foreach (var p in item.GetMetricPoints())
-        {
-            metricPoints.Add(p);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metric = Assert.Single(exportedItems);
+        var metricPoint = GetSingleMetricPoint(metric);
 
         var count = metricPoint.GetHistogramCount();
         var sum = metricPoint.GetHistogramSum();
 
-        Assert.Equal(MetricType.Histogram, exportedItems[0].MetricType);
-        Assert.Equal("http.server.request.duration", exportedItems[0].Name);
-        Assert.Equal("s", exportedItems[0].Unit);
+        Assert.Equal(MetricType.Histogram, metric.MetricType);
+        Assert.Equal("http.server.request.duration", metric.Name);
+        Assert.Equal("s", metric.Unit);
         Assert.Equal(1L, count);
         Assert.True(sum > 0, "Metric sum (duration) should be greater than 0.");
 
@@ -273,7 +241,7 @@ public class HttpInMetricsListenerTests
             expectedTagCount++;
         }
 
-        Assert.Equal(expectedTagCount, metricPoints[0].Tags.Count);
+        Assert.Equal(expectedTagCount, metricPoint.Tags.Count);
         var tags = new Dictionary<string, object?>(metricPoint.Tags.Count);
         foreach (var tag in metricPoint.Tags)
         {
@@ -353,25 +321,7 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var routes = new Dictionary<string, long>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            string? route = null;
-            foreach (var tag in point.Tags)
-            {
-                if (tag.Key == "http.route")
-                {
-                    route = (string?)tag.Value;
-                }
-            }
-
-            Assert.NotNull(route);
-            routes[route] = routes.TryGetValue(route, out var count) ? count + point.GetHistogramCount() : point.GetHistogramCount();
-        }
-
-        Assert.Single(routes);
-        Assert.Equal(105, routes["{controller}/{action}/{id}"]);
+        AssertRouteHistogramCount(Assert.Single(exportedItems), "{controller}/{action}/{id}", 105);
 
         static void Send(string url, int statusCode)
         {
@@ -411,24 +361,8 @@ public class HttpInMetricsListenerTests
             TelemetryHttpModule.Options.OnRequestStoppedCallback);
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var points = new List<MetricPoint>();
-        foreach (var metricPoint in metric.GetMetricPoints())
-        {
-            points.Add(metricPoint);
-        }
-
-        var point = Assert.Single(points);
-        string? route = null;
-        foreach (var tag in point.Tags)
-        {
-            if (tag.Key == "http.route")
-            {
-                route = tag.Value as string;
-            }
-        }
-
-        Assert.Equal("{controller}/{action}/{id}", route);
+        var point = GetSingleMetricPoint(Assert.Single(exportedItems));
+        Assert.Equal("{controller}/{action}/{id}", GetRouteTag(point));
     }
 
     [Fact]
@@ -454,25 +388,7 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var routes = new Dictionary<string, long>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            string? route = null;
-            foreach (var tag in point.Tags)
-            {
-                if (tag.Key == "http.route")
-                {
-                    route = (string?)tag.Value;
-                }
-            }
-
-            Assert.NotNull(route);
-            routes[route] = routes.TryGetValue(route, out var count) ? count + point.GetHistogramCount() : point.GetHistogramCount();
-        }
-
-        Assert.Single(routes);
-        Assert.Equal(5, routes["{controller}/{action}/{id}"]);
+        AssertRouteHistogramCount(Assert.Single(exportedItems), "{controller}/{action}/{id}", 5);
 
         static void Send(string url, int statusCode, Exception? exception)
         {
@@ -488,5 +404,42 @@ public class HttpInMetricsListenerTests
             HttpContext.Current.Response.StatusCode = statusCode;
             ActivityHelper.StopAspNetActivity(Propagators.DefaultTextMapPropagator, activity, context, TelemetryHttpModule.Options.OnRequestStoppedCallback);
         }
+    }
+
+    private static MetricPoint GetSingleMetricPoint(Metric metric)
+    {
+        var points = metric.GetMetricPoints().GetEnumerator();
+        Assert.True(points.MoveNext());
+        var point = points.Current;
+        Assert.False(points.MoveNext());
+        return point;
+    }
+
+    private static void AssertRouteHistogramCount(Metric metric, string expectedRoute, long expectedCount)
+    {
+        long count = 0;
+        foreach (var point in metric.GetMetricPoints())
+        {
+            Assert.Equal(expectedRoute, GetRouteTag(point));
+            count += point.GetHistogramCount();
+        }
+
+        Assert.Equal(expectedCount, count);
+    }
+
+    private static string GetRouteTag(MetricPoint point)
+    {
+        string? route = null;
+        foreach (var tag in point.Tags)
+        {
+            if (tag.Key == "http.route")
+            {
+                Assert.Null(route);
+                route = Assert.IsType<string>(tag.Value);
+            }
+        }
+
+        Assert.NotNull(route);
+        return route;
     }
 }

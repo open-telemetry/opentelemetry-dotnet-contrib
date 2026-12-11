@@ -12,37 +12,19 @@ public class HttpRequestRouteHelperTests
     [Fact]
     public void GetRouteTemplate_DoesNotThrow_WhenRouteDefaultsAreNull()
     {
-        var request = new HttpRequest(string.Empty, "http://localhost/custom/value", string.Empty)
-        {
-            RequestContext = new RequestContext
-            {
-                RouteData = new RouteData
-                {
-                    Route = new Route("custom/{value}", routeHandler: null),
-                },
-            },
-        };
+        var routeData = new RouteData { Route = new Route("custom/{value}", routeHandler: null) };
+        var request = CreateRequest(routeData, "http://localhost/custom/value");
 
-        var routeHelper = new HttpRequestRouteHelper();
-        Assert.Equal("custom/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
+        Assert.Equal("custom/{value}", new HttpRequestRouteHelper().GetRouteTemplate(request));
     }
 
     [Fact]
     public void GetRouteTemplate_DoesNotThrow_WhenControllerAndActionAreMissing()
     {
-        var request = new HttpRequest(string.Empty, "http://localhost/custom/value", string.Empty)
-        {
-            RequestContext = new RequestContext
-            {
-                RouteData = new RouteData
-                {
-                    Route = new Route("custom/{controller}/{action}/{value}", routeHandler: null),
-                },
-            },
-        };
+        var routeData = new RouteData { Route = new Route("custom/{controller}/{action}/{value}", routeHandler: null) };
+        var request = CreateRequest(routeData, "http://localhost/custom/value");
 
-        var routeHelper = new HttpRequestRouteHelper();
-        Assert.Equal("custom/{controller}/{action}/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
+        Assert.Equal("custom/{controller}/{action}/{value}", new HttpRequestRouteHelper().GetRouteTemplate(request));
     }
 
     [Fact]
@@ -109,46 +91,31 @@ public class HttpRequestRouteHelperTests
         Assert.Equal(Template, new HttpRequestRouteHelper().GetRouteTemplate(CreateRequest(routeData)));
     }
 
-    [Fact]
-    public void GetRouteTemplate_OmitsAmbiguousWebApiAttributeSubroutes()
+    [Theory]
+    [InlineData("items/{id}", null)]
+    [InlineData("orders/{id}", "orders/{id}")]
+    public void GetRouteTemplate_RequiresMatchingWebApiAttributeSubrouteTemplates(string secondTemplate, string? expectedTemplate)
     {
-        var routeHelper = new HttpRequestRouteHelper();
         var routeData = new RouteData();
         routeData.Values["MS_SubRoutes"] = new[]
         {
             new { Route = new { RouteTemplate = "orders/{id}" } },
-            new { Route = new { RouteTemplate = "items/{id}" } },
+            new { Route = new { RouteTemplate = secondTemplate } },
         };
 
-        Assert.Null(routeHelper.GetRouteTemplate(CreateRequest(routeData)));
-    }
-
-    [Fact]
-    public void GetRouteTemplate_UsesSharedWebApiAttributeSubrouteTemplate()
-    {
-        var routeHelper = new HttpRequestRouteHelper();
-        var routeData = new RouteData();
-        routeData.Values["MS_SubRoutes"] = new[]
-        {
-            new { Route = new { RouteTemplate = "orders/{id}" } },
-            new { Route = new { RouteTemplate = "orders/{id}" } },
-        };
-
-        Assert.Equal("orders/{id}", routeHelper.GetRouteTemplate(CreateRequest(routeData)));
+        Assert.Equal(expectedTemplate, new HttpRequestRouteHelper().GetRouteTemplate(CreateRequest(routeData)));
     }
 
     [Fact]
     public void GetRouteTemplate_UsesOneRouteForManyControllerAndActionValues()
     {
         var routeHelper = new HttpRequestRouteHelper();
-        var templates = new HashSet<string?>();
 
         for (var i = 0; i < 2001; i++)
         {
-            templates.Add(routeHelper.GetRouteTemplate(CreateConventionalRequest($"c{i}", $"a{i}", "1")));
+            var request = CreateConventionalRequest($"c{i}", $"a{i}", "1");
+            Assert.Equal("{controller}/{action}/{id}", routeHelper.GetRouteTemplate(request));
         }
-
-        Assert.Equal("{controller}/{action}/{id}", Assert.Single(templates));
     }
 
     [Fact]
@@ -164,19 +131,10 @@ public class HttpRequestRouteHelperTests
     [Fact]
     public void GetRouteTemplate_NormalizesTrailingSlashes()
     {
-        var request = new HttpRequest(string.Empty, "http://localhost/custom/value", string.Empty)
-        {
-            RequestContext = new RequestContext
-            {
-                RouteData = new RouteData
-                {
-                    Route = new Route("custom/{value}/", routeHandler: null),
-                },
-            },
-        };
+        var routeData = new RouteData { Route = new Route("custom/{value}/", routeHandler: null) };
+        var request = CreateRequest(routeData, "http://localhost/custom/value");
 
-        var routeHelper = new HttpRequestRouteHelper();
-        Assert.Equal("custom/{value}", routeHelper.GetRouteTemplate(new HttpRequestWrapper(request)));
+        Assert.Equal("custom/{value}", new HttpRequestRouteHelper().GetRouteTemplate(request));
     }
 
     private static HttpRequestWrapper CreateConventionalRequest(string controller, string action, string? id)
@@ -200,17 +158,12 @@ public class HttpRequestRouteHelperTests
             routeData.Values["id"] = id;
         }
 
-        var request = new HttpRequest(string.Empty, $"http://localhost/{controller}/{action}/{id}", string.Empty)
-        {
-            RequestContext = new RequestContext { RouteData = routeData },
-        };
-
-        return new HttpRequestWrapper(request);
+        return CreateRequest(routeData, $"http://localhost/{controller}/{action}/{id}");
     }
 
-    private static HttpRequestWrapper CreateRequest(RouteData routeData)
+    private static HttpRequestWrapper CreateRequest(RouteData routeData, string url = "http://localhost/orders/1")
     {
-        var request = new HttpRequest(string.Empty, "http://localhost/orders/1", string.Empty)
+        var request = new HttpRequest(string.Empty, url, string.Empty)
         {
             RequestContext = new RequestContext { RouteData = routeData },
         };
