@@ -84,6 +84,9 @@ Released 2026-Dec-18
 * Preserved the canceled task state of client responses while recording the
   terminal gRPC status.
 
+* Isolated incoming request baggage across awaits when using the SDK's
+  ThreadLocal runtime context carrier.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

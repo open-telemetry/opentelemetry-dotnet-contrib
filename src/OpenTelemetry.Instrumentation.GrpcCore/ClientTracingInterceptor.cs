@@ -353,6 +353,9 @@ public class ClientTracingInterceptor : Interceptor
         /// <param name="options">The interceptor options.</param>
         public void StartActivity(ClientTracingInterceptorOptions options)
         {
+            // A reentrant outbound call can run before the baggage transition callback.
+            ServerBaggageContext.SynchronizeCurrent();
+
             // Short-circuit if nobody is listening
             if (!GrpcCoreInstrumentation.ActivitySource.HasListeners())
             {

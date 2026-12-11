@@ -15,8 +15,6 @@ namespace OpenTelemetry.Instrumentation.GrpcCore;
 /// <seealso cref="Interceptor" />
 public class ServerTracingInterceptor : Interceptor
 {
-    private const string BaggageSlotName = "otel.baggage";
-
     private static readonly AsyncLocal<ServerCall?> CurrentServerCall = new();
 
     /// <summary>
@@ -49,6 +47,7 @@ public class ServerTracingInterceptor : Interceptor
             Guard.ThrowIfNull(context);
             Guard.ThrowIfNull(continuation);
 
+            using var baggageScope = BeginBaggageContext(context);
             using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
             try
@@ -81,6 +80,7 @@ public class ServerTracingInterceptor : Interceptor
             Guard.ThrowIfNull(context);
             Guard.ThrowIfNull(continuation);
 
+            using var baggageScope = BeginBaggageContext(context);
             using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
             try
@@ -117,6 +117,7 @@ public class ServerTracingInterceptor : Interceptor
             Guard.ThrowIfNull(context);
             Guard.ThrowIfNull(continuation);
 
+            using var baggageScope = BeginBaggageContext(context);
             using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
             try
@@ -149,6 +150,7 @@ public class ServerTracingInterceptor : Interceptor
             Guard.ThrowIfNull(context);
             Guard.ThrowIfNull(continuation);
 
+            using var baggageScope = BeginBaggageContext(context);
             using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
             try
@@ -172,23 +174,27 @@ public class ServerTracingInterceptor : Interceptor
         }
     }
 
+    private static ServerBaggageContext.Scope BeginBaggageContext(ServerCallContext context)
+        => CurrentServerCall.Value?.Matches(context) == true ? default : ServerBaggageContext.Enter();
+
     private readonly struct BaggageHandoff : IDisposable
     {
         private readonly object? callerHolder;
 
         public BaggageHandoff()
         {
+            ServerBaggageContext.SynchronizeCurrent();
             _ = Baggage.Current; // Ensure the SDK has registered the baggage slot.
-            this.callerHolder = RuntimeContext.GetValue(BaggageSlotName);
+            this.callerHolder = RuntimeContext.GetValue(ServerBaggageContext.SlotName);
         }
 
         public void Dispose()
         {
             // The async handler restores flowing slots on return. Restore a thread-local slot
             // on the initiating thread before the caller can continue or another RPC runs there.
-            if (!ReferenceEquals(this.callerHolder, RuntimeContext.GetValue(BaggageSlotName)))
+            if (!ReferenceEquals(this.callerHolder, RuntimeContext.GetValue(ServerBaggageContext.SlotName)))
             {
-                RuntimeContext.SetValue(BaggageSlotName, this.callerHolder);
+                RuntimeContext.SetValue(ServerBaggageContext.SlotName, this.callerHolder);
             }
         }
     }
@@ -234,7 +240,7 @@ public class ServerTracingInterceptor : Interceptor
                 parentContext = default;
 
                 // Even empty baggage needs an owned holder on SDKs that mutate it in place.
-                RuntimeContext.SetValue(BaggageSlotName, null);
+                RuntimeContext.SetValue(ServerBaggageContext.SlotName, null);
                 Baggage.Current = default;
 
                 if (hasListeners && context.RequestHeaders is { } metadata)
@@ -251,6 +257,9 @@ public class ServerTracingInterceptor : Interceptor
                         Baggage.Current = propagationContext.Baggage;
                     }
                 }
+
+                // Flowed work can enter the request context before this handler yields.
+                ServerBaggageContext.Publish();
             }
             else if (activeCall!.TryGetParentWithoutActivity(ambient, out var savedParent))
             {

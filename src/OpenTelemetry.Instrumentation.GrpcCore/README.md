@@ -62,3 +62,6 @@ var serverInterceptor = new ServerTracingInterceptor(new ServerTracingIntercepto
 ```
 
 Then simply add them as you would any other gRPC Core interceptor.
+
+Request baggage flows across awaits, including with a ThreadLocal baggage
+carrier when execution context flows.
