@@ -69,6 +69,9 @@ Released 2026-Dec-18
 * Isolated new server RPCs from startup activity and baggage when the request
   has no valid incoming trace context.
 
+* Fixed gRPC context propagation across repeated metadata fields and reused
+  client headers.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

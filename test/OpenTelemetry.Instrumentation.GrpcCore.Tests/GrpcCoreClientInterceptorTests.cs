@@ -410,6 +410,114 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     [Fact]
+    public void StartedClientSpanReplacesExistingPropagationFieldsOnACopy()
+    {
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var previousBaggage = Baggage.Current;
+        Baggage.Current = default;
+        Baggage.SetBaggage("scope", "outgoing");
+        try
+        {
+            var propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]);
+            var testTags = new TestActivityTags();
+            using var listener = new InterceptorActivityListener(testTags);
+            var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+            {
+                AdditionalTags = testTags.Tags,
+                Propagator = propagator,
+            });
+            const string PreviousTraceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+            var headers = new Metadata
+            {
+                { "custom", "first" },
+                { "traceparent", PreviousTraceParent },
+                { "tracestate", "stale=state" },
+                { "baggage", "scope=original" },
+                { "custom", "second" },
+                { "custom-bin", new byte[] { 1, 2 } },
+            };
+            var context = new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+                NonProtobufGrpcTestHelpers.UnaryMethod,
+                "localhost",
+                new CallOptions(headers));
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                interceptor.BlockingUnaryCall(
+                    new NonProtobufPayload(),
+                    context,
+                    (message, call) =>
+                    {
+                        var outgoing = call.Options.Headers;
+                        Assert.NotNull(outgoing);
+                        Assert.NotSame(headers, outgoing);
+                        Assert.Single(outgoing.GetAll("traceparent"));
+                        Assert.Null(outgoing.Get("tracestate"));
+                        Assert.Single(outgoing.GetAll("baggage"));
+                        Assert.Equal(["first", "second"], outgoing.GetAll("custom").Select(entry => entry.Value));
+                        Assert.Equal(new byte[] { 1, 2 }, outgoing.Get("custom-bin")?.ValueBytes);
+
+                        var extracted = propagator.Extract(
+                            default,
+                            outgoing,
+                            static (metadata, key) => metadata.GetAll(key).Select(entry => entry.Value));
+                        Assert.NotNull(listener.Activity);
+                        Assert.Equal(listener.Activity.TraceId, extracted.ActivityContext.TraceId);
+                        Assert.Equal(listener.Activity.SpanId, extracted.ActivityContext.SpanId);
+                        Assert.Equal("outgoing", extracted.Baggage.GetBaggage("scope"));
+                        return message;
+                    });
+            }
+
+            Assert.Equal(PreviousTraceParent, Assert.Single(headers.GetAll("traceparent")).Value);
+            Assert.Equal("stale=state", headers.GetValue("tracestate"));
+            Assert.Equal("scope=original", headers.GetValue("baggage"));
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public void ClientSetterReplacesAllValuesOfAKeyEmittedByACustomPropagator()
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            Propagator = new MetadataTestPropagator
+            {
+                OnInject = (_, carrier, setter) =>
+                {
+                    setter(carrier, "X-Hop", "first");
+                    setter(carrier, "x-hop", "last");
+                },
+            },
+        });
+        var headers = new Metadata { { "x-hop", "old" }, { "x-hop", "older" }, { "bar", "stale" } };
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+                NonProtobufGrpcTestHelpers.UnaryMethod,
+                "localhost",
+                new CallOptions(headers)),
+            static (message, context) =>
+            {
+                var outgoing = context.Options.Headers;
+                Assert.NotNull(outgoing);
+                Assert.Equal("last", Assert.Single(outgoing.GetAll("x-hop")).Value);
+                Assert.Null(outgoing.Get("bar"));
+                return message;
+            });
+
+        Assert.Equal(2, headers.GetAll("x-hop").Count());
+        Assert.Equal("stale", headers.GetValue("bar"));
+    }
+
+    [Fact]
     public void AsyncUnaryCallStopsActivityWhenPropagationFails()
     {
         using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
@@ -945,7 +1053,7 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
         string expectedMethodName,
         Metadata additionalMetadata)
     {
-        var propagator = new TestTextMapPropagator();
+        var propagator = new MetadataTestPropagator();
         PropagationContext capturedPropagationContext = default;
         Metadata? capturedCarrier = null;
         var propagatorCalled = 0;
@@ -1070,5 +1178,10 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
                     [new("missing_attribute", "Attribute 'activityidentifier' does not exist in the registry.")]);
             }
         }
+    }
+
+    private sealed class MetadataTestPropagator : TestTextMapPropagator
+    {
+        public override ISet<string> Fields { get; } = new HashSet<string>(StringComparer.Ordinal) { "bar" };
     }
 }

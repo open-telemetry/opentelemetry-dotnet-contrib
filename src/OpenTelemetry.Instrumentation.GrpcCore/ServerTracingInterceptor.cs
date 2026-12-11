@@ -203,21 +203,10 @@ public class ServerTracingInterceptor : Interceptor
         where TResponse : class
     {
         /// <summary>
-        /// The metadata setter action.
+        /// Gets the text values for a propagation key in their original order.
         /// </summary>
-        private static readonly Func<Metadata, string, IEnumerable<string>> MetadataGetter = (metadata, key) =>
-        {
-            for (var i = 0; i < metadata.Count; i++)
-            {
-                var entry = metadata[i];
-                if (string.Equals(entry.Key, key, StringComparison.OrdinalIgnoreCase))
-                {
-                    return [entry.Value];
-                }
-            }
-
-            return [];
-        };
+        private static readonly Func<Metadata, string, IEnumerable<string>> MetadataGetter = static (metadata, key) =>
+            metadata.GetAll(key).Where(static entry => !entry.IsBinary).Select(static entry => entry.Value);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ServerRpcScope{TRequest, TResponse}"/> class.

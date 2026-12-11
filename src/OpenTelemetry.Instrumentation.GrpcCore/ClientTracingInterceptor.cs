@@ -321,11 +321,6 @@ public class ClientTracingInterceptor : Interceptor
         where TResponse : class
     {
         /// <summary>
-        /// The metadata setter action.
-        /// </summary>
-        private static readonly Action<Metadata?, string, string> MetadataSetter = (metadata, key, value) => { metadata?.Add(new Metadata.Entry(key, value)); };
-
-        /// <summary>
         /// The parent activity.
         /// </summary>
         private readonly Activity? parentActivity;
@@ -391,24 +386,25 @@ public class ClientTracingInterceptor : Interceptor
             }
 
             var context = this.Context;
-            var callOptions = context.Options;
-
-            // Do NOT mutate incoming call headers, make a new copy.
-            // Retry mechanisms that may sit above this interceptor rely on an original set of call headers.
+            var originalHeaders = context.Options.Headers;
             var metadata = new Metadata();
-            if (callOptions.Headers != null)
+            if (originalHeaders is { Count: > 0 })
             {
-                for (var i = 0; i < callOptions.Headers.Count; i++)
-                {
-                    metadata.Add(callOptions.Headers[i]);
-                }
+                // A new span replaces propagation as a unit, including optional fields
+                // such as tracestate that can be absent from the new context.
+                CopyHeaders(originalHeaders, metadata, rpcActivity != null ? options.Propagator.Fields : null);
             }
 
-            // replace the CallOptions
-            callOptions = callOptions.WithHeaders(metadata);
+            options.Propagator.Inject(new PropagationContext(outgoingContext, Baggage.Current), metadata, SetMetadataValue);
 
-            options.Propagator.Inject(new PropagationContext(outgoingContext, Baggage.Current), callOptions.Headers, MetadataSetter);
-            this.Context = new ClientInterceptorContext<TRequest, TResponse>(context.Method!, context.Host, callOptions);
+            // A custom propagator can inspect the complete carrier and reuse the setter across calls.
+            // Keep explicit metadata intact if a dynamically selected key changed an original entry.
+            if (rpcActivity == null && originalHeaders is { Count: > 0 } && !PreservedOriginalHeaders(originalHeaders, metadata))
+            {
+                return;
+            }
+
+            this.Context = new ClientInterceptorContext<TRequest, TResponse>(context.Method!, context.Host, context.Options.WithHeaders(metadata));
         }
 
         /// <summary>
@@ -416,6 +412,50 @@ public class ClientTracingInterceptor : Interceptor
         /// </summary>
         public void RestoreParentActivity()
             => RestoreActivity(this.parentActivity, this.RpcActivity);
+
+        private static void CopyHeaders(Metadata original, Metadata copy, ISet<string>? excludedFields)
+        {
+            foreach (var entry in original)
+            {
+                if (excludedFields?.Contains(entry.Key, StringComparer.OrdinalIgnoreCase) != true)
+                {
+                    copy.Add(entry);
+                }
+            }
+        }
+
+        private static bool PreservedOriginalHeaders(Metadata original, Metadata injected)
+        {
+            // The copy initially contains the same entries. An injected entry with an
+            // original key counts as a collision even when it has an identical value.
+            var originalIndex = 0;
+            foreach (var entry in injected)
+            {
+                if (originalIndex < original.Count && ReferenceEquals(entry, original[originalIndex]))
+                {
+                    originalIndex++;
+                }
+                else if (original.Get(entry.Key) != null)
+                {
+                    return false;
+                }
+            }
+
+            return originalIndex == original.Count;
+        }
+
+        private static void SetMetadataValue(Metadata metadata, string key, string value)
+        {
+            for (var i = metadata.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(metadata[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    metadata.RemoveAt(i);
+                }
+            }
+
+            metadata.Add(key, value);
+        }
 
         private static bool CanPropagateWithoutActivity(TextMapPropagator propagator, Metadata? headers)
         {

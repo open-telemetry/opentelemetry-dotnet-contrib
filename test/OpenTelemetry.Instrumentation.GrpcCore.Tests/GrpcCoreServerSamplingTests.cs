@@ -87,6 +87,55 @@ public class GrpcCoreServerSamplingTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ServerReadsAllPropagationMetadataValues(bool duplicateTraceParent)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            Propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]),
+        });
+        var headers = new Metadata
+        {
+            { "traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+            { "tracestate", "first=one" },
+            { "tracestate", "second=two" },
+            { "baggage", "first=one" },
+            { "baggage", "second=two" },
+        };
+        if (duplicateTraceParent)
+        {
+            headers.Add("traceparent", "00-fedcba9876543210fedcba9876543210-fedcba9876543210-01");
+        }
+
+        await interceptor.UnaryServerHandler(
+            new NonProtobufPayload(),
+            new TestServerCallContext(headers),
+            static (message, _) =>
+            {
+                Assert.Equal("one", Baggage.GetBaggage("first"));
+                Assert.Equal("two", Baggage.GetBaggage("second"));
+                return Task.FromResult(message);
+            });
+
+        var activity = listener.Activity;
+        Assert.NotNull(activity);
+        if (duplicateTraceParent)
+        {
+            Assert.Null(activity.ParentId);
+            Assert.Null(activity.TraceStateString);
+        }
+        else
+        {
+            Assert.Equal(ActivitySpanId.CreateFromString("0123456789abcdef".AsSpan()), activity.ParentSpanId);
+            Assert.Equal("first=one,second=two", activity.TraceStateString);
+        }
+    }
+
     [Fact]
     public async Task NestedServerInterceptorKeepsAnInterveningLocalParentWhenTheOuterSpanWasDropped()
     {

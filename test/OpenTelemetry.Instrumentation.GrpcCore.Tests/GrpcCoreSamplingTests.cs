@@ -94,9 +94,59 @@ public class GrpcCoreSamplingTests
         }
     }
 
+    [Theory]
+    [InlineData("caller")]
+    [InlineData("ambient")]
+    public void DroppedClientSpanSupportsACustomPropagatorThatCachesTheSetter(string explicitHop)
+    {
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new ParentBasedSampler(new AlwaysOnSampler()))
+            .AddGrpcCoreInstrumentation()
+            .Build();
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            Propagator = new MixedCasePropagator(),
+        });
+
+        MakeCall(new Metadata { { "x-propagation-format", "custom" } }, explicitValue: false);
+        MakeCall(new Metadata { { "x-propagation-format", "custom" }, { "x-hop", explicitHop } }, explicitValue: true);
+
+        void MakeCall(Metadata headers, bool explicitValue)
+        {
+            interceptor.BlockingUnaryCall(
+                new NonProtobufPayload(),
+                new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+                    NonProtobufGrpcTestHelpers.UnaryMethod,
+                    "localhost",
+                    new CallOptions(headers)),
+                (message, context) =>
+                {
+                    var outgoing = context.Options.Headers;
+                    Assert.NotNull(outgoing);
+                    if (explicitValue)
+                    {
+                        Assert.Same(headers, outgoing);
+                        Assert.Equal(explicitHop, Assert.Single(outgoing.GetAll("x-hop")).Value);
+                        Assert.Null(outgoing.Get("traceparent"));
+                    }
+                    else
+                    {
+                        Assert.NotSame(headers, outgoing);
+                        Assert.Equal("ambient", Assert.Single(outgoing.GetAll("x-hop")).Value);
+                        Assert.Single(outgoing.GetAll("traceparent"));
+                    }
+
+                    Assert.Null(headers.Get("traceparent"));
+                    return message;
+                });
+        }
+    }
+
     private sealed class MixedCasePropagator : TextMapPropagator
     {
         private readonly TraceContextPropagator inner = new();
+        private Action<Metadata, string, string>? cachedSetter;
 
         public override ISet<string> Fields { get; } = new HashSet<string>(StringComparer.Ordinal) { "Traceparent" };
 
@@ -104,6 +154,13 @@ public class GrpcCoreSamplingTests
             => this.inner.Extract(context, carrier, getter);
 
         public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter)
-            => this.inner.Inject(context, carrier, setter);
+        {
+            this.inner.Inject(context, carrier, setter);
+            if (carrier is Metadata metadata && metadata.GetValue("x-propagation-format") == "custom")
+            {
+                this.cachedSetter ??= (values, key, value) => setter((T)(object)values, key, value);
+                this.cachedSetter(metadata, "X-Hop", "ambient");
+            }
+        }
     }
 }
