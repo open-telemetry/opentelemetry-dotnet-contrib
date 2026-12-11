@@ -5,6 +5,11 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Fixed incomplete HTTP client telemetry for failed .NET Framework `HttpWebRequest`
+  uploads and corrected server authority attribution for requests with an
+  overridden `Host` header.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0
 
 Released 2026-Nov-11

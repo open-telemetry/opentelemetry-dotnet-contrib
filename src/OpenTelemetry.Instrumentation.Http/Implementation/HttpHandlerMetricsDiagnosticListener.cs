@@ -50,13 +50,11 @@ internal sealed class HttpHandlerMetricsDiagnosticListener : ListenerHandler
 
             if (request.RequestUri != null)
             {
-                tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeServerAddress, request.RequestUri.Host));
+                var serverAuthority = HttpTagHelper.GetHttpRequestMessageServerAuthority(request.RequestUri, request.Headers.Host);
+                tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeServerAddress, serverAuthority.Address));
                 tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeUrlScheme, request.RequestUri.Scheme));
 
-                if (!request.RequestUri.IsDefaultPort)
-                {
-                    tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(request.RequestUri.Port, cacheValue: true)));
-                }
+                tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(serverAuthority.Port, cacheValue: true)));
             }
 
             if (TryFetchResponse(payload, out var response))

@@ -87,6 +87,32 @@ internal static class HttpTagHelper
         return ConcatUriComponents(uri, uriQuery);
     }
 
+    internal static (string Address, int Port) GetServerAuthority(Uri requestUri, string? hostHeader)
+    {
+        if (!string.IsNullOrEmpty(hostHeader) &&
+            Uri.TryCreate(string.Concat(requestUri.Scheme, Uri.SchemeDelimiter, hostHeader, "/"), UriKind.Absolute, out var hostUri) &&
+            string.IsNullOrEmpty(hostUri.UserInfo) &&
+            string.Equals(hostUri.AbsolutePath, "/", StringComparison.Ordinal) &&
+            string.IsNullOrEmpty(hostUri.Query) &&
+            string.IsNullOrEmpty(hostUri.Fragment))
+        {
+            return (hostUri.Host, hostUri.Port);
+        }
+
+        return (requestUri.Host, requestUri.Port);
+    }
+
+    internal static (string Address, int Port) GetHttpRequestMessageServerAuthority(Uri requestUri, string? hostHeader)
+    {
+#if NETSTANDARD2_0
+        // The legacy DiagnosticSource payload does not expose the wire request-target form.
+        // A proxy can use absolute-form with a Host header that differs from the target URI.
+        return (requestUri.Host, requestUri.Port);
+#else
+        return GetServerAuthority(requestUri, hostHeader);
+#endif
+    }
+
     private static string ConcatUriComponents(Uri uri, string? query)
         => string.Concat(uri.Scheme, Uri.SchemeDelimiter, uri.Authority, uri.AbsolutePath, query, uri.Fragment);
 }

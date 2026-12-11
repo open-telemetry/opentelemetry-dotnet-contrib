@@ -4,6 +4,7 @@
 #if NETFRAMEWORK
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Security;
@@ -609,7 +610,8 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.NotNull(webException);
         Assert.Equal(WebExceptionStatus.NameResolutionFailure, webException.Status);
 
-        // We should have one Start event and one Stop event with an exception.
+        // HttpClient uses HttpWebRequest.Timeout=Infinite and aborts for both a caller cancellation
+        // and its own timeout. The instrumentation cannot distinguish the two from this callback.
         Assert.Equal(2, eventRecords.Records.Count);
         Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Start"));
         Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Stop"));
@@ -660,8 +662,841 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.True(eventRecords.Records.TryDequeue(out var exceptionEvent));
         Assert.Equal("Stop", exceptionEvent.Key);
 
-        Assert.NotEqual(ActivityStatusCode.Unset, exceptionEvent.Value.Status);
+        Assert.Equal(ActivityStatusCode.Error, exceptionEvent.Value.Status);
         Assert.Null(exceptionEvent.Value.StatusDescription);
+        Assert.Equal("request_cancelled", exceptionEvent.Value.GetTagValue(SemanticConventions.AttributeErrorType));
+    }
+
+    [Fact]
+    public async Task TestTimedOutRequestRemainsAnError()
+    {
+        using var eventRecords = new ActivitySourceRecorder();
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl(queryString: "hold=1")));
+        request.Timeout = 500;
+        request.Proxy = null;
+
+        try
+        {
+            var exception = await Task.Run(
+                () => Assert.Throws<WebException>(() => request.GetResponse()),
+                TestContext.Current.CancellationToken);
+
+            Assert.Equal(WebExceptionStatus.Timeout, exception.Status);
+            Assert.True(await WaitForAsync(() => eventRecords.Records.Any(record => record.Key == "Stop")));
+
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.Equal("timeout", activity.GetTagValue(SemanticConventions.AttributeErrorType));
+        }
+        finally
+        {
+            this.releaseHeldResponses.Set();
+        }
+    }
+
+    [Fact]
+    public async Task TestHttpClientTimeoutRemainsAnError()
+    {
+        using var eventRecords = new ActivitySourceRecorder();
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
+
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => client.GetAsync(new Uri(this.BuildRequestUrl(queryString: "hold=1")), TestContext.Current.CancellationToken));
+
+            Assert.True(await WaitForAsync(() => eventRecords.Records.Any(record => record.Key == "Stop")));
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.NotNull(activity.GetTagValue(SemanticConventions.AttributeErrorType));
+        }
+        finally
+        {
+            this.releaseHeldResponses.Set();
+        }
+    }
+
+    [Theory]
+    [InlineData(null, ActivityStatusCode.Unset)]
+    [InlineData(10000, ActivityStatusCode.Unset)]
+    [InlineData(Timeout.Infinite, ActivityStatusCode.Error)]
+    public async Task TestAbortedUploadDoesNotLeaveCurrentActivityOpen(int? requestTimeout, ActivityStatusCode expectedStatus)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var url = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/abort";
+
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddHttpClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+
+        using var eventRecords = new ActivitySourceRecorder();
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        var enrichedExceptions = 0;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions
+        {
+            RecordException = true,
+            EnrichWithException = (_, _) => Interlocked.Increment(ref enrichedExceptions),
+        };
+
+        try
+        {
+            var currentActivity = await Task.Run(
+                () =>
+                {
+                    var request = (HttpWebRequest)WebRequest.Create(new Uri(url));
+                    request.Method = "POST";
+                    request.ContentLength = 1;
+                    request.AllowWriteStreamBuffering = false;
+                    request.ServicePoint.Expect100Continue = false;
+                    if (requestTimeout.HasValue)
+                    {
+                        request.Timeout = requestTimeout.Value;
+                    }
+
+                    request.Proxy = null;
+
+                    _ = request.GetRequestStream();
+                    request.Abort();
+
+                    return Activity.Current;
+                },
+                TestContext.Current.CancellationToken);
+
+            Assert.Null(currentActivity);
+            Assert.True(await WaitForAsync(() => eventRecords.Records.Any(rec => rec.Key == "Stop")));
+            Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Start"));
+            Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Stop"));
+
+            var stoppedActivity = Assert.Single(eventRecords.Records, rec => rec.Key == "Stop").Value;
+            Assert.Equal(expectedStatus, stoppedActivity.Status);
+            if (expectedStatus == ActivityStatusCode.Unset)
+            {
+                Assert.Null(stoppedActivity.GetTagValue(SemanticConventions.AttributeErrorType));
+                Assert.Empty(stoppedActivity.Events);
+                Assert.Equal(0, enrichedExceptions);
+            }
+            else
+            {
+                Assert.Equal("request_cancelled", stoppedActivity.GetTagValue(SemanticConventions.AttributeErrorType));
+                Assert.Single(stoppedActivity.Events);
+                Assert.Equal(1, enrichedExceptions);
+            }
+
+            Assert.True(await WaitForAsync(() =>
+            {
+                meterProvider.ForceFlush();
+                return metrics.Count > 0;
+            }));
+            var metric = Assert.Single(metrics, metric => metric.Name == "http.client.request.duration");
+            var points = new List<MetricPoint>();
+            foreach (var point in metric.GetMetricPoints())
+            {
+                points.Add(point);
+            }
+
+            var metricPoint = Assert.Single(points);
+            Assert.Equal(1, metricPoint.GetHistogramCount());
+            var attributes = new Dictionary<string, object?>();
+            foreach (var tag in metricPoint.Tags)
+            {
+                attributes[tag.Key] = tag.Value;
+            }
+
+            if (expectedStatus == ActivityStatusCode.Unset)
+            {
+                Assert.DoesNotContain(SemanticConventions.AttributeErrorType, attributes.Keys);
+            }
+            else
+            {
+                Assert.Equal("request_cancelled", attributes[SemanticConventions.AttributeErrorType]);
+            }
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+            listener.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task TestUploadAbortedOnAnotherThreadDoesNotLeaveStoppedActivityCurrent()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var url = $"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/abort";
+
+        using var eventRecords = new ActivitySourceRecorder();
+        using var releaseCaller = new ManualResetEventSlim();
+        var requestReady = new TaskCompletionSource<HttpWebRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var callerTask = Task.Run(
+            () =>
+            {
+                var request = (HttpWebRequest)WebRequest.Create(new Uri(url));
+                request.Method = "POST";
+                request.ContentLength = 1;
+                request.AllowWriteStreamBuffering = false;
+                request.ServicePoint.Expect100Continue = false;
+                request.Timeout = 10000;
+                request.Proxy = null;
+
+                _ = request.GetRequestStream();
+                Assert.Null(Activity.Current);
+                requestReady.SetResult(request);
+                Assert.True(releaseCaller.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                return Activity.Current;
+            },
+            TestContext.Current.CancellationToken);
+
+        try
+        {
+            if (await Task.WhenAny(requestReady.Task, callerTask) == callerTask)
+            {
+                await callerTask;
+            }
+
+            var request = await requestReady.Task;
+            request.Abort();
+            Assert.True(await WaitForAsync(() => eventRecords.Records.Any(rec => rec.Key == "Stop")));
+        }
+        finally
+        {
+            releaseCaller.Set();
+            listener.Stop();
+        }
+
+        Assert.Null(await callerTask);
+        Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Start"));
+        Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Stop"));
+    }
+
+    [Fact]
+    public void TestDeferredExceptionEventUsesTerminalTimestamp()
+    {
+        using var activity = new Activity("terminal upload").SetStartTime(DateTime.UtcNow.AddSeconds(-10)).Start();
+        activity.IsAllDataRequested = true;
+
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions { RecordException = true };
+
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            var reflection = typeof(HttpWebRequestActivitySource).GetField("Reflection", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null);
+            var processResult = typeof(HttpWebRequestActivitySource).GetMethod("ProcessResult", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var endTime = DateTime.UtcNow.AddSeconds(-5);
+            var endTimestamp = Stopwatch.GetTimestamp();
+            processResult.Invoke(null, [
+                reflection,
+                Task.CompletedTask,
+                null,
+                activity,
+                new WebException("upload failed", WebExceptionStatus.SendFailure),
+                false,
+                request,
+                endTimestamp,
+                (request.RequestUri.Host, request.RequestUri.Port),
+                (endTime, endTimestamp, false),
+            ]);
+
+            var exceptionEvent = Assert.Single(activity.Events);
+            Assert.Equal(new DateTimeOffset(endTime), exceptionEvent.Timestamp);
+            Assert.Equal(endTime, activity.StartTimeUtc + activity.Duration);
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+    }
+
+    [Fact]
+    public async Task TestTerminalWriteCompletionPreservesPendingCallback()
+    {
+        var duration = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var measurements = 0;
+        using var meterListener = ListenForDuration((_, value, _, _) =>
+        {
+            Interlocked.Increment(ref measurements);
+            duration.TrySetResult(value);
+        });
+        using var eventRecords = new ActivitySourceRecorder();
+
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions();
+
+        try
+        {
+            const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            request.Method = "POST";
+
+            var callbackCount = 0;
+            AsyncCallback originalCallback = _ => callbackCount++;
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, originalCallback], null)!;
+            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+            // LazyAsyncResult publishes the stream before calling m_AsyncCallback. Complete the
+            // terminal request while its original callback is still pending.
+            using var stream = new MemoryStream();
+            var callbackField = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+                .GetField("m_AsyncCallback", NonPublicInstance)!;
+            typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+                .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+
+            var hook = typeof(HttpWebRequestActivitySource).GetMethod("HookOrProcessResult", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var monitor = new object();
+            lock (monitor)
+            {
+                hook.Invoke(null, [request, monitor, null]);
+                hook.Invoke(null, [request, monitor, null]);
+
+                var callback = Assert.IsType<AsyncCallback>(callbackField.GetValue(result));
+                callback((IAsyncResult)result);
+                Assert.Equal(1, callbackCount);
+                Assert.False(duration.Task.IsCompleted);
+            }
+
+            Assert.Same(duration.Task, await Task.WhenAny(duration.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
+            Assert.Equal(1, eventRecords.Records.Count(record => record.Key == "Start"));
+            Assert.Equal(1, eventRecords.Records.Count(record => record.Key == "Stop"));
+            Assert.Equal(1, measurements);
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task TestTerminalWebExceptionClearingBufferedUploadCompletesTelemetryAfterTeardown(bool enableTracing, bool recoverableAfterPreviousFailure)
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
+        var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
+        var ambientContext = new AsyncLocal<string?> { Value = "teardown" };
+        var completion = new TaskCompletionSource<(double Duration, Dictionary<string, object?> Tags)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? measurementContext = null;
+        var measurementRanAfterTeardown = false;
+        using var meterListener = ListenForDuration((_, duration, tags, _) =>
+        {
+            measurementContext = ambientContext.Value;
+            measurementRanAfterTeardown = CanEnterConnectionMonitor();
+            completion.TrySetResult((duration, tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value)));
+        });
+
+        var listenerRanAfterTeardown = false;
+        using var eventRecords = enableTracing
+            ? new ActivitySourceRecorder(record =>
+            {
+                if (record.Key == "Stop")
+                {
+                    listenerRanAfterTeardown = CanEnterConnectionMonitor();
+                    throw new InvalidOperationException("Test activity listener failure");
+                }
+            })
+            : null;
+
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+        request.Method = "POST";
+        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+        var beforeStart = Stopwatch.GetTimestamp();
+        HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+        var afterStart = Stopwatch.GetTimestamp();
+
+        typeof(HttpWebRequest).GetField("_Uri", NonPublicInstance)!.SetValue(request, new Uri("http://different-host/"));
+
+        using var stream = new MemoryStream();
+        typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+            .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+        typeof(HttpWebRequest).GetField("m_BodyStarted", NonPublicInstance)!.SetValue(request, true);
+
+        var exception = new WebException("buffered upload failed", WebExceptionStatus.SendFailure);
+        var internalStatusField = typeof(WebException).GetField("m_InternalStatus", NonPublicInstance)!;
+        if (recoverableAfterPreviousFailure)
+        {
+            internalStatusField.SetValue(exception, Enum.Parse(internalStatusField.FieldType, "Recoverable"));
+            typeof(HttpWebRequest).GetField("m_OnceFailed", NonPublicInstance)!.SetValue(request, true);
+        }
+
+        Assert.Equal(recoverableAfterPreviousFailure ? "Recoverable" : "RequestFatal", internalStatusField.GetValue(exception)!.ToString());
+        connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, exception);
+
+        var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
+        var writeList = (System.Collections.IList)Activator.CreateInstance(
+            writeListType,
+            BindingFlags.Public | NonPublicInstance,
+            null,
+            [new System.Collections.ArrayList { request }, connection],
+            null)!;
+
+        var beforeClear = DateTime.UtcNow;
+        var beforeClearTimestamp = Stopwatch.GetTimestamp();
+        DateTime afterClear;
+        long afterClearTimestamp;
+        lock (connection)
+        {
+            writeList.Clear();
+            Assert.False(completion.Task.IsCompleted);
+            afterClear = DateTime.UtcNow;
+            afterClearTimestamp = Stopwatch.GetTimestamp();
+        }
+
+        Assert.Same(completion.Task, await Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
+        var (duration, tags) = await completion.Task;
+        Assert.True(measurementRanAfterTeardown);
+        Assert.Null(measurementContext);
+        Assert.Equal("teardown", ambientContext.Value);
+        Assert.Equal(request.RequestUri.Host, tags[SemanticConventions.AttributeServerAddress]);
+        Assert.Equal(request.RequestUri.Port, tags[SemanticConventions.AttributeServerPort]);
+        if (eventRecords != null)
+        {
+            Assert.Equal(1, eventRecords.Records.Count(record => record.Key == "Start"));
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.True(listenerRanAfterTeardown);
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.InRange(activity.StartTimeUtc + activity.Duration, beforeClear.AddMilliseconds(-5), afterClear.AddMilliseconds(5));
+            Assert.Equal(activity.Duration.TotalSeconds, duration);
+        }
+        else
+        {
+            Assert.InRange(
+                duration,
+                (beforeClearTimestamp - afterStart) / (double)Stopwatch.Frequency,
+                (afterClearTimestamp - beforeStart) / (double)Stopwatch.Frequency);
+        }
+
+        bool CanEnterConnectionMonitor()
+        {
+            if (Monitor.IsEntered(connection) || !Monitor.TryEnter(connection))
+            {
+                return false;
+            }
+
+            Monitor.Exit(connection);
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task TestConnectionClearUsesFinalWebExceptionStatusAndEnrichesAfterTeardown()
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
+        var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
+        var transportException = new IOException("send failed");
+        connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, WebExceptionStatus.SendFailure);
+        connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, transportException);
+
+        var completion = new TaskCompletionSource<Dictionary<string, object?>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meterListener = ListenForDuration((_, _, tags, _) =>
+            completion.TrySetResult(tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value)));
+        using var eventRecords = new ActivitySourceRecorder();
+
+        Exception? enrichedException = null;
+        var enrichmentRanAfterTeardown = false;
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions
+        {
+            RecordException = true,
+            EnrichWithException = (_, ex) =>
+            {
+                enrichedException = ex;
+                enrichmentRanAfterTeardown = CanEnterConnectionMonitor();
+            },
+        };
+
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            request.Method = "POST";
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+            using var stream = new MemoryStream();
+            typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+                .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+            typeof(HttpWebRequest).GetField("m_BodyStarted", NonPublicInstance)!.SetValue(request, true);
+
+            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
+            var writeList = (System.Collections.IList)Activator.CreateInstance(
+                writeListType,
+                BindingFlags.Public | NonPublicInstance,
+                null,
+                [new System.Collections.ArrayList { request }, connection],
+                null)!;
+            lock (connection)
+            {
+                writeList.Clear();
+                Assert.False(completion.Task.IsCompleted);
+            }
+
+            Assert.Same(completion.Task, await Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
+            var metricTags = await completion.Task;
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.Equal("send_failure", activity.GetTagValue(SemanticConventions.AttributeErrorType));
+            Assert.Equal("send_failure", metricTags[SemanticConventions.AttributeErrorType]);
+            Assert.True(enrichmentRanAfterTeardown);
+            var webException = Assert.IsType<WebException>(enrichedException);
+            Assert.Equal(WebExceptionStatus.SendFailure, webException.Status);
+            Assert.Same(transportException, webException.InnerException);
+            Assert.Single(activity.Events);
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+
+        bool CanEnterConnectionMonitor()
+        {
+            if (Monitor.IsEntered(connection) || !Monitor.TryEnter(connection))
+            {
+                return false;
+            }
+
+            Monitor.Exit(connection);
+            return true;
+        }
+    }
+
+    [Fact]
+    public async Task TestConnectionClearUsesRequestAbortExceptionWhenConnectionStatusDiffers()
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
+        var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
+        connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, WebExceptionStatus.Timeout);
+        connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(
+            connection,
+            new WebException("aborted by caller", WebExceptionStatus.RequestCanceled));
+
+        var completion = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meterListener = ListenForDuration((_, duration, _, _) => completion.TrySetResult(duration));
+        using var eventRecords = new ActivitySourceRecorder();
+        Exception? enrichedException = null;
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions
+        {
+            RecordException = true,
+            EnrichWithException = (_, ex) => enrichedException = ex,
+        };
+
+        try
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            request.Method = "POST";
+            request.Timeout = 10000;
+            typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, 1);
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+            using var stream = new MemoryStream();
+            typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
+                .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
+            var writeList = (System.Collections.IList)Activator.CreateInstance(
+                writeListType,
+                BindingFlags.Public | NonPublicInstance,
+                null,
+                [new System.Collections.ArrayList { request }, connection],
+                null)!;
+            lock (connection)
+            {
+                writeList.Clear();
+                Assert.False(completion.Task.IsCompleted);
+            }
+
+            Assert.Same(completion.Task, await Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+            Assert.Null(activity.GetTagValue(SemanticConventions.AttributeErrorType));
+            Assert.Empty(activity.Events);
+            Assert.Null(enrichedException);
+            Assert.True(await completion.Task >= 0);
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+    }
+
+    [Fact]
+    public void TestWrappedCancellationRecordsFailure()
+    {
+        using var eventRecords = new ActivitySourceRecorder();
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        Exception? enrichedException = null;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions
+        {
+            RecordException = true,
+            EnrichWithException = (_, ex) => enrichedException = ex,
+        };
+
+        try
+        {
+            const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            request.Timeout = 10000;
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+            typeof(HttpWebRequest).GetField("_ReadAResult", NonPublicInstance)!.SetValue(request, result);
+
+            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+            var exception = new WebException("request canceled after a transport failure", new IOException("send failed"), WebExceptionStatus.RequestCanceled, null);
+            typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, 1);
+            var lazyResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+            lazyResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, exception);
+            var callback = Assert.IsType<AsyncCallback>(lazyResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result));
+            callback((IAsyncResult)result);
+
+            var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.Equal("request_cancelled", activity.GetTagValue(SemanticConventions.AttributeErrorType));
+            Assert.Single(activity.Events);
+            Assert.Same(exception, enrichedException);
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+    }
+
+    [Fact]
+    public async Task TestParentedRequestCompletionPreservesUnrelatedActivity()
+    {
+        using var eventRecords = new ActivitySourceRecorder();
+        var originalOptions = HttpWebRequestActivitySource.TracingOptions;
+        HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions();
+
+        try
+        {
+            const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            Activity? activityObservedByCallback = null;
+            AsyncCallback originalCallback = _ => activityObservedByCallback = Activity.Current;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, originalCallback], null)!;
+            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+            using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+            HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+            Assert.Same(parent, Activity.Current);
+
+            var clientActivity = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+            Assert.Equal(parent.SpanId, clientActivity.ParentSpanId);
+
+            var lazyAsyncResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+            lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
+            var wrapper = (AsyncCallback)lazyAsyncResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result)!;
+
+            var unrelatedActivity = await Task.Run(
+                () =>
+                {
+                    using var unrelated = new Activity("unrelated").SetIdFormat(ActivityIdFormat.W3C).Start();
+                    wrapper((IAsyncResult)result);
+                    Assert.Same(unrelated, Activity.Current);
+                    return unrelated;
+                },
+                TestContext.Current.CancellationToken);
+
+            Assert.Same(unrelatedActivity, activityObservedByCallback);
+            Assert.Single(eventRecords.Records, record => record.Key == "Stop");
+        }
+        finally
+        {
+            HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+    }
+
+    [Fact]
+    public void TestDefaultPortIsRecordedOnClientDuration()
+    {
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddHttpClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var request = (HttpWebRequest)WebRequest.Create(new Uri("http://127.0.0.1/"));
+        Assert.True(request.RequestUri.IsDefaultPort);
+        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+        HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+        var lazyAsyncResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+        lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
+        var wrapper = (AsyncCallback)lazyAsyncResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result)!;
+        wrapper((IAsyncResult)result);
+
+        meterProvider.ForceFlush();
+        var metric = Assert.Single(metrics, metric => metric.Name == "http.client.request.duration");
+        var points = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            points.Add(point);
+        }
+
+        var metricPoint = Assert.Single(points);
+        var attributes = new Dictionary<string, object?>();
+        foreach (var tag in metricPoint.Tags)
+        {
+            attributes[tag.Key] = tag.Value;
+        }
+
+        Assert.Equal(80, attributes[SemanticConventions.AttributeServerPort]);
+    }
+
+    [Theory]
+    [InlineData(false, "virtual.example", 8080)]
+    [InlineData(true, "origin.example", 80)]
+    public void TestHostOverrideRespectsRequestTargetForm(bool useProxy, string expectedAddress, int expectedPort)
+    {
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddHttpClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+        using var eventRecords = new ActivitySourceRecorder();
+
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(useProxy ? "http://origin.example/" : "http://127.0.0.1/"));
+        request.Proxy = useProxy ? new WebProxy("http://127.0.0.1:8888", false) : null;
+        request.Host = "virtual.example:8080";
+        Assert.True(request.RequestUri.IsDefaultPort);
+        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+        HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+        var startActivity = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+        Assert.Equal(expectedAddress, startActivity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Equal(expectedPort, startActivity.GetTagValue(SemanticConventions.AttributeServerPort));
+
+        var lazyAsyncResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+        lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
+        var wrapper = (AsyncCallback)lazyAsyncResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result)!;
+        wrapper((IAsyncResult)result);
+
+        Assert.Single(eventRecords.Records, record => record.Key == "Stop");
+        meterProvider.ForceFlush();
+        var metric = Assert.Single(metrics, item => item.Name == "http.client.request.duration");
+        var points = new List<MetricPoint>();
+        foreach (var metricPoint in metric.GetMetricPoints())
+        {
+            points.Add(metricPoint);
+        }
+
+        var point = Assert.Single(points);
+        var attributes = new Dictionary<string, object?>();
+        foreach (var tag in point.Tags)
+        {
+            attributes[tag.Key] = tag.Value;
+        }
+
+        Assert.Equal(expectedAddress, attributes[SemanticConventions.AttributeServerAddress]);
+        Assert.Equal(expectedPort, attributes[SemanticConventions.AttributeServerPort]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TestCrossHostRedirectPreservesOriginalMetricAuthority(bool enableTracing)
+    {
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddHttpClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+        using var eventRecords = enableTracing ? new ActivitySourceRecorder() : null;
+
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var request = (HttpWebRequest)WebRequest.Create(new Uri("http://127.0.0.1/"));
+        request.Proxy = null;
+        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+
+        HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
+
+        // A redirect updates the destination URI while RequestUri remains the original URI.
+        typeof(HttpWebRequest).GetField("_Uri", NonPublicInstance)!.SetValue(request, new Uri("http://localhost/"));
+        Assert.Equal("127.0.0.1", request.RequestUri.Host);
+        Assert.Equal("localhost", request.Host);
+
+        var lazyAsyncResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+        lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
+        var wrapper = (AsyncCallback)lazyAsyncResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result)!;
+        wrapper((IAsyncResult)result);
+
+        if (enableTracing)
+        {
+            var activity = Assert.Single(eventRecords!.Records, record => record.Key == "Stop").Value;
+            Assert.Equal("127.0.0.1", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+            Assert.Equal(80, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+        }
+
+        meterProvider.ForceFlush();
+        var metric = Assert.Single(metrics, item => item.Name == "http.client.request.duration");
+        var points = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            points.Add(point);
+        }
+
+        var attributes = new Dictionary<string, object?>();
+        foreach (var tag in Assert.Single(points).Tags)
+        {
+            attributes[tag.Key] = tag.Value;
+        }
+
+        Assert.Equal("127.0.0.1", attributes[SemanticConventions.AttributeServerAddress]);
+        Assert.Equal(80, attributes[SemanticConventions.AttributeServerPort]);
+    }
+
+    [Fact]
+    public async Task TestMetricsOnlyRedirectRecordsOneDuration()
+    {
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddHttpClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl(queryString: "redirects=1")));
+        using var response = (HttpWebResponse)await request.GetResponseAsync();
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        meterProvider.ForceFlush();
+        var metric = Assert.Single(metrics, item => item.Name == "http.client.request.duration");
+        var points = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            points.Add(point);
+        }
+
+        Assert.Equal(1, Assert.Single(points).GetHistogramCount());
     }
 
     /// <summary>
@@ -781,6 +1616,73 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
         Assert.NotEqual(ActivityStatusCode.Unset, exceptionEvent.Value.Status);
         Assert.Null(exceptionEvent.Value.StatusDescription);
+    }
+
+    [Fact]
+    public async Task TestTransientConnectionFailureRetrySucceedsOnce()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var url = $"http://127.0.0.1:{port}/retry";
+
+        var serverTask = Task.Run(
+            async () =>
+            {
+                using var firstConnection = await listener.AcceptTcpClientAsync();
+                using var firstStream = firstConnection.GetStream();
+                await ReadRequestHeaders(firstStream);
+                firstConnection.Client.Shutdown(SocketShutdown.Send);
+
+                using var secondConnection = await listener.AcceptTcpClientAsync();
+                using var secondStream = secondConnection.GetStream();
+                await ReadRequestHeaders(secondStream);
+                var response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                await secondStream.WriteAsync(response, 0, response.Length, TestContext.Current.CancellationToken);
+            },
+            TestContext.Current.CancellationToken);
+
+        try
+        {
+            using var eventRecords = new ActivitySourceRecorder();
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(url));
+            request.Timeout = 10000;
+            request.Proxy = null;
+
+            using var response = (HttpWebResponse)await Task.Run(() => request.GetResponse(), TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using (var reader = new StreamReader(response.GetResponseStream()))
+            {
+                Assert.Equal("ok", reader.ReadToEnd());
+            }
+
+            await serverTask;
+
+            Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Start"));
+            var stoppedActivity = Assert.Single(eventRecords.Records, rec => rec.Key == "Stop").Value;
+            Assert.Equal(ActivityStatusCode.Unset, stoppedActivity.Status);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+
+        static async Task ReadRequestHeaders(NetworkStream stream)
+        {
+            var lastFour = 0;
+            var bytes = new byte[1];
+            for (var i = 0; i < 8192 && lastFour != 0x0D0A0D0A; i++)
+            {
+                if (await stream.ReadAsync(bytes, 0, 1, TestContext.Current.CancellationToken) == 0)
+                {
+                    throw new EndOfStreamException();
+                }
+
+                lastFour = (lastFour << 8) | bytes[0];
+            }
+
+            Assert.Equal(0x0D0A0D0A, lastFour);
+        }
     }
 
     [Fact]
@@ -1097,6 +1999,22 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.Contains("key=value", baggage);
         Assert.Contains("bad%2Fkey=value", baggage);
         Assert.Contains("goodkey=bad%2Fvalue", baggage);
+    }
+
+    private static MeterListener ListenForDuration(MeasurementCallback<double> callback)
+    {
+        var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter == HttpWebRequestActivitySource.WebRequestMeter &&
+                instrument.Name == "http.client.request.duration")
+            {
+                meterListener.EnableMeasurementEvents(instrument);
+            }
+        };
+        listener.SetMeasurementEventCallback(callback);
+        listener.Start();
+        return listener;
     }
 
     private static async Task<bool> WaitForAsync(Func<bool> condition)

@@ -40,6 +40,9 @@ internal static class HttpWebRequestActivitySource
         description: "Duration of HTTP client requests.",
         advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10] });
 
+    private static readonly PropertyInfo? UsesProxySemanticsProperty = typeof(HttpWebRequest).GetProperty("UsesProxySemantics", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly FieldInfo? WebExceptionInternalStatusField = typeof(WebException).GetField("m_InternalStatus", BindingFlags.NonPublic | BindingFlags.Instance);
+
     // All of the objects resolved via reflection used to hook into HttpWebRequest.
     // Populated once during static initialization and non-null only if every required
     // member was resolved; otherwise it remains null and instrumentation is a no-op.
@@ -130,7 +133,7 @@ internal static class HttpWebRequestActivitySource
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AddRequestTagsAndInstrumentRequest(HttpWebRequest request, Activity activity)
+    private static void AddRequestTagsAndInstrumentRequest(HttpWebRequest request, Activity activity, (string Address, int Port) serverAuthority)
     {
         HttpTagHelper.RequestDataHelper.SetActivityDisplayName(activity, request.Method);
 
@@ -139,8 +142,8 @@ internal static class HttpWebRequestActivitySource
             // See the spec: https://github.com/open-telemetry/semantic-conventions/blob/v1.40.0/docs/http/http-spans.md#http-client-span
             HttpTagHelper.RequestDataHelper.SetHttpMethodTag(activity, request.Method);
 
-            activity.SetTag(SemanticConventions.AttributeServerAddress, request.RequestUri.Host);
-            activity.SetTag(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(request.RequestUri.Port, cacheValue: true));
+            activity.SetTag(SemanticConventions.AttributeServerAddress, serverAuthority.Address);
+            activity.SetTag(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(serverAuthority.Port, cacheValue: true));
 
             activity.SetTag(SemanticConventions.AttributeUrlFull, HttpTagHelper.GetUriTagValueFromRequestUri(request.RequestUri, TracingOptions.DisableUrlQueryRedaction));
 
@@ -153,6 +156,66 @@ internal static class HttpWebRequestActivitySource
                 HttpInstrumentationEventSource.Log.EnrichmentException(ex);
             }
         }
+    }
+
+    private static (string Address, int Port) GetServerAuthority(HttpWebRequest request)
+    {
+        var uri = request.RequestUri;
+        var host = request.Host;
+        if (string.Equals(host, uri.Authority, StringComparison.OrdinalIgnoreCase))
+        {
+            return (uri.Host, uri.Port);
+        }
+
+        try
+        {
+            // An HTTP proxy receives an absolute-form request target; its URI authority wins
+            // over Host. HTTPS tunnels use origin-form and return false here.
+            if (UsesProxySemanticsProperty?.GetValue(request) is true)
+            {
+                return (uri.Host, uri.Port);
+            }
+        }
+        catch (Exception ex)
+        {
+            HttpInstrumentationEventSource.Log.ExceptionInitializingInstrumentation(typeof(HttpWebRequestActivitySource).FullName, ex);
+            return (uri.Host, uri.Port);
+        }
+
+        return HttpTagHelper.GetServerAuthority(uri, host);
+    }
+
+    private static bool IsTerminalConnectionException(Exception? exception, bool onceFailed)
+    {
+        if (exception is WebException webException)
+        {
+            // SetResponse retries a Recoverable failure only on its first attempt.
+            var internalStatus = WebExceptionInternalStatusField?.GetValue(webException)?.ToString();
+            return string.Equals(internalStatus, "RequestFatal", StringComparison.Ordinal) ||
+                (onceFailed && string.Equals(internalStatus, "Recoverable", StringComparison.Ordinal));
+        }
+
+        return true;
+    }
+
+    private static Exception GetConnectionFailure(Exception? innerException, WebExceptionStatus? status)
+    {
+        // Connection.PrepareCloseConnectionSocket passes these exception types through. Otherwise it
+        // constructs a WebException from m_Error before clearing the write list. The framework holds
+        // that exception in ConnectionReturnResult, so create a telemetry representation with its
+        // status and cause; this is not the framework's exception instance or exact message.
+        if (innerException is WebException or System.Security.SecurityException)
+        {
+            return innerException;
+        }
+
+        var finalStatus = status is null or WebExceptionStatus.Success
+            ? WebExceptionStatus.ConnectionClosed
+            : status.Value;
+        var message = $"HTTP request failed with {finalStatus}.";
+        return finalStatus is WebExceptionStatus.SecureChannelFailure or WebExceptionStatus.Timeout
+            ? new WebException(message, finalStatus)
+            : new WebException(message, innerException, finalStatus, null);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -201,7 +264,7 @@ internal static class HttpWebRequestActivitySource
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AddExceptionEvent(Exception exception, Activity activity)
+    private static void AddExceptionEvent(Exception exception, Activity activity, DateTime? timestamp = null)
     {
         if (!activity.IsAllDataRequested)
         {
@@ -210,7 +273,7 @@ internal static class HttpWebRequestActivitySource
 
         if (TracingOptions.RecordException)
         {
-            activity.AddException(exception);
+            activity.AddException(exception, timestamp: timestamp is { } time ? new DateTimeOffset(time) : default);
         }
 
         try
@@ -245,6 +308,20 @@ internal static class HttpWebRequestActivitySource
             return;
         }
 
+        var reflection = Reflection;
+        if (reflection != null)
+        {
+            // Metrics-only requests may have no traceparent header to identify a resend.
+            // Their original callback wrapper carries the authority and completion state.
+            var writeResult = reflection.WriteAResultAccessor(request);
+            var readResult = reflection.ReadAResultAccessor(request);
+            if ((writeResult != null && reflection.AsyncCallbackAccessor(writeResult)?.Target is AsyncCallbackWrapper) ||
+                (readResult != null && reflection.AsyncCallbackAccessor(readResult)?.Target is AsyncCallbackWrapper))
+            {
+                return;
+            }
+        }
+
         if (!enableTracing && !HttpClientRequestDuration.Enabled)
         {
             // Tracing and metrics are not enabled, so we can skip generating signals
@@ -255,43 +332,59 @@ internal static class HttpWebRequestActivitySource
             return;
         }
 
+        var callerActivity = Activity.Current;
         var activity = enableTracing
             ? WebRequestActivitySource.StartActivity(ActivityName, ActivityKind.Client)
             : null;
 
-        var activityContext = Activity.Current?.Context ?? default;
-
-        // Propagation must still be done in all cases, to allow
-        // downstream services to continue from parent context, if any.
-        // Eg: Parent could be the Asp.Net activity.
-        InstrumentRequest(request, activityContext);
-
-        var reflection = Reflection;
-        if (reflection is null)
+        try
         {
-            return;
+            var activityContext = Activity.Current?.Context ?? default;
+
+            // Propagation must still be done in all cases, to allow
+            // downstream services to continue from parent context, if any.
+            // Eg: Parent could be the Asp.Net activity.
+            InstrumentRequest(request, activityContext);
+
+            if (reflection is null)
+            {
+                return;
+            }
+
+            // A redirect may later change Host while RequestUri remains the original URI.
+            // Keep the span and metric on one authority snapshot, including metrics-only requests.
+            var serverAuthority = GetServerAuthority(request);
+
+            var asyncContext = reflection.WriteAResultAccessor(request);
+            if (asyncContext != null)
+            {
+                // Flow here is for [Begin]GetRequestStream[Async].
+
+                var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp(), serverAuthority);
+                reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
+            }
+            else
+            {
+                // Flow here is for [Begin]GetResponse[Async] without a prior call to [Begin]GetRequestStream[Async].
+
+                asyncContext = reflection.ReadAResultAccessor(request)!;
+                var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp(), serverAuthority);
+                reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
+            }
+
+            if (activity != null)
+            {
+                AddRequestTagsAndInstrumentRequest(request, activity, serverAuthority);
+            }
         }
-
-        var asyncContext = reflection.WriteAResultAccessor(request);
-        if (asyncContext != null)
+        finally
         {
-            // Flow here is for [Begin]GetRequestStream[Async].
-
-            var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp());
-            reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
-        }
-        else
-        {
-            // Flow here is for [Begin]GetResponse[Async] without a prior call to [Begin]GetRequestStream[Async].
-
-            asyncContext = reflection.ReadAResultAccessor(request)!;
-            var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp());
-            reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
-        }
-
-        if (activity != null)
-        {
-            AddRequestTagsAndInstrumentRequest(request, activity);
+            // The request can finish on a different execution context. Keep the caller's ambient
+            // context intact; the completion callback restores this activity when processing results.
+            if (activity != null && Activity.Current == activity)
+            {
+                Activity.Current = callerActivity is { IsStopped: false } ? callerActivity : null;
+            }
         }
     }
 
@@ -317,7 +410,7 @@ internal static class HttpWebRequestActivitySource
         }
     }
 
-    private static void HookOrProcessResult(HttpWebRequest request)
+    private static void HookOrProcessResult(HttpWebRequest request, object? terminalConnection = null, (Exception? Cause, WebExceptionStatus? Status)? connectionFailure = null)
     {
         var reflection = Reflection;
         if (reflection is null)
@@ -337,26 +430,94 @@ internal static class HttpWebRequestActivitySource
         var readAsyncContext = reflection.ReadAResultAccessor(request);
         if (readAsyncContext == null)
         {
-            // We're still trying to establish the connection (no read has started).
+            if (terminalConnection != null &&
+                reflection.ResultAccessor(writeAsyncContext) is Stream &&
+                writeAsyncContextCallback.TryStartTerminalCompletion())
+            {
+                // The stream result can be published before the write callback runs. Leave the
+                // wrapper in place so the framework still delivers the caller's callback.
+                // No response was requested and this request cannot be retried.
+
+                var exception = GetConnectionFailure(connectionFailure?.Cause, connectionFailure?.Status);
+                var completion = (DateTime.UtcNow, Stopwatch.GetTimestamp(), IsIntentionalAbort(reflection, request, exception));
+
+                // Do not flow the teardown thread's context, which may belong to another request.
+                ThreadPool.UnsafeQueueUserWorkItem(
+                    _ =>
+                    {
+                        try
+                        {
+                            lock (terminalConnection)
+                            {
+                                // Wait for the framework to close the socket. Dispatch only after releasing the monitor.
+                            }
+
+                            ProcessResult(
+                                reflection,
+                                writeAsyncContext,
+                                null,
+                                writeAsyncContextCallback.Activity,
+                                exception,
+                                forceResponseCopy: false,
+                                request,
+                                writeAsyncContextCallback.StartTimestamp,
+                                writeAsyncContextCallback.ServerAuthority,
+                                completion);
+                        }
+                        catch (Exception ex)
+                        {
+                            HttpInstrumentationEventSource.Log.FailedProcessResult(ex);
+                        }
+                    },
+                    null);
+            }
+
+            // Otherwise a response can still be requested or the connection failure may be retried.
             return;
         }
 
-        // Clear our saved callback so we know not to process again.
-        reflection.AsyncCallbackModifier(writeAsyncContext, null);
+        if (!writeAsyncContextCallback.TryHookReadResult())
+        {
+            return;
+        }
 
         if (reflection.EndCalledAccessor.Invoke(readAsyncContext) || readAsyncContext.CompletedSynchronously)
         {
             // We need to process the result directly because the read callback has already fired. Force a copy because response has likely already been disposed.
-            ProcessResult(reflection, readAsyncContext, null, writeAsyncContextCallback.Activity, reflection.ResultAccessor(readAsyncContext)!, true, request, writeAsyncContextCallback.StartTimestamp);
+            if (writeAsyncContextCallback.TryStartCompletion())
+            {
+                ProcessResult(reflection, readAsyncContext, null, writeAsyncContextCallback.Activity, reflection.ResultAccessor(readAsyncContext)!, true, request, writeAsyncContextCallback.StartTimestamp, writeAsyncContextCallback.ServerAuthority);
+            }
+
             return;
         }
 
         // Hook into the result callback if it hasn't already fired.
-        var callback = new AsyncCallbackWrapper(writeAsyncContextCallback.Request, writeAsyncContextCallback.Activity, reflection.AsyncCallbackAccessor(readAsyncContext), writeAsyncContextCallback.StartTimestamp);
+        var callback = new AsyncCallbackWrapper(writeAsyncContextCallback.Request, writeAsyncContextCallback.Activity, reflection.AsyncCallbackAccessor(readAsyncContext), writeAsyncContextCallback.StartTimestamp, writeAsyncContextCallback.ServerAuthority, writeAsyncContextCallback);
         reflection.AsyncCallbackModifier(readAsyncContext, callback.AsyncCallback);
     }
 
-    private static void ProcessResult(ReflectionHolder reflection, IAsyncResult asyncResult, AsyncCallback? asyncCallback, Activity? activity, object result, bool forceResponseCopy, HttpWebRequest request, long startTimestamp)
+    private static bool IsIntentionalAbort(ReflectionHolder reflection, HttpWebRequest request, Exception exception)
+    {
+        // Both explicit abort and timeout use the same aborted state. A finite HttpWebRequest
+        // timeout yields Timeout, while HttpClient sets Timeout.Infinite and uses Abort for both.
+        // The framework can also wrap a transport failure in RequestCanceled.
+        return exception is WebException { Status: WebExceptionStatus.RequestCanceled, Response: null, InnerException: null } &&
+            reflection.AbortedAccessor?.Invoke(request) == 1 &&
+            request.Timeout != Timeout.Infinite;
+    }
+
+    private static void ProcessResult(
+        ReflectionHolder reflection,
+        IAsyncResult asyncResult,
+        AsyncCallback? asyncCallback,
+        Activity? activity,
+        object result,
+        bool forceResponseCopy,
+        HttpWebRequest request,
+        long startTimestamp,
+        (string Address, int Port) serverAuthority,
+        (DateTime EndTimeUtc, long EndTimestamp, bool IntentionalAbort)? completion = null)
     {
         HttpStatusCode? httpStatusCode = null;
         string? errorType = null;
@@ -381,9 +542,9 @@ internal static class HttpWebRequestActivitySource
         {
             if (result is Exception ex)
             {
-                errorType = GetErrorType(ex);
-                if (ex is WebException wexc && wexc.Response is HttpWebResponse hwr)
+                if (ex is WebException { Response: HttpWebResponse hwr })
                 {
+                    errorType = GetErrorType(ex);
                     response = hwr;
                     httpStatusCode = response.StatusCode;
                     protocolVersion = response.ProtocolVersion;
@@ -397,15 +558,16 @@ internal static class HttpWebRequestActivitySource
                     if (activity != null)
                     {
                         AddResponseTags(response, activity);
-                        AddExceptionEvent(ex, activity);
+                        AddExceptionEvent(ex, activity, completion?.EndTimeUtc);
                     }
                 }
-                else
+                else if (!(completion?.IntentionalAbort ?? IsIntentionalAbort(reflection, request, ex)))
                 {
+                    errorType = GetErrorType(ex);
                     activityStatus = ActivityStatusCode.Error;
                     if (activity != null)
                     {
-                        AddExceptionEvent(ex, activity);
+                        AddExceptionEvent(ex, activity, completion?.EndTimeUtc);
                     }
                 }
             }
@@ -481,14 +643,30 @@ internal static class HttpWebRequestActivitySource
             }
         }
 
-        activity?.Stop();
-
-        if (activity is { Parent: null } && completionActivity is { IsStopped: false } && completionActivity != activity)
+        if (activity != null)
         {
-            // Stopping an activity with no parent clears Activity.Current. That is the case when the activity
-            // was started without the context of its caller (see ProcessRequestWithoutAmbientContext), so put
-            // back the activity the completion is running under rather than hide it from the original callback.
-            Activity.Current = completionActivity;
+            try
+            {
+                if (completion is { } recordedCompletion)
+                {
+                    activity.SetEndTime(recordedCompletion.EndTimeUtc);
+                }
+
+                activity.Stop();
+            }
+            catch (Exception ex) when (completion != null)
+            {
+                HttpInstrumentationEventSource.Log.FailedProcessResult(ex);
+            }
+            finally
+            {
+                if (completionActivity != activity)
+                {
+                    // Stopping the request restores its parent, which may be unrelated to the context
+                    // that ran the completion. Leave that context intact for the original callback.
+                    Activity.Current = completionActivity is { IsStopped: false } ? completionActivity : null;
+                }
+            }
         }
 
         if (HttpClientRequestDuration.Enabled)
@@ -500,7 +678,7 @@ internal static class HttpWebRequestActivitySource
             }
             else
             {
-                var endTimestamp = Stopwatch.GetTimestamp();
+                var endTimestamp = completion?.EndTimestamp ?? Stopwatch.GetTimestamp();
                 durationS = (endTimestamp - startTimestamp) / (double)Stopwatch.Frequency;
             }
 
@@ -509,17 +687,14 @@ internal static class HttpWebRequestActivitySource
             var httpMethod = HttpTagHelper.RequestDataHelper.GetNormalizedHttpMethod(request.Method);
             tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeHttpRequestMethod, httpMethod));
 
-            tags.Add(SemanticConventions.AttributeServerAddress, request.RequestUri.Host);
+            tags.Add(SemanticConventions.AttributeServerAddress, serverAuthority.Address);
             tags.Add(SemanticConventions.AttributeUrlScheme, request.RequestUri.Scheme);
             if (protocolVersion != null)
             {
                 tags.Add(SemanticConventions.AttributeNetworkProtocolVersion, RequestDataHelper.GetHttpProtocolVersion(protocolVersion));
             }
 
-            if (!request.RequestUri.IsDefaultPort)
-            {
-                tags.Add(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(request.RequestUri.Port, cacheValue: true));
-            }
+            tags.Add(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(serverAuthority.Port, cacheValue: true));
 
             if (httpStatusCode is { } statusCode)
             {
@@ -631,7 +806,7 @@ internal static class HttpWebRequestActivitySource
             // which allows us to intercept each new HttpWebRequest object added under
             // this Connection.
             var originalArrayList = reflection.WriteListField.GetValue(value) as ArrayList ?? [];
-            var newArrayList = new HttpWebRequestArrayList(originalArrayList);
+            var newArrayList = new HttpWebRequestArrayList(originalArrayList, value);
 
             reflection.WriteListField.SetValue(value, newArrayList);
         }
@@ -1014,7 +1189,7 @@ internal static class HttpWebRequestActivitySource
     /// It also intercepts all HttpWebRequest objects that are about to get removed from
     /// Connection.m_WriteList as they have completed the request.
     /// </summary>
-    private sealed class HttpWebRequestArrayList(ArrayList list) : ArrayListWrapper(list)
+    private sealed class HttpWebRequestArrayList(ArrayList list, object connection) : ArrayListWrapper(list)
     {
         public override int Add(object value)
         {
@@ -1044,11 +1219,29 @@ internal static class HttpWebRequestActivitySource
         public override void Clear()
         {
             var oldList = this.Swap();
+            var reflection = Reflection;
+            var connectionInnerExceptionAccessor = reflection?.ConnectionInnerExceptionAccessor;
+            var connectionErrorAccessor = reflection?.ConnectionErrorAccessor;
+            var abortedAccessor = reflection?.AbortedAccessor;
+            var bodyStartedAccessor = reflection?.BodyStartedAccessor;
+            var onceFailedAccessor = reflection?.OnceFailedAccessor;
+            var connectionException = connectionInnerExceptionAccessor?.Invoke(connection);
+            var connectionStatus = connectionErrorAccessor?.Invoke(connection);
             for (var i = 0; i < oldList.Count; i++)
             {
                 if (oldList[i] is HttpWebRequest request)
                 {
-                    HookOrProcessResult(request);
+                    // Connection retries pipelined requests and single requests whose body has not started.
+                    // A completed request stream on an aborted or non-retryable upload has no later callback.
+                    var terminalWriteFailure = oldList.Count == 1 &&
+                        connectionInnerExceptionAccessor != null &&
+                        abortedAccessor != null &&
+                        bodyStartedAccessor != null &&
+                        (abortedAccessor(request) != 0 ||
+                         (bodyStartedAccessor(request) &&
+                          IsTerminalConnectionException(connectionException, onceFailedAccessor?.Invoke(request) == true)));
+
+                    HookOrProcessResult(request, terminalWriteFailure ? connection : null, (connectionException, connectionStatus));
                 }
             }
         }
@@ -1059,12 +1252,17 @@ internal static class HttpWebRequestActivitySource
     /// </summary>
     private sealed class AsyncCallbackWrapper
     {
-        public AsyncCallbackWrapper(HttpWebRequest request, Activity? activity, AsyncCallback? originalCallback, long startTimestamp)
+        private readonly AsyncCallbackWrapper completionOwner;
+        private int completionState;
+
+        public AsyncCallbackWrapper(HttpWebRequest request, Activity? activity, AsyncCallback? originalCallback, long startTimestamp, (string Address, int Port) serverAuthority, AsyncCallbackWrapper? completionOwner = null)
         {
             this.Request = request;
             this.Activity = activity;
             this.OriginalCallback = originalCallback;
             this.StartTimestamp = startTimestamp;
+            this.ServerAuthority = serverAuthority;
+            this.completionOwner = completionOwner ?? this;
         }
 
         public HttpWebRequest Request { get; }
@@ -1075,27 +1273,41 @@ internal static class HttpWebRequestActivitySource
 
         public long StartTimestamp { get; }
 
+        public (string Address, int Port) ServerAuthority { get; }
+
+        public bool TryHookReadResult() => Interlocked.CompareExchange(ref this.completionOwner.completionState, 1, 0) == 0;
+
+        public bool TryStartTerminalCompletion() => Interlocked.CompareExchange(ref this.completionOwner.completionState, 2, 0) == 0;
+
+        public bool TryStartCompletion() => Interlocked.Exchange(ref this.completionOwner.completionState, 2) != 2;
+
         public void AsyncCallback(IAsyncResult asyncResult)
         {
-            var reflection = Reflection;
-            if (reflection is not null)
+            try
             {
-                var result = reflection.ResultAccessor(asyncResult);
-                if (result is Exception or HttpWebResponse)
+                var reflection = Reflection;
+                if (reflection is not null)
                 {
-                    ProcessResult(
-                        reflection,
-                        asyncResult,
-                        this.OriginalCallback,
-                        this.Activity,
-                        result,
-                        forceResponseCopy: false,
-                        this.Request,
-                        this.StartTimestamp);
+                    var result = reflection.ResultAccessor(asyncResult);
+                    if ((result is Exception or HttpWebResponse) && this.TryStartCompletion())
+                    {
+                        ProcessResult(
+                            reflection,
+                            asyncResult,
+                            this.OriginalCallback,
+                            this.Activity,
+                            result,
+                            forceResponseCopy: false,
+                            this.Request,
+                            this.StartTimestamp,
+                            this.ServerAuthority);
+                    }
                 }
             }
-
-            this.OriginalCallback?.Invoke(asyncResult);
+            finally
+            {
+                this.OriginalCallback?.Invoke(asyncResult);
+            }
         }
     }
 
@@ -1113,8 +1325,13 @@ internal static class HttpWebRequestActivitySource
         public readonly FieldInfo ConnectionListField;
         public readonly Type ConnectionType;
         public readonly FieldInfo WriteListField;
+        public readonly Func<object, Exception?>? ConnectionInnerExceptionAccessor;
+        public readonly Func<object, WebExceptionStatus>? ConnectionErrorAccessor;
         public readonly Func<object, IAsyncResult?> WriteAResultAccessor;
         public readonly Func<object, IAsyncResult?> ReadAResultAccessor;
+        public readonly Func<object, int>? AbortedAccessor;
+        public readonly Func<object, bool>? BodyStartedAccessor;
+        public readonly Func<object, bool>? OnceFailedAccessor;
 
         // LazyAsyncResult & ContextAwareResult
         public readonly Func<object, AsyncCallback?> AsyncCallbackAccessor;
@@ -1147,9 +1364,18 @@ internal static class HttpWebRequestActivitySource
             var connectionListField = connectionGroupType?.GetField("m_ConnectionList", BindingFlags.Instance | BindingFlags.NonPublic);
             var connectionType = systemNetHttpAssembly?.GetType("System.Net.Connection");
             var writeListField = connectionType?.GetField("m_WriteList", BindingFlags.Instance | BindingFlags.NonPublic);
+            var connectionInnerExceptionAccessor = connectionType == null
+                ? null
+                : CreateFieldGetter<Exception?>(connectionType, "m_InnerException", BindingFlags.NonPublic | BindingFlags.Instance);
+            var connectionErrorAccessor = connectionType == null
+                ? null
+                : CreateFieldGetter<WebExceptionStatus>(connectionType, "m_Error", BindingFlags.NonPublic | BindingFlags.Instance);
 
             var writeAResultAccessor = CreateFieldGetter<IAsyncResult?>(typeof(HttpWebRequest), "_WriteAResult", BindingFlags.NonPublic | BindingFlags.Instance);
             var readAResultAccessor = CreateFieldGetter<IAsyncResult?>(typeof(HttpWebRequest), "_ReadAResult", BindingFlags.NonPublic | BindingFlags.Instance);
+            var abortedAccessor = CreateFieldGetter<int>(typeof(HttpWebRequest), "m_Aborted", BindingFlags.NonPublic | BindingFlags.Instance);
+            var bodyStartedAccessor = CreateFieldGetter<bool>(typeof(HttpWebRequest), "m_BodyStarted", BindingFlags.NonPublic | BindingFlags.Instance);
+            var onceFailedAccessor = CreateFieldGetter<bool>(typeof(HttpWebRequest), "m_OnceFailed", BindingFlags.NonPublic | BindingFlags.Instance);
 
             // LazyAsyncResult & ContextAwareResult
             Func<object, AsyncCallback?>? asyncCallbackAccessor = null;
@@ -1251,8 +1477,13 @@ internal static class HttpWebRequestActivitySource
             this.ConnectionListField = connectionListField;
             this.ConnectionType = connectionType;
             this.WriteListField = writeListField;
+            this.ConnectionInnerExceptionAccessor = connectionInnerExceptionAccessor;
+            this.ConnectionErrorAccessor = connectionErrorAccessor;
             this.WriteAResultAccessor = writeAResultAccessor;
             this.ReadAResultAccessor = readAResultAccessor;
+            this.AbortedAccessor = abortedAccessor;
+            this.BodyStartedAccessor = bodyStartedAccessor;
+            this.OnceFailedAccessor = onceFailedAccessor;
             this.AsyncCallbackAccessor = asyncCallbackAccessor;
             this.AsyncCallbackModifier = asyncCallbackModifier;
             this.EndCalledAccessor = endCalledAccessor;
