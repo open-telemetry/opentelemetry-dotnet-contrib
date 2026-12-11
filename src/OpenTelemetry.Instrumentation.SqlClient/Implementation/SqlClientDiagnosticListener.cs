@@ -197,13 +197,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                             break;
                     }
 
-                    var callerActivity = Activity.Current;
-
-                    var activity = SqlTelemetryHelper.ActivitySource.StartActivity(
-                        activityName,
-                        ActivityKind.Client,
-                        default(ActivityContext),
-                        startTags);
+                    var activity = SqlTelemetryHelper.StartActivity(activityName, startTags);
 
                     if (activity == null)
                     {
@@ -211,13 +205,6 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                         this.RecordPendingCommand(command, dataSource, databaseName);
                         return;
                     }
-
-                    // The event which completes an asynchronous command is written on a copy of the
-                    // execution context of the caller, so stopping the activity there cannot restore the
-                    // caller's current activity. Restore it here instead, otherwise the caller is left with
-                    // the activity of the command as its current activity and every command it goes on to
-                    // execute becomes a child of the previous one. The activity is found again by command.
-                    Activity.Current = callerActivity;
 
                     this.activities.Add(command, activity);
                     this.hasTrackedActivities = true;

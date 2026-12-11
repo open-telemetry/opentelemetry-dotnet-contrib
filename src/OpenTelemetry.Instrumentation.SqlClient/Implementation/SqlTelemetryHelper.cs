@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using OpenTelemetry.Trace;
 using ActivitySourceFactory = OpenTelemetry.Trace.ActivitySourceFactory;
 
@@ -69,6 +70,32 @@ internal sealed class SqlTelemetryHelper
         return tags;
     }
 
+    public static Activity? StartActivity(string name, TagList tags)
+    {
+        var current = Activity.Current;
+        if (current is { IsStopped: true })
+        {
+            return StartActivityWithRestoredExecutionContext(name, tags);
+        }
+
+        // Completion can run in another execution context. Detach the command here so that
+        // subsequent commands cannot inherit it from their caller.
+        var activity = ActivitySource.CreateActivity(name, ActivityKind.Client, default(ActivityContext), tags);
+        if (activity == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return activity.Start();
+        }
+        finally
+        {
+            RestoreCurrent(current, activity);
+        }
+    }
+
     /// <summary>
     /// Stops the activity of a command without changing the current activity of the execution context
     /// which the command completes on.
@@ -80,16 +107,67 @@ internal sealed class SqlTelemetryHelper
         // current activity of the execution context which the command completes on.
         var current = Activity.Current;
 
+        if (ReferenceEquals(current, activity))
+        {
+            activity.Stop();
+            return;
+        }
+
+        if (current is { IsStopped: true })
+        {
+            RunWithRestoredExecutionContext(activity.Stop);
+            return;
+        }
+
         try
         {
             activity.Stop();
         }
         finally
         {
-            Activity.Current = current;
+            RestoreCurrent(current, activity.Parent);
         }
     }
 
     internal static double CalculateDurationFromTimestamp(long begin)
         => Stopwatch.GetElapsedTime(begin).TotalSeconds;
+
+    private static Activity? StartActivityWithRestoredExecutionContext(string name, TagList tags)
+    {
+        Activity? activity = null;
+        RunWithRestoredExecutionContext(() =>
+            activity = ActivitySource.StartActivity(name, ActivityKind.Client, default(ActivityContext), tags));
+        return activity;
+    }
+
+    private static void RestoreCurrent(Activity? current, Activity? introduced)
+    {
+        Activity.Current = current;
+
+        // A listener or a concurrent operation can stop a previously live caller. The public setter
+        // refuses stopped activities. If it could not restore the caller, clear the activity this
+        // operation introduced instead of leaving it attached to the caller's context.
+        if (current is { IsStopped: true }
+            && !ReferenceEquals(current, introduced)
+            && ReferenceEquals(Activity.Current, introduced))
+        {
+            Activity.Current = null;
+        }
+    }
+
+    private static void RunWithRestoredExecutionContext(Action action)
+    {
+        // The public Activity.Current setter cannot restore a stopped activity. Run the callback
+        // synchronously in a copy-on-write execution context, as at the start of an async method.
+        // The builder restores the original context even if execution context flow is suppressed.
+        var callback = new ActivityCallback(action);
+        AsyncTaskMethodBuilder.Create().Start(ref callback);
+    }
+
+    private readonly struct ActivityCallback(Action action) : IAsyncStateMachine
+    {
+        public void MoveNext() => action();
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
+    }
 }

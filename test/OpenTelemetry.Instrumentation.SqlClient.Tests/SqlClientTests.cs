@@ -542,6 +542,137 @@ public class SqlClientTests
         Assert.All(activities, x => Assert.Equal(error ? ActivityStatusCode.Error : ActivityStatusCode.Unset, x.Status));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void StoppedCallerDoesNotChainCommands(bool completeOnAnotherContext, bool suppressFlow)
+    {
+        var activities = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        using var listener = new DiagnosticListener(SqlClientInstrumentation.SqlClientDiagnosticListenerName);
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        var callerContext = ExecutionContext.Capture()!;
+        caller.Stop();
+
+        using var completion = new Activity("completion").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var completionContext = ExecutionContext.Capture()!;
+        completion.Stop();
+
+        ExecutionContext.Run(
+            callerContext,
+            _ =>
+            {
+                using AsyncFlowControl? flowControl = suppressFlow ? ExecutionContext.SuppressFlow() : null;
+                Assert.Same(caller, Activity.Current);
+
+                for (var i = 0; i < 3; i++)
+                {
+                    using var command = new FakeDbCommand
+                    {
+                        CommandType = CommandType.StoredProcedure,
+                        CommandText = "SP_GetOrders",
+                        Connection = new FakeDbConnection(),
+                    };
+
+                    var operationId = Guid.NewGuid();
+                    listener.Write(
+                        SqlClientDiagnosticListener.SqlMicrosoftBeforeExecuteCommand,
+                        new { OperationId = operationId, Command = command, Timestamp = (long?)1000000L });
+
+                    var afterBegin = Activity.Current;
+                    if (completeOnAnotherContext)
+                    {
+                        ExecutionContext.Run(completionContext.CreateCopy(), _ => Complete(completion), null);
+                    }
+                    else
+                    {
+                        Complete(caller);
+                    }
+
+                    Assert.Same(caller, afterBegin);
+                    Assert.Same(caller, Activity.Current);
+                    Assert.Equal(suppressFlow, ExecutionContext.IsFlowSuppressed());
+
+                    void Complete(Activity expected)
+                    {
+                        listener.Write(
+                            SqlClientDiagnosticListener.SqlMicrosoftAfterExecuteCommand,
+                            new { OperationId = operationId, Command = command, Timestamp = 2000000L });
+
+                        Assert.Same(expected, Activity.Current);
+                    }
+                }
+            },
+            null);
+
+        Assert.Equal(3, activities.Count);
+        Assert.All(activities, activity =>
+        {
+            Assert.True(activity.IsStopped);
+            Assert.Same(caller, activity.Parent);
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CommandActivityDoesNotLeakWhenStartObserverInterruptsRestoration(bool observerThrows)
+    {
+        var sqlActivitySource = SqlTelemetryHelper.ActivitySource;
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        var callerContext = ExecutionContext.Capture()!;
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source == sqlActivitySource,
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStarted = _ =>
+            {
+                if (observerThrows)
+                {
+                    throw new InvalidOperationException("The listener failed to start the activity.");
+                }
+
+                ExecutionContext.Run(callerContext, _ => caller.Stop(), null);
+            },
+        };
+
+        ActivitySource.AddActivityListener(activityListener);
+
+        if (observerThrows)
+        {
+            Assert.Throws<InvalidOperationException>(() => SqlTelemetryHelper.StartActivity("command", default));
+            Assert.Same(caller, Activity.Current);
+        }
+        else
+        {
+            var activity = SqlTelemetryHelper.StartActivity("command", default);
+            try
+            {
+                Assert.True(caller.IsStopped);
+                Assert.Null(Activity.Current);
+                Assert.Same(caller, activity?.Parent);
+            }
+            finally
+            {
+                if (activity != null)
+                {
+                    SqlTelemetryHelper.StopActivity(activity);
+                }
+            }
+        }
+    }
+
     [Fact]
     public void CallerActivityIsRestoredWhenCommandNeverCompletes()
     {
