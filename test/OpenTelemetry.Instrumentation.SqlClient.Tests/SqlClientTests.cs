@@ -305,6 +305,35 @@ public class SqlClientTests
 
 #if !NETFRAMEWORK
     [Fact]
+    public void InvalidReturnedRowsStatisticsDoNotPreventCommandCompletion()
+    {
+        var activities = new List<Activity>();
+        var metrics = new List<Metric>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddSqlClientInstrumentation(options => options.RecordReturnedRows = true)
+            .AddInMemoryExporter(activities)
+            .Build();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+
+        using var command = new FakeDbCommand
+        {
+            CommandType = CommandType.StoredProcedure,
+            CommandText = "SP_GetOrders",
+            Connection = new FakeDbConnection(),
+        };
+
+        MockCommandExecutor.ExecuteCommand(command, SqlClientLibrary.MicrosoftDataSqlClient, new ThrowingStatistics());
+
+        Assert.True(Assert.Single(activities).IsStopped);
+        Assert.True(meterProvider.ForceFlush());
+        Assert.Single(metrics, metric => metric.Name == "db.client.operation.duration");
+    }
+
+    [Fact]
     public void TracedCommandCompletionKeepsTimestampForNextExecutionOfSameCommand()
     {
         var metrics = new List<Metric>();
@@ -1661,6 +1690,15 @@ public class SqlClientTests
     }
 
 #if !NETFRAMEWORK
+    private sealed class ThrowingStatistics : Hashtable
+    {
+        public override object? this[object key]
+        {
+            get => throw new InvalidOperationException("The statistics entry is unavailable.");
+            set => base[key] = value;
+        }
+    }
+
     private sealed class ChangingDatabaseDbConnection(string database) : FakeDbConnection
     {
         public string CurrentDatabase { get; set; } = database;
