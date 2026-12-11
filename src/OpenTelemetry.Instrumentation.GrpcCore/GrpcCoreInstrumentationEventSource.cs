@@ -24,4 +24,23 @@ internal sealed class GrpcCoreInstrumentationEventSource : EventSource
     {
         this.WriteEvent(2, step, exceptionType);
     }
+
+    [Event(3, Message = "The {0} activity observer failed during RPC completion: {1}.", Level = EventLevel.Warning)]
+    public void CompletionObserverFailed(string operation, string exceptionType)
+    {
+        this.WriteEvent(3, operation, exceptionType);
+    }
+
+    [NonEvent]
+    public void ReportCompletionObserverFailure(string operation, Exception exception)
+    {
+        try
+        {
+            this.CompletionObserverFailed(operation, exception.GetType().Name);
+        }
+        catch (EventSourceException)
+        {
+            // Diagnostics may themselves have a throwing listener.
+        }
+    }
 }

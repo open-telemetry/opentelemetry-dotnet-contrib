@@ -521,6 +521,62 @@ public class GrpcCoreActivityLifetimeTests
         AssertTerminalStatus(listener, "OK");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void BlockingUnaryPreservesTheOutcomeWhenACompletionObserverThrows(bool transportFails, bool exceptionRecorderThrows)
+    {
+        using var caller = new Activity("caller").Start();
+        var testTags = new TestActivityTags();
+        using var recorder = new InterceptorActivityListener(testTags);
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = static source => ReferenceEquals(source, GrpcCoreInstrumentation.ActivitySource),
+            Sample = static (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                if (!exceptionRecorderThrows && testTags.HasTestTags(activity))
+                {
+                    throw new InvalidOperationException("The stop observer failed.");
+                }
+            },
+            ExceptionRecorder = (Activity activity, Exception _, ref TagList _) =>
+            {
+                if (exceptionRecorderThrows && testTags.HasTestTags(activity))
+                {
+                    throw new InvalidOperationException("The exception recorder failed.");
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(observer);
+
+        var transportError = new RpcException(new Status(StatusCode.Unavailable, "transport failure"));
+        var payload = new ThrowingPayload(null);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            RecordException = true,
+        });
+
+        if (transportFails)
+        {
+            Assert.Same(transportError, Assert.Throws<RpcException>(Invoke));
+        }
+        else
+        {
+            Assert.Same(payload, Invoke());
+        }
+
+        AssertTerminalStatus(recorder, transportFails ? "UNAVAILABLE" : "OK");
+        Assert.Same(caller, Activity.Current);
+
+        ThrowingPayload Invoke() => interceptor.BlockingUnaryCall(
+            payload,
+            CreateContext(MethodType.Unary),
+            (_, _) => transportFails ? throw transportError : payload);
+    }
+
     [Fact]
     public async Task ServerHandlerStopsActivityWhenStartObserverThrows()
     {

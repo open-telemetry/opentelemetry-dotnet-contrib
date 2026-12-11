@@ -60,8 +60,18 @@ public class ClientTracingInterceptor : Interceptor
         }
         finally
         {
-            rpcScope?.RestoreParentActivity();
-            rpcScope?.Dispose();
+            try
+            {
+                rpcScope?.RestoreParentActivity();
+            }
+            catch (Exception observerError)
+            {
+                GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity restoration", observerError);
+            }
+            finally
+            {
+                rpcScope?.Dispose();
+            }
         }
     }
 

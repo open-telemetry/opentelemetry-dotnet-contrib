@@ -235,9 +235,12 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
                 this.activity.AddException(exception);
             }
         }
+        catch (Exception observerError)
+        {
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("exception recording", observerError);
+        }
         finally
         {
-            // An exception recorder can throw after the scope has been marked complete.
             this.StopActivity((int)statusCode, markAsCompleted: false);
         }
     }
@@ -416,17 +419,28 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         {
             this.activity.Stop();
         }
+        catch (Exception observerError)
+        {
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity stop", observerError);
+        }
         finally
         {
-            var afterStop = Activity.Current;
-            if (current != this.activity)
+            try
             {
-                RestoreActivity(current, afterStop);
+                var afterStop = Activity.Current;
+                if (current != this.activity)
+                {
+                    RestoreActivity(current, afterStop);
+                }
+                else if (afterStop == this.activity)
+                {
+                    // A throwing stop observer can prevent Stop from clearing the RPC span.
+                    Activity.Current = null;
+                }
             }
-            else if (afterStop == this.activity)
+            catch (Exception observerError)
             {
-                // A throwing stop observer can prevent Stop from clearing the RPC span.
-                Activity.Current = null;
+                GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity restoration", observerError);
             }
         }
     }

@@ -162,7 +162,7 @@ public class RpcScopeTests
 
         try
         {
-            Assert.Same(failure, Assert.Throws<InvalidOperationException>(scope.Complete));
+            scope.Complete();
             Assert.True(activity.IsStopped);
             Assert.Null(Activity.Current);
         }
@@ -190,10 +190,7 @@ public class RpcScopeTests
         Assert.NotNull(activity);
         using var scope = new TestRpcScope(activity, recordException: true);
 
-        var exception = Assert.Throws<InvalidOperationException>(
-            () => scope.CompleteWithException(new InvalidOperationException("The RPC failed.")));
-
-        Assert.Same(failure, exception);
+        scope.CompleteWithException(new InvalidOperationException("The RPC failed."));
         Assert.True(activity.IsStopped);
         Assert.Equal(ActivityStatusCode.Error, activity.Status);
     }

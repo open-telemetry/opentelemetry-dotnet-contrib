@@ -87,6 +87,8 @@ Released 2026-Dec-18
 * Isolated incoming request baggage across awaits when using the SDK's
   ThreadLocal runtime context carrier.
 
+* Preserved RPC outcomes when an activity completion observer throws.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11
