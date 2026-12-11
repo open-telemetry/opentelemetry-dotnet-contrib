@@ -86,14 +86,14 @@ public class ClientTracingInterceptor : Interceptor
             rpcScope.RecordRequest(request);
             responseContinuation = continuation(request, rpcScope.Context);
             var responseHeaders = responseContinuation.ResponseHeadersAsync;
-            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope);
+            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope, responseContinuation.GetStatus);
 
             return new AsyncUnaryCall<TResponse>(
                 responseAsync,
                 responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                responseContinuation.WithBestEffortDispose(rpcScope));
+                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.GetStatus));
         }
         catch (Exception e)
         {
@@ -123,10 +123,10 @@ public class ClientTracingInterceptor : Interceptor
             var clientRequestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
                 rpcScope.RecordRequest,
-                onException: rpcScope.CompleteWithException);
+                rpcScope.CompleteWithException);
 
             var responseHeaders = responseContinuation.ResponseHeadersAsync;
-            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope);
+            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope, responseContinuation.GetStatus);
 
             return new AsyncClientStreamingCall<TRequest, TResponse>(
                 clientRequestStreamProxy,
@@ -134,7 +134,7 @@ public class ClientTracingInterceptor : Interceptor
                 responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                responseContinuation.WithBestEffortDispose(rpcScope));
+                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.GetStatus));
         }
         catch (Exception e)
         {
@@ -164,18 +164,14 @@ public class ClientTracingInterceptor : Interceptor
             rpcScope.RecordRequest(request);
             responseContinuation = continuation(request, rpcScope.Context);
 
-            var responseStreamProxy = new AsyncStreamReaderProxy<TResponse>(
-                responseContinuation.ResponseStream,
-                rpcScope.RecordResponse,
-                rpcScope.Complete,
-                rpcScope.CompleteWithException);
+            var responseStreamProxy = rpcScope.TrackResponseStream(responseContinuation.ResponseStream, responseContinuation.GetStatus);
 
             var call = new AsyncServerStreamingCall<TResponse>(
                 responseStreamProxy,
                 responseContinuation.ResponseHeadersAsync,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                responseContinuation.WithBestEffortDispose(rpcScope));
+                () => rpcScope.DisposeResponseStream(responseContinuation, responseContinuation.GetStatus));
 
             rpcScope.RestoreParentActivity();
             return call;
@@ -209,13 +205,10 @@ public class ClientTracingInterceptor : Interceptor
             var requestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
                 rpcScope.RecordRequest,
-                onException: rpcScope.CompleteWithException);
+                rpcScope.CompleteWithException,
+                exception => rpcScope.ObserveRequestStreamFailure(exception, responseContinuation.GetStatus));
 
-            var responseStreamProxy = new AsyncStreamReaderProxy<TResponse>(
-                responseContinuation.ResponseStream,
-                rpcScope.RecordResponse,
-                rpcScope.Complete,
-                rpcScope.CompleteWithException);
+            var responseStreamProxy = rpcScope.TrackResponseStream(responseContinuation.ResponseStream, responseContinuation.GetStatus);
 
             var call = new AsyncDuplexStreamingCall<TRequest, TResponse>(
                 requestStreamProxy,
@@ -223,7 +216,7 @@ public class ClientTracingInterceptor : Interceptor
                 responseContinuation.ResponseHeadersAsync,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                responseContinuation.WithBestEffortDispose(rpcScope));
+                () => rpcScope.DisposeResponseStream(responseContinuation, responseContinuation.GetStatus));
 
             rpcScope.RestoreParentActivity();
             return call;
@@ -235,14 +228,16 @@ public class ClientTracingInterceptor : Interceptor
         }
     }
 
+    // For unary responses, the native transport settles ResponseAsync after disposal.
+    // The response observer owns completion so cancellation requests do not hide the final status.
     private static Task<TResponse> RestoreCallerAndTrackResponse<TRequest, TResponse>(
         Task<TResponse> response,
-        ClientRpcScope<TRequest, TResponse> scope)
+        ClientRpcScope<TRequest, TResponse> scope,
+        Func<Status> getStatus)
         where TRequest : class
         where TResponse : class
     {
         var callContext = ExecutionContext.Capture();
-        var scheduler = TaskScheduler.Current;
         scope.RestoreParentActivity();
 
         // Start observing the response after restoration succeeds, but keep the context of the RPC.
@@ -258,17 +253,22 @@ public class ClientTracingInterceptor : Interceptor
         Task<TResponse> TrackResponse() => response.ContinueWith(
             responseTask =>
             {
+                TResponse result;
                 try
                 {
-                    var result = responseTask.Result;
+                    result = responseTask.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    scope.CompleteResponseFailure(ex, getStatus);
+                    throw;
+                }
+
+                try
+                {
                     scope.RecordResponse(result);
                     scope.Complete();
                     return result;
-                }
-                catch (AggregateException ex) when (ex.InnerException is { } innerException)
-                {
-                    scope.CompleteWithException(innerException);
-                    throw innerException;
                 }
                 catch (Exception ex)
                 {
@@ -276,7 +276,7 @@ public class ClientTracingInterceptor : Interceptor
                     throw;
                 }
             },
-            scheduler);
+            TaskScheduler.Default);
     }
 
     private static void CleanupFailedHandoff<TRequest, TResponse>(
@@ -324,6 +324,9 @@ public class ClientTracingInterceptor : Interceptor
         /// The parent activity.
         /// </summary>
         private readonly Activity? parentActivity;
+
+        private int pendingResponseReads;
+        private int responseStreamDisposed;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ClientRpcScope{TRequest, TResponse}" /> class.
@@ -413,6 +416,126 @@ public class ClientTracingInterceptor : Interceptor
         public void RestoreParentActivity()
             => RestoreActivity(this.parentActivity, this.RpcActivity);
 
+        public AsyncStreamReaderProxy<TResponse> TrackResponseStream(IAsyncStreamReader<TResponse> reader, Func<Status> getStatus)
+            => new AsyncStreamReaderProxy<TResponse>(
+                reader,
+                this.RecordResponse,
+                this.Complete,
+                this.CompleteWithException,
+                () => Interlocked.Increment(ref this.pendingResponseReads),
+                () =>
+                {
+                    if (Interlocked.Decrement(ref this.pendingResponseReads) == 0 &&
+                        Volatile.Read(ref this.responseStreamDisposed) != 0)
+                    {
+                        this.CompleteAbandonedResponse(getStatus);
+                    }
+                },
+                exception => this.CompleteResponseFailure(exception, getStatus));
+
+        public void CompleteResponseFailure(Exception exception, Func<Status> getStatus)
+        {
+            if (!this.HasOpenActivity)
+            {
+                return;
+            }
+
+            if (exception is RpcException rpcException)
+            {
+                this.CompleteWithException(exception, rpcException.StatusCode);
+                return;
+            }
+
+            var statusCode = TryGetFinalStatus(getStatus);
+            if (statusCode is null or StatusCode.OK)
+            {
+                statusCode = exception is OperationCanceledException ? StatusCode.Cancelled : StatusCode.Unknown;
+            }
+
+            this.CompleteWithException(exception, statusCode.Value);
+        }
+
+        public void DisposeUnaryResponse(IDisposable call, Func<Status> getStatus)
+        {
+            try
+            {
+                call.Dispose();
+            }
+            catch
+            {
+                // A custom interceptor can fail to dispose before settling its response.
+                this.CompleteAbandonedResponse(getStatus);
+                throw;
+            }
+        }
+
+        public void ObserveRequestStreamFailure(Exception exception, Func<Status> getStatus)
+        {
+            if (!this.HasOpenActivity)
+            {
+                return;
+            }
+
+            // The native writer can be cancelled before the final status arrives. It can also
+            // reject a write after an early successful response whose messages remain readable.
+            var statusCode = TryGetFinalStatus(getStatus) ?? (exception as RpcException)?.StatusCode;
+            if (statusCode is { } terminalStatus && terminalStatus != StatusCode.OK)
+            {
+                this.CompleteWithException(exception, terminalStatus);
+            }
+        }
+
+        public void DisposeResponseStream(IDisposable call, Func<Status> getStatus)
+        {
+            var statusCode = this.HasOpenActivity ? TryGetFinalStatus(getStatus) : null;
+            var disposed = false;
+            try
+            {
+                call.Dispose();
+                disposed = true;
+            }
+            finally
+            {
+                if (this.HasOpenActivity)
+                {
+                    statusCode ??= TryGetFinalStatus(getStatus);
+                    if (statusCode is { } terminalStatus)
+                    {
+                        this.Complete(terminalStatus);
+                    }
+                    else if (!disposed)
+                    {
+                        this.Complete(StatusCode.Cancelled);
+                    }
+                    else
+                    {
+                        // Native disposal requests cancellation. A read already in flight can
+                        // still report the final status. Without one there is no public status task.
+                        Interlocked.Exchange(ref this.responseStreamDisposed, 1);
+                        if (Volatile.Read(ref this.pendingResponseReads) == 0)
+                        {
+                            this.CompleteAbandonedResponse(getStatus);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static StatusCode? TryGetFinalStatus(Func<Status> getStatus)
+        {
+            try
+            {
+                return getStatus().StatusCode;
+            }
+            catch (Exception)
+            {
+                // A native call throws InvalidOperationException before the status is available.
+                // A wrapped call can supply its own callback. A failed telemetry probe must not
+                // change application behavior during disposal or after a failed write.
+                return null;
+            }
+        }
+
         private static void CopyHeaders(Metadata original, Metadata copy, ISet<string>? excludedFields)
         {
             foreach (var entry in original)
@@ -468,6 +591,14 @@ public class ClientTracingInterceptor : Interceptor
 
             var fields = propagator.Fields;
             return fields is not null && !headers.Any(entry => fields.Contains(entry.Key, StringComparer.OrdinalIgnoreCase));
+        }
+
+        private void CompleteAbandonedResponse(Func<Status> getStatus)
+        {
+            if (this.HasOpenActivity)
+            {
+                this.Complete(TryGetFinalStatus(getStatus) ?? StatusCode.Cancelled);
+            }
         }
     }
 }

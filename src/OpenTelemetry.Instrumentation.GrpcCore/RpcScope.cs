@@ -102,6 +102,11 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     protected Activity? RpcActivity => this.activity;
 
     /// <summary>
+    /// Gets a value indicating whether a span still needs its terminal status.
+    /// </summary>
+    protected bool HasOpenActivity => this.activity is not null && Volatile.Read(ref this.complete) == 0;
+
+    /// <summary>
     /// Records a request message.
     /// </summary>
     /// <param name="request">The request.</param>
@@ -169,12 +174,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         Guard.ThrowIfNull(exception);
 
-        if (this.activity == null)
-        {
-            return;
-        }
-
-        this.StopActivity(exception);
+        this.CompleteWithException(exception, exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown);
     }
 
     /// <inheritdoc/>
@@ -213,6 +213,32 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             activityToRestore is { IsStopped: true })
         {
             Activity.Current = null;
+        }
+    }
+
+    /// <summary>
+    /// Records a failed RPC with a known terminal status.
+    /// </summary>
+    /// <param name="exception">The exception.</param>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    protected void CompleteWithException(Exception exception, StatusCode statusCode)
+    {
+        if (this.activity is null || !this.TryMarkAsCompleted())
+        {
+            return;
+        }
+
+        try
+        {
+            if (this.activity.IsAllDataRequested && this.recordException)
+            {
+                this.activity.AddException(exception);
+            }
+        }
+        finally
+        {
+            // An exception recorder can throw after the scope has been marked complete.
+            this.StopActivity((int)statusCode, markAsCompleted: false);
         }
     }
 
@@ -402,35 +428,6 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
                 // A throwing stop observer can prevent Stop from clearing the RPC span.
                 Activity.Current = null;
             }
-        }
-    }
-
-    /// <summary>
-    /// Stops the activity.
-    /// </summary>
-    /// <param name="exception">The exception.</param>
-    private void StopActivity(Exception exception)
-    {
-        if (!this.TryMarkAsCompleted() || this.activity is null)
-        {
-            return;
-        }
-
-        var grpcStatusCode = exception is RpcException rpcException
-            ? rpcException.StatusCode
-            : StatusCode.Unknown;
-
-        try
-        {
-            if (this.activity.IsAllDataRequested && this.recordException)
-            {
-                this.activity.AddException(exception);
-            }
-        }
-        finally
-        {
-            // An exception recorder can throw after the scope has been marked complete.
-            this.StopActivity((int)grpcStatusCode, markAsCompleted: false);
         }
     }
 

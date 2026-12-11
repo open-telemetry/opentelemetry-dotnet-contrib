@@ -24,31 +24,35 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     /// <summary>
     /// The on write action.
     /// </summary>
-    private readonly Action<T>? onWrite;
+    private readonly Action<T> onWrite;
 
     /// <summary>
-    /// The on complete action.
+    /// Reports errors from recording a message.
     /// </summary>
-    private readonly Action? onComplete;
+    private readonly Action<Exception> onRecordingException;
 
     /// <summary>
-    /// The on exception action.
+    /// Reports errors from the request stream, if its caller needs them to track completion.
     /// </summary>
-    private readonly Action<Exception>? onException;
+    private readonly Action<Exception>? onTransportException;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ClientStreamWriterProxy{T}"/> class.
     /// </summary>
     /// <param name="writer">The writer.</param>
-    /// <param name="onWrite">The on write action if any.</param>
-    /// <param name="onComplete">The on complete action, if any.</param>
-    /// <param name="onException">The on exception action, if any.</param>
-    public ClientStreamWriterProxy(IClientStreamWriter<T> writer, Action<T>? onWrite = null, Action? onComplete = null, Action<Exception>? onException = null)
+    /// <param name="onWrite">The message recording action.</param>
+    /// <param name="onRecordingException">The message recording error action.</param>
+    /// <param name="onTransportException">The optional request stream error action.</param>
+    public ClientStreamWriterProxy(
+        IClientStreamWriter<T> writer,
+        Action<T> onWrite,
+        Action<Exception> onRecordingException,
+        Action<Exception>? onTransportException = null)
     {
         this.writer = writer;
         this.onWrite = onWrite;
-        this.onComplete = onComplete;
-        this.onException = onException;
+        this.onRecordingException = onRecordingException;
+        this.onTransportException = onTransportException;
     }
 
     /// <inheritdoc/>
@@ -63,12 +67,21 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     {
         try
         {
-            this.onWrite?.Invoke(message);
+            this.onWrite(message);
+        }
+        catch (Exception e)
+        {
+            this.onRecordingException(e);
+            throw;
+        }
+
+        try
+        {
             await this.writer.WriteAsync(message).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            this.onException?.Invoke(e);
+            this.onTransportException?.Invoke(e);
             throw;
         }
     }
@@ -78,12 +91,11 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     {
         try
         {
-            this.onComplete?.Invoke();
             await this.writer.CompleteAsync().ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            this.onException?.Invoke(e);
+            this.onTransportException?.Invoke(e);
             throw;
         }
     }

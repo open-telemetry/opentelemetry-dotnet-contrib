@@ -982,8 +982,13 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
             await Assert.ThrowsAsync<RpcException>(() => clientRequestFunc(client, null));
         }
 
-        var activity = activityListener.Activity;
-
+        // Native gRPC can run the request stream continuation inline before completing
+        // the response task. Yield while waiting so it can notify the response observer.
+        using var timeout = new CancellationTokenSource();
+        var stopped = activityListener.Stopped;
+        Assert.Same(stopped, await Task.WhenAny(stopped, Task.Delay(TimeSpan.FromSeconds(5), timeout.Token)).ConfigureAwait(false));
+        timeout.Cancel();
+        var activity = await stopped.ConfigureAwait(false);
         ValidateCommonActivityTags(
             activity,
             expectedMethodName,

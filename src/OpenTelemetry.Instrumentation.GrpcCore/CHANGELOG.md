@@ -72,6 +72,9 @@ Released 2026-Dec-18
 * Fixed gRPC context propagation across repeated metadata fields and reused
   client headers.
 
+* Fixed client spans reporting a premature status when an asynchronous call
+  is disposed or a streaming write fails before the final status is available.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

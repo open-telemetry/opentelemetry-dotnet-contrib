@@ -93,6 +93,295 @@ public class GrpcCoreActivityLifetimeTests
     }
 
     [Fact]
+    public async Task UnaryDisposalLetsTheResponseDetermineTheFinalStatus()
+    {
+        var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var disposeCount = 0;
+        var call = interceptor.AsyncUnaryCall(
+            new ThrowingPayload(null),
+            CreateContext(MethodType.Unary),
+            (_, _) => new AsyncUnaryCall<ThrowingPayload>(
+                response.Task,
+                Task.FromResult(new Metadata()),
+                static () => throw new InvalidOperationException(),
+                static () => [],
+                () => disposeCount++));
+
+        try
+        {
+            call.Dispose();
+            Assert.Equal(1, disposeCount);
+            Assert.NotNull(listener.Activity);
+            Assert.False(listener.Activity.IsStopped);
+        }
+        finally
+        {
+            response.SetException(new RpcException(new Status(StatusCode.DeadlineExceeded, string.Empty)));
+            await Assert.ThrowsAsync<RpcException>(() => call.ResponseAsync);
+        }
+
+        AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task EarlyRequestStreamCancellationLetsTheResponseDetermineTheFinalStatus(bool duplex, bool completeRequestStream)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var terminal = new RpcException(new Status(StatusCode.DeadlineExceeded, string.Empty));
+        var requestStream = new TestClientStreamWriter(() => Task.FromCanceled(new CancellationToken(true)));
+
+        if (duplex)
+        {
+            using var call = interceptor.AsyncDuplexStreamingCall(
+                CreateContext(MethodType.DuplexStreaming),
+                _ => new AsyncDuplexStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    requestStream,
+                    new TestResponseStreamReader(() => Task.FromException<bool>(terminal)),
+                    Task.FromResult(new Metadata()),
+                    static () => throw new InvalidOperationException(),
+                    static () => [],
+                    static () => { }));
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WriteOrComplete(call.RequestStream));
+            Assert.NotNull(listener.Activity);
+            Assert.False(listener.Activity.IsStopped);
+            Assert.Same(terminal, await Assert.ThrowsAsync<RpcException>(() => call.ResponseStream.MoveNext(CancellationToken.None)));
+        }
+        else
+        {
+            var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var call = interceptor.AsyncClientStreamingCall(
+                CreateContext(MethodType.ClientStreaming),
+                _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    requestStream,
+                    response.Task,
+                    Task.FromResult(new Metadata()),
+                    static () => throw new InvalidOperationException(),
+                    static () => [],
+                    static () => { }));
+
+            try
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WriteOrComplete(call.RequestStream));
+                Assert.NotNull(listener.Activity);
+                Assert.False(listener.Activity.IsStopped);
+            }
+            finally
+            {
+                response.SetException(terminal);
+                Assert.Same(terminal, await Assert.ThrowsAsync<RpcException>(() => call.ResponseAsync));
+            }
+        }
+
+        AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
+
+        Task WriteOrComplete(IClientStreamWriter<ThrowingPayload> stream)
+            => completeRequestStream ? stream.CompleteAsync() : stream.WriteAsync(new ThrowingPayload(null));
+    }
+
+    [Theory]
+    [InlineData(StatusCode.OK, "OK")]
+    [InlineData(StatusCode.Internal, "INTERNAL")]
+    public async Task DuplexWriterUsesConfirmedTransportStatusAndKeepsSuccessfulResponsesReadable(StatusCode finalStatus, string tag)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var failure = finalStatus == StatusCode.OK ? new RpcException(Status.DefaultSuccess) : null;
+        var requestStream = new TestClientStreamWriter(() => failure is null
+            ? Task.FromCanceled(new CancellationToken(true))
+            : Task.FromException(failure));
+        using var call = interceptor.AsyncDuplexStreamingCall(
+            CreateContext(MethodType.DuplexStreaming),
+            _ => new AsyncDuplexStreamingCall<ThrowingPayload, ThrowingPayload>(
+                requestStream,
+                new TestResponseStreamReader(static () => Task.FromResult(false)),
+                Task.FromResult(new Metadata()),
+                () => new Status(finalStatus, string.Empty),
+                static () => [],
+                static () => { }));
+
+        if (finalStatus == StatusCode.OK)
+        {
+            Assert.Same(failure, await Assert.ThrowsAsync<RpcException>(() => call.RequestStream.CompleteAsync()));
+            Assert.NotNull(listener.Activity);
+            Assert.False(listener.Activity.IsStopped);
+            Assert.False(await call.ResponseStream.MoveNext(CancellationToken.None));
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.RequestStream.CompleteAsync());
+        }
+
+        AssertTerminalStatus(listener, tag);
+    }
+
+    [Theory]
+    [InlineData(false, StatusCode.Unknown, false, "UNKNOWN")]
+    [InlineData(true, StatusCode.OK, false, "OK")]
+    [InlineData(false, StatusCode.Internal, true, "INTERNAL")]
+    [InlineData(true, StatusCode.Internal, true, "INTERNAL")]
+    [InlineData(false, null, false, "CANCELLED")]
+    [InlineData(true, null, false, "CANCELLED")]
+    public void ResponseStreamDisposalUsesTheAvailableFinalStatus(
+        bool duplex,
+        StatusCode? finalStatus,
+        bool statusAppearsDuringDispose,
+        string tag)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var headers = Task.FromResult(new Metadata());
+        var reader = new TestResponseStreamReader(static () => throw new InvalidOperationException("The response stream was read on disposal."));
+        var disposeCount = 0;
+        void Dispose() => disposeCount++;
+        Status GetStatus() => finalStatus is { } code && (statusAppearsDuringDispose == (disposeCount != 0))
+            ? new Status(code, string.Empty)
+            : throw new InvalidOperationException("No final status is available.");
+
+        IDisposable call = duplex
+            ? interceptor.AsyncDuplexStreamingCall(
+                CreateContext(MethodType.DuplexStreaming),
+                _ => new AsyncDuplexStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    new TestClientStreamWriter(), reader, headers, GetStatus, static () => [], Dispose))
+            : interceptor.AsyncServerStreamingCall(
+                new ThrowingPayload(null),
+                CreateContext(MethodType.ServerStreaming),
+                (_, _) => new AsyncServerStreamingCall<ThrowingPayload>(reader, headers, GetStatus, static () => [], Dispose));
+
+        call.Dispose();
+
+        Assert.Equal(1, disposeCount);
+        AssertTerminalStatus(listener, tag);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DisposingAResponseStreamLetsAnActiveReadReportTheFinalStatus(bool duplex, bool bufferedResponse)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var read = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new RpcException(new Status(StatusCode.DeadlineExceeded, string.Empty));
+        var transportReader = new TestResponseStreamReader(() => read.Task);
+        var headers = Task.FromResult(new Metadata());
+        var disposeCount = 0;
+        var finished = false;
+        void Dispose() => disposeCount++;
+        Status GetStatus() => finished ? failure.Status : throw new InvalidOperationException();
+
+        IDisposable call;
+        IAsyncStreamReader<ThrowingPayload> responseStream;
+        if (duplex)
+        {
+            var duplexCall = interceptor.AsyncDuplexStreamingCall(
+                CreateContext(MethodType.DuplexStreaming),
+                _ => new AsyncDuplexStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    new TestClientStreamWriter(), transportReader, headers, GetStatus, static () => [], Dispose));
+            call = duplexCall;
+            responseStream = duplexCall.ResponseStream;
+        }
+        else
+        {
+            var serverStreamingCall = interceptor.AsyncServerStreamingCall(
+                new ThrowingPayload(null),
+                CreateContext(MethodType.ServerStreaming),
+                (_, _) => new AsyncServerStreamingCall<ThrowingPayload>(
+                    transportReader, headers, GetStatus, static () => [], Dispose));
+            call = serverStreamingCall;
+            responseStream = serverStreamingCall.ResponseStream;
+        }
+
+        var pendingRead = responseStream.MoveNext(CancellationToken.None);
+        call.Dispose();
+
+        Assert.Equal(1, disposeCount);
+        Assert.NotNull(listener.Activity);
+        Assert.False(listener.Activity.IsStopped);
+        finished = true;
+        if (bufferedResponse)
+        {
+            read.SetResult(true);
+            Assert.True(await pendingRead);
+        }
+        else
+        {
+            read.SetException(failure);
+            Assert.Same(failure, await Assert.ThrowsAsync<RpcException>(() => pendingRead));
+        }
+
+        AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
+    }
+
+    [Fact]
+    public async Task DisposedUnaryResponseCanCompleteWithACanceledTaskAndAnExplicitTransportStatus()
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var call = interceptor.AsyncUnaryCall(
+            new ThrowingPayload(null),
+            CreateContext(MethodType.Unary),
+            (_, _) => new AsyncUnaryCall<ThrowingPayload>(
+                response.Task,
+                Task.FromResult(new Metadata()),
+                static () => new Status(StatusCode.DeadlineExceeded, string.Empty),
+                static () => [],
+                static () => { }));
+
+        call.Dispose();
+        response.TrySetCanceled(TestContext.Current.CancellationToken);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.ResponseAsync);
+        AssertTerminalStatus(listener, "DEADLINE_EXCEEDED");
+    }
+
+    [Fact]
+    public async Task UnaryResponseObserverCanFinishAfterTheCallerSchedulerCloses()
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var payload = new ThrowingPayload(null);
+        var schedulers = new ConcurrentExclusiveSchedulerPair();
+        using var call = await Task.Factory.StartNew(
+            () => interceptor.AsyncUnaryCall(
+                payload,
+                CreateContext(MethodType.Unary),
+                (_, _) => new AsyncUnaryCall<ThrowingPayload>(
+                    response.Task,
+                    Task.FromResult(new Metadata()),
+                    static () => Status.DefaultSuccess,
+                    static () => [],
+                    static () => { })),
+            CancellationToken.None,
+            TaskCreationOptions.None,
+            schedulers.ExclusiveScheduler);
+
+        schedulers.Complete();
+        await schedulers.Completion;
+        response.SetResult(payload);
+
+        Assert.Same(payload, await call.ResponseAsync);
+        AssertTerminalStatus(listener, "OK");
+    }
+
+    [Fact]
     public async Task ServerHandlerStopsActivityWhenStartObserverThrows()
     {
         using var caller = new Activity("caller").Start();
@@ -160,14 +449,28 @@ public class GrpcCoreActivityLifetimeTests
         Assert.Equal(ActivityStatusCode.Error, listener.Activity.Status);
     }
 
-    private sealed class TestClientStreamWriter : IClientStreamWriter<ThrowingPayload>
+    private static void AssertTerminalStatus(InterceptorActivityListener listener, string expected)
+    {
+        Assert.NotNull(listener.Activity);
+        Assert.True(listener.Activity.IsStopped);
+        Assert.Equal(expected, listener.Activity.GetTagItem("rpc.status_code"));
+    }
+
+    private sealed class TestResponseStreamReader(Func<Task<bool>> moveNext) : IAsyncStreamReader<ThrowingPayload>
+    {
+        public ThrowingPayload Current { get; } = new(null);
+
+        public Task<bool> MoveNext(CancellationToken cancellationToken) => moveNext();
+    }
+
+    private sealed class TestClientStreamWriter(Func<Task>? onOperation = null) : IClientStreamWriter<ThrowingPayload>
     {
         public WriteOptions? WriteOptions { get; set; }
 
         public Task WriteAsync(ThrowingPayload message)
-            => throw new InvalidOperationException("The underlying writer was invoked.");
+            => onOperation?.Invoke() ?? throw new InvalidOperationException("The underlying writer was invoked.");
 
-        public Task CompleteAsync() => Task.CompletedTask;
+        public Task CompleteAsync() => onOperation?.Invoke() ?? Task.CompletedTask;
     }
 
     private sealed class ThrowingPayload(InvalidOperationException? failure) : IMessage
