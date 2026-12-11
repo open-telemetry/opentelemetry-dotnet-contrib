@@ -4,8 +4,10 @@
 using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
+using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Wcf.Implementation;
+using OpenTelemetry.Instrumentation.Wcf.Tests.Tools;
 using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Tests;
@@ -16,13 +18,13 @@ public class ClientChannelInstrumentationTests
     [Fact]
     public void AfterRequestCompleted_DisposesSuppressionScopeWhenActivityIsNull()
     {
-        var suppressionScope = new RecordingDisposable();
+        var state = new RequestTelemetryState(suppressDownstreamInstrumentation: true);
+        state.EnterContext();
+        Assert.True(Sdk.SuppressInstrumentation);
 
-        ClientChannelInstrumentation.AfterRequestCompleted(
-            reply: null,
-            new RequestTelemetryState { SuppressionScope = suppressionScope });
+        ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
 
-        Assert.True(suppressionScope.IsDisposed);
+        Assert.False(Sdk.SuppressInstrumentation);
     }
 
     [Fact]
@@ -35,6 +37,206 @@ public class ClientChannelInstrumentationTests
             new RequestTelemetryState { Activity = activity });
 
         Assert.True(activity.IsStopped);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AfterRequestCompleted_ClearsStoppedParentInCopiedContext(bool alreadyStopped)
+    {
+        var callerActivity = Activity.Current;
+        using var parent = new Activity("Parent").Start();
+        using var activity = new Activity("Request").Start();
+        var requestContext = ExecutionContext.Capture();
+        Assert.NotNull(requestContext);
+        Activity.Current = callerActivity;
+        parent.Stop();
+        if (alreadyStopped)
+        {
+            activity.Stop();
+        }
+
+        ExecutionContext.Run(
+            requestContext,
+            _ =>
+            {
+                Assert.Same(activity, Activity.Current);
+                ClientChannelInstrumentation.AfterRequestCompleted(reply: null, new RequestTelemetryState { Activity = activity });
+                Assert.True(activity.IsStopped);
+                Assert.Null(Activity.Current);
+            },
+            state: null);
+    }
+
+    [Fact]
+    public void AfterRequestCompleted_ClearsCurrentStoppedParentInOwningContext()
+    {
+        using var parent = new Activity("Parent").Start();
+        using var activity = new Activity("Request");
+        RequestTelemetryState? state = null;
+        ExecutionContext? requestContext = null;
+        ClientChannelExecutionContext.RunIsolated(() =>
+        {
+            state = new RequestTelemetryState(suppressDownstreamInstrumentation: true)
+            {
+                Activity = activity.Start(),
+            };
+            state.EnterContext();
+            requestContext = ExecutionContext.Capture();
+        });
+        Assert.NotNull(state);
+        Assert.NotNull(requestContext);
+        parent.Stop();
+
+        ExecutionContext.Run(
+            requestContext,
+            _ =>
+            {
+                activity.Stop();
+                Assert.Same(parent, Activity.Current);
+                Assert.True(Sdk.SuppressInstrumentation);
+
+                ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+
+                Assert.Null(Activity.Current);
+                Assert.False(Sdk.SuppressInstrumentation);
+            },
+            state: null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompletedRequest_ClearsStoppedParentWhileRestoringCopiedContext(bool releasingCallback)
+    {
+        var callerActivity = Activity.Current;
+        using var parent = new Activity("Parent").Start();
+        using var activity = new Activity("Request").Start();
+        var requestContext = ExecutionContext.Capture();
+        Assert.NotNull(requestContext);
+        Activity.Current = callerActivity;
+        activity.Stop();
+        parent.Stop();
+
+        var state = new RequestTelemetryState { Activity = activity };
+        Assert.True(state.TryMarkCompleted());
+        ExecutionContext.Run(
+            requestContext,
+            _ =>
+            {
+                Assert.Same(activity, Activity.Current);
+                if (releasingCallback)
+                {
+                    Assert.True(state.ReserveCallbackContext());
+                    state.ReleaseCallbackContext();
+                }
+                else
+                {
+                    state.RestoreOwningContextIfCompleted();
+                }
+
+                Assert.Null(Activity.Current);
+            },
+            state: null);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AfterRequestCompleted_DuplicateRestoresOwningContext(bool stopParent, bool firstCompletionOwnsScope)
+    {
+        const string slotName = "otel.suppress_instrumentation";
+        using var restoreCallerSlot = SuppressInstrumentationScope.Begin(false);
+        if (firstCompletionOwnsScope)
+        {
+            _ = SuppressInstrumentationScope.Enter();
+        }
+
+        var callerSlot = RuntimeContext.GetValue(slotName);
+        using var parent = new Activity("Parent").Start();
+        using var activity = new Activity("Request") { IsAllDataRequested = true };
+        RequestTelemetryState? state = null;
+        ExecutionContext? owningContext = null;
+        ExecutionContext? firstCompletionContext = null;
+        ClientChannelExecutionContext.RunIsolated(() =>
+        {
+            state = new RequestTelemetryState(suppressDownstreamInstrumentation: true)
+            {
+                Activity = activity.Start(),
+                IsOneWay = true,
+            };
+            state.EnterContext();
+            owningContext = ExecutionContext.Capture();
+            firstCompletionContext = ExecutionContext.Capture();
+        });
+        Assert.NotNull(state);
+        Assert.NotNull(owningContext);
+        if (stopParent)
+        {
+            parent.Stop();
+        }
+
+        if (firstCompletionOwnsScope)
+        {
+            Assert.NotNull(firstCompletionContext);
+            ExecutionContext.Run(
+                firstCompletionContext,
+                _ =>
+                {
+                    ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+                    Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
+                },
+                state: null);
+        }
+        else
+        {
+            ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+        }
+
+        Assert.True(activity.IsStopped);
+
+        ExecutionContext.Run(
+            owningContext,
+            _ =>
+            {
+                Assert.Same(activity, Activity.Current);
+                Assert.True(Sdk.SuppressInstrumentation);
+
+                ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state, new TimeoutException());
+
+                Assert.Equal(ActivityStatusCode.Unset, activity.Status);
+                Assert.Same(stopParent ? null : parent, Activity.Current);
+                Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
+            },
+            state: null);
+    }
+
+    [Fact]
+    public void AfterRequestCompleted_DuplicatePreservesForeignStoppedParent()
+    {
+        using var parent = new Activity("Parent").Start();
+        var callerContext = ExecutionContext.Capture();
+        Assert.NotNull(callerContext);
+        using var activity = new Activity("Request").Start();
+        var state = new RequestTelemetryState { Activity = activity };
+        state.EnterContext();
+
+        ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+        parent.Stop();
+
+        ExecutionContext.Run(
+            callerContext,
+            _ =>
+            {
+                Assert.Same(parent, Activity.Current);
+
+                ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+
+                Assert.Same(parent, Activity.Current);
+            },
+            state: null);
     }
 
     [Fact]
@@ -131,6 +333,100 @@ public class ClientChannelInstrumentationTests
         ClientChannelInstrumentation.AfterRequestCompleted(reply, new RequestTelemetryState { Activity = activity });
 
         Assert.Equal(WcfEnrichEventNames.AfterReceiveReply, activity.GetTagItem("enriched.event"));
+    }
+
+    [Fact]
+    public void AfterRequestCompleted_IsolatesForeignReplyEnrichmentBaggage()
+    {
+        const string BaggageSlot = "otel.baggage";
+        const string BaggageKey = "wcf-receiver";
+        _ = Baggage.Current;
+        var originalSlot = RuntimeContext.GetValue(BaggageSlot);
+        var originalActivity = Activity.Current;
+        using var scope = new ActivityScope(enrich: static (activity, eventName, _) =>
+        {
+            if (eventName == WcfEnrichEventNames.AfterReceiveReply)
+            {
+                activity.SetTag(BaggageKey, Baggage.GetBaggage(BaggageKey));
+                _ = Baggage.SetBaggage(BaggageKey, "enrichment");
+            }
+        });
+        using var request = Message.CreateMessage(MessageVersion.Soap11, "urn:request");
+        using var reply = Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
+        RequestTelemetryState? state = null;
+
+        try
+        {
+            RuntimeContext.SetValue(BaggageSlot, null);
+            Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "sender");
+            state = ClientChannelInstrumentation.BeforeSendRequest(request, null);
+            Assert.NotNull(state.Activity);
+            _ = Baggage.SetBaggage(BaggageKey, "updated sender");
+
+            Activity.Current = originalActivity;
+            using var receiver = new Activity("Receiver").Start();
+            RuntimeContext.SetValue(BaggageSlot, null);
+            Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "receiver");
+            var receiverSlot = RuntimeContext.GetValue(BaggageSlot);
+
+            ClientChannelInstrumentation.AfterRequestCompleted(reply, state);
+
+            Assert.True(state.Activity.IsStopped);
+            Assert.Equal("sender", state.Activity.GetTagItem(BaggageKey));
+            Assert.Equal("receiver", Baggage.GetBaggage(BaggageKey));
+            Assert.Same(receiverSlot, RuntimeContext.GetValue(BaggageSlot));
+            Assert.Same(receiver, Activity.Current);
+        }
+        finally
+        {
+            state?.Activity?.Stop();
+            RuntimeContext.SetValue(BaggageSlot, originalSlot);
+            Activity.Current = originalActivity;
+        }
+    }
+
+    [Fact]
+    public void Request_RestoresCallerBaggageAfterEnrichment()
+    {
+        const string BaggageSlot = "otel.baggage";
+        const string BaggageKey = "wcf-caller";
+        _ = Baggage.Current;
+        var originalSlot = RuntimeContext.GetValue(BaggageSlot);
+        using var scope = new ActivityScope(enrich: static (_, eventName, _) =>
+        {
+            if (eventName == WcfEnrichEventNames.BeforeSendRequest)
+            {
+                _ = Baggage.SetBaggage(BaggageKey, "enrichment");
+            }
+        });
+
+        try
+        {
+            RuntimeContext.SetValue(BaggageSlot, null);
+            Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "caller");
+            var callerSlot = RuntimeContext.GetValue(BaggageSlot);
+            var callerActivity = Activity.Current;
+            string? transportBaggage = null;
+
+            using var request = Message.CreateMessage(MessageVersion.Soap11, "urn:request");
+            var transport = RequestChannelProbe.Create(() =>
+            {
+                transportBaggage = Baggage.GetBaggage(BaggageKey);
+                return Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
+            });
+            IRequestChannel channel = new InstrumentedRequestChannel(transport);
+
+            using var reply = channel.Request(request);
+
+            Assert.Equal("enrichment", transportBaggage);
+            Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
+            Assert.Same(callerSlot, RuntimeContext.GetValue(BaggageSlot));
+            Assert.Same(callerActivity, Activity.Current);
+        }
+        finally
+        {
+            RuntimeContext.SetValue(BaggageSlot, originalSlot);
+        }
     }
 
     [Fact]
@@ -333,13 +629,5 @@ public class ClientChannelInstrumentationTests
             this.listener.Dispose();
             WcfInstrumentationActivitySource.Options = null;
         }
-    }
-
-    private sealed class RecordingDisposable : IDisposable
-    {
-        public bool IsDisposed { get; private set; }
-
-        public void Dispose()
-            => this.IsDisposed = true;
     }
 }

@@ -11,13 +11,13 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
 {
     private readonly TimeSpan telemetryTimeout;
 
-    public InstrumentedDuplexChannel(IDuplexChannel inner, TimeSpan telemetryTimeout)
+    public InstrumentedDuplexChannel(IDuplexChannel inner, TimeSpan telemetryTimeout, object? replyCorrelationScope = null)
         : base(inner)
     {
         this.telemetryTimeout = telemetryTimeout;
+        this.ReplyCorrelationScope = replyCorrelationScope ?? new object();
 
-        // Replies are only delivered through this channel, so once it is closed, aborted or faulted
-        // the requests still waiting for one will never complete and must not be tracked any longer.
+        // When this channel closes, clean up the outstanding requests it owns.
         inner.Closed += this.OnChannelClosedOrFaulted;
         inner.Faulted += this.OnChannelClosedOrFaulted;
     }
@@ -27,6 +27,8 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
     public EndpointAddress RemoteAddress => this.Inner.RemoteAddress;
 
     public Uri Via => this.Inner.Via;
+
+    internal object ReplyCorrelationScope { get; }
 
     public void Send(Message message)
     {
@@ -63,7 +65,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         var asyncResult = (AsyncResultWithTelemetryState)result;
         try
         {
-            this.Inner.EndSend(asyncResult.Inner);
+            asyncResult.EndInInnerContext(() => this.Inner.EndSend(asyncResult.Inner));
             if (asyncResult.TelemetryState.IsOneWay)
             {
                 ClientChannelInstrumentation.AfterRequestCompleted(null, asyncResult.TelemetryState);
@@ -84,14 +86,14 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
     public Message Receive()
     {
         var message = this.Inner.Receive();
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
     public Message Receive(TimeSpan timeout)
     {
         var message = this.Inner.Receive(timeout);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
@@ -110,14 +112,14 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         Guard.ThrowIfNull(result);
 
         var message = this.Inner.EndReceive(result);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return message;
     }
 
     public bool TryReceive(TimeSpan timeout, out Message message)
     {
         var returnValue = this.Inner.TryReceive(timeout, out message);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return returnValue;
     }
 
@@ -131,7 +133,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         Guard.ThrowIfNull(result);
 
         var returnValue = this.Inner.EndTryReceive(result, out message);
-        HandleReceivedMessage(message);
+        this.HandleReceivedMessage(message);
         return returnValue;
     }
 
@@ -152,65 +154,9 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         return this.Inner.EndWaitForMessage(result);
     }
 
-    private static void HandleReceivedMessage(Message message)
-    {
-        var telemetryState = RequestTelemetryStateTracker.PopTelemetryState(message);
-        if (telemetryState != null)
-        {
-            ClientChannelInstrumentation.AfterRequestCompleted(message, telemetryState);
-        }
-    }
-
     private static void OnTelemetryStateTimedOut(RequestTelemetryState telemetryState)
     {
         ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState);
-    }
-
-    private static void RunInIsolatedContext(Action action)
-    {
-        // Completing a request stops its activity and ends its instrumentation suppression scope, which
-        // change the ambient context. That must not leak into the thread that closed or faulted the
-        // channel, or that called EndSend, as its own Activity.Current would be replaced.
-        //
-        // Capture() returns null while the flow of the execution context is suppressed, so the flow is
-        // restored to capture a child context. Reapply suppression inside that context so callbacks cannot
-        // flow the caller's AsyncLocal values into queued work, then restore the caller's suppression afterwards.
-        var flowWasSuppressed = ExecutionContext.IsFlowSuppressed();
-        if (flowWasSuppressed)
-        {
-            ExecutionContext.RestoreFlow();
-        }
-
-        try
-        {
-            var executionContext = ExecutionContext.Capture();
-            if (executionContext == null)
-            {
-                action();
-            }
-            else if (flowWasSuppressed)
-            {
-                ExecutionContext.Run(
-                    executionContext,
-                    static state =>
-                    {
-                        using var flowControl = ExecutionContext.SuppressFlow();
-                        ((Action)state!)();
-                    },
-                    action);
-            }
-            else
-            {
-                ExecutionContext.Run(executionContext, static state => ((Action)state!)(), action);
-            }
-        }
-        finally
-        {
-            if (flowWasSuppressed)
-            {
-                _ = ExecutionContext.SuppressFlow();
-            }
-        }
     }
 
     private static void CompleteWithoutReply(RequestTelemetryState telemetryState)
@@ -230,7 +176,22 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         // The channel went away while sending, so no reply will arrive for this request.
         if (telemetryState.MarkSendCompleted())
         {
-            RunInIsolatedContext(() => CompleteWithoutReply(telemetryState));
+            CompleteWithoutReply(telemetryState);
+        }
+        else
+        {
+            // A reply or timeout may have completed the request in another context.
+            telemetryState.RestoreOwningContextIfCompleted();
+        }
+    }
+
+    private void HandleReceivedMessage(Message message)
+    {
+        var telemetryState = RequestTelemetryStateTracker.PopTelemetryState(message, this.ReplyCorrelationScope);
+        if (telemetryState != null)
+        {
+            // A duplex receive can deliver another caller's reply on this thread.
+            ClientChannelInstrumentation.AfterRequestCompleted(message, telemetryState);
         }
     }
 
@@ -242,30 +203,37 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
             return;
         }
 
-        RunInIsolatedContext(() =>
+        foreach (var telemetryState in telemetryStates)
         {
-            foreach (var telemetryState in telemetryStates)
+            // A channel typically faults before the failed send throws. Leave those requests to the
+            // send's failure path, which knows the exception, and complete them here only if it succeeds.
+            if (!telemetryState.TryDeferCompletionWhileSending())
             {
-                // A channel typically faults before the failed send throws. Leave those requests to the
-                // send's failure path, which knows the exception, and complete them here only if it succeeds.
-                if (!telemetryState.TryDeferCompletionWhileSending())
-                {
-                    CompleteWithoutReply(telemetryState);
-                }
+                CompleteWithoutReply(telemetryState);
             }
-        });
+        }
     }
 
     private IAsyncResult SendInternal(Message message, TimeSpan timeout, Func<AsyncCallback?, object?, IAsyncResult> executeSend, AsyncCallback? callback, object? state)
     {
         IAsyncResult? result = null;
+        var callerContext = callback == null ? default : ClientChannelExecutionContext.Capture();
         this.SendInternal(
             message,
             timeout,
             telemetryState =>
             {
-                var asyncCallback = AsyncResultWithTelemetryState.GetAsyncCallback(callback, telemetryState);
-                result = new AsyncResultWithTelemetryState(executeSend(asyncCallback, state), telemetryState);
+                var beginInvocation = callback == null ? null : new ClientChannelExecutionContext.BeginInvocation();
+                var asyncCallback = AsyncResultWithTelemetryState.GetAsyncCallback(callback, telemetryState, callerContext, beginInvocation);
+                try
+                {
+                    result = new AsyncResultWithTelemetryState(executeSend(asyncCallback, state), telemetryState);
+                }
+                finally
+                {
+                    beginInvocation?.Complete();
+                    telemetryState.RestoreOwningContextIfCompleted();
+                }
             },
             completeOneWay: false);
         return result!;
@@ -279,13 +247,18 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
     {
         RequestTelemetryState? telemetryState = null;
 
-        void ExecuteInChildContext(object? unused)
+        void ExecuteInChildContext()
         {
             telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, this.RemoteAddress?.Uri);
             if (!telemetryState.IsOneWay)
             {
                 telemetryState.Owner = this;
+                telemetryState.ReplyCorrelationScope = this.ReplyCorrelationScope;
                 RequestTelemetryStateTracker.PushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
+
+                // WCF assigns an ID before it sends a request expecting a reply. For a raw
+                // send without an ID, only the send completion is observable for telemetry.
+                telemetryState.IsOneWay = telemetryState.MessageId == null;
             }
 
             executeSend(telemetryState);
@@ -306,20 +279,17 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
 
         try
         {
-            var executionContext = ExecutionContext.Capture();
-            if (executionContext == null)
-            {
-                ExecuteInChildContext(null);
-            }
-            else
-            {
-                ExecutionContext.Run(executionContext, ExecuteInChildContext, null);
-            }
+            // A reply may complete on another caller's thread, even when execution-context flow is suppressed.
+            ClientChannelExecutionContext.RunWithDetachedBaggage(ExecuteInChildContext);
         }
         catch (Exception ex)
         {
-            RequestTelemetryStateTracker.RemoveTelemetryState(telemetryState);
-            ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
+            if (telemetryState != null)
+            {
+                RequestTelemetryStateTracker.RemoveTelemetryState(telemetryState);
+                ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
+            }
+
             throw;
         }
     }

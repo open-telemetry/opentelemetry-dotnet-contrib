@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
 using OpenTelemetry.Context.Propagation;
-using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
@@ -16,7 +15,13 @@ internal static class ClientChannelInstrumentation
     {
         if (!ShouldInstrumentRequest(request, out var options))
         {
-            return new() { SuppressionScope = SuppressDownstreamInstrumentation(options) };
+            var filteredState = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true);
+            if (filteredState.SuppressionScope != null)
+            {
+                filteredState.EnterContext();
+            }
+
+            return filteredState;
         }
 
         var action = request.Headers.Action ?? string.Empty;
@@ -32,9 +37,23 @@ internal static class ClientChannelInstrumentation
             parentContext: default,
             tags: CreateActivityTags(options, actionMetadata, remoteAddressUri));
 
-        var suppressionScope = SuppressDownstreamInstrumentation(options);
+        var state = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true)
+        {
+            Activity = activity,
+            IsOneWay = actionMetadata.IsOneWay,
+        };
 
-        if (activity != null)
+        if (activity != null || state.SuppressionScope != null)
+        {
+            state.EnterContext();
+        }
+
+        if (activity == null)
+        {
+            return state;
+        }
+
+        try
         {
             if (!string.IsNullOrEmpty(action))
             {
@@ -75,31 +94,69 @@ internal static class ClientChannelInstrumentation
                 }
             }
         }
-
-        return new RequestTelemetryState
+        catch (Exception ex)
         {
-            SuppressionScope = suppressionScope,
-            Activity = activity,
-            IsOneWay = actionMetadata.IsOneWay,
-        };
+            // The channel cannot finish a request whose telemetry setup never returned.
+            AfterRequestCompleted(null, state, ex);
+            throw;
+        }
+
+        // Capture the immutable value before transport can complete the request in another context.
+        state.RequestBaggage = Baggage.Current;
+        return state;
     }
 
-    public static void AfterRequestCompleted(Message? reply, RequestTelemetryState? state, Exception? exception = null)
+    public static void AfterRequestCompleted(Message? reply, RequestTelemetryState state, Exception? exception = null)
     {
-        Guard.ThrowIfNull(state);
-
-        // Request completion can be attempted more than once, e.g. when a duplex send fails but a
-        // late reply for the same request is received, or when the request times out.
+        // A duplex request can complete through more than one path, such as a timeout and a late reply.
         if (!state.TryMarkCompleted())
         {
+            state.RestoreOwningContextIfCompleted();
             return;
         }
 
-        state.SuppressionScope?.Dispose();
+        var requestBaggage = state.RequestBaggage;
+        state.RequestBaggage = default;
+
+        var canCompleteInCurrentContext = state.CanCompleteInCurrentContext;
+        var ownsCurrentSuppression = state.OwnsCurrentSuppression;
+        state.LeaveContext();
+
+        if (ownsCurrentSuppression)
+        {
+            state.RestoreOwnedSuppression();
+        }
 
         if (state.Activity is not Activity activity)
         {
             return;
+        }
+
+        // Activity can flow even when the SDK's baggage slot is thread-local. Always detach
+        // the request's baggage, while retaining inline activity completion for its owning context.
+        ClientChannelExecutionContext.RunWithBaggageRestoration(
+            () =>
+            {
+                ClientChannelExecutionContext.SetDetachedBaggage(requestBaggage);
+                CompleteRequest(reply, state, activity, exception);
+            },
+            isolateExecutionContext: !canCompleteInCurrentContext);
+    }
+
+    private static void CompleteRequest(Message? reply, RequestTelemetryState state, Activity activity, Exception? exception)
+    {
+        if (activity.IsStopped)
+        {
+            state.RestoreActivityAfterCompletion(restoreStoppedParent: true);
+            return;
+        }
+
+        // An enrichment callback or another execution context may have changed Activity.Current.
+        // Stop the request as current so its completion is delivered to listeners. Foreign callers
+        // are already isolated above, and their ambient activity is restored after this call.
+        if (!ReferenceEquals(Activity.Current, activity))
+        {
+            Activity.Current = activity;
         }
 
         if (activity.IsAllDataRequested)
@@ -133,7 +190,14 @@ internal static class ClientChannelInstrumentation
 
             if (reply != null)
             {
-                activity.SetTag(WcfInstrumentationConstants.AttributeSoapReplyAction, reply.Headers.Action);
+                try
+                {
+                    activity.SetTag(WcfInstrumentationConstants.AttributeSoapReplyAction, reply.Headers.Action);
+                }
+                catch (MessageHeaderException)
+                {
+                    // This tag is optional. Leave reply validation to WCF.
+                }
 
                 if (options?.Enrich is { } enrich)
                 {
@@ -150,6 +214,7 @@ internal static class ClientChannelInstrumentation
         }
 
         activity.Stop();
+        state.RestoreActivityAfterCompletion(restoreStoppedParent: true);
 
         static bool IsErrorResponse(Exception? exception, Message? reply, bool isOneWay)
         {
@@ -211,11 +276,6 @@ internal static class ClientChannelInstrumentation
 
         return tags;
     }
-
-    private static IDisposable? SuppressDownstreamInstrumentation(WcfInstrumentationOptions? options) =>
-        options?.SuppressDownstreamInstrumentation == true
-            ? SuppressInstrumentationScope.Begin()
-            : null;
 
     private static ActionMetadata GetActionMetadata(Message request, string action)
     {
