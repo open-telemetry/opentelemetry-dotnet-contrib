@@ -10,6 +10,10 @@
   (`<task id>-<number>`) from the cgroup file.
   ([#6202](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6202))
 
+* Fall back to the ECS metadata v4 `DockerId` when the AWS ECS resource
+  detector cannot obtain `container.id` from the cgroup file.
+  ([#6141](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6141))
+
 ## 1.21.0
 
 Released 2026-Nov-11
