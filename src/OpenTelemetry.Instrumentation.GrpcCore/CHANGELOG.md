@@ -63,6 +63,9 @@ Released 2026-Dec-18
 
 * Recorded the status assigned by server handlers that return normally.
 
+* Disposed started async client calls when wrapping the call or restoring the
+  caller's activity throws before the call can be returned.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

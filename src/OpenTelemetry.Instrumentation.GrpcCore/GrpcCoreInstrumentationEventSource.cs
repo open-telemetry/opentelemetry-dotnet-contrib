@@ -18,4 +18,10 @@ internal sealed class GrpcCoreInstrumentationEventSource : EventSource
     {
         this.WriteEvent(1, method, limit);
     }
+
+    [Event(2, Message = "The {0} step failed while cleaning up a client call after setup: {1}.", Level = EventLevel.Warning)]
+    public void CallHandoffCleanupFailed(string step, string exceptionType)
+    {
+        this.WriteEvent(2, step, exceptionType);
+    }
 }

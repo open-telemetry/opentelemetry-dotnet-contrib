@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
 using OpenTelemetry.Context.Propagation;
@@ -74,6 +75,7 @@ public class ClientTracingInterceptor : Interceptor
         Guard.ThrowIfNull(continuation);
 
         ClientRpcScope<TRequest, TResponse>? rpcScope = null;
+        AsyncUnaryCall<TResponse>? responseContinuation = null;
 
         try
         {
@@ -82,24 +84,21 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning restore CA2000
             rpcScope.StartActivity(this.options);
             rpcScope.RecordRequest(request);
-            var responseContinuation = continuation(request, rpcScope.Context);
-            var responseAsync = TrackResponse(responseContinuation.ResponseAsync, rpcScope);
+            responseContinuation = continuation(request, rpcScope.Context);
+            var responseHeaders = responseContinuation.ResponseHeadersAsync;
+            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope);
 
             return new AsyncUnaryCall<TResponse>(
                 responseAsync,
-                responseContinuation.ResponseHeadersAsync,
+                responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
                 responseContinuation.WithBestEffortDispose(rpcScope));
         }
         catch (Exception e)
         {
-            rpcScope?.CompleteWithException(e);
+            CleanupFailedHandoff(responseContinuation, rpcScope, e);
             throw;
-        }
-        finally
-        {
-            rpcScope?.RestoreParentActivity();
         }
     }
 
@@ -112,6 +111,7 @@ public class ClientTracingInterceptor : Interceptor
         Guard.ThrowIfNull(continuation);
 
         ClientRpcScope<TRequest, TResponse>? rpcScope = null;
+        AsyncClientStreamingCall<TRequest, TResponse>? responseContinuation = null;
 
         try
         {
@@ -119,30 +119,27 @@ public class ClientTracingInterceptor : Interceptor
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
             rpcScope.StartActivity(this.options);
-            var responseContinuation = continuation(rpcScope.Context);
+            responseContinuation = continuation(rpcScope.Context);
             var clientRequestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
                 rpcScope.RecordRequest,
                 onException: rpcScope.CompleteWithException);
 
-            var responseAsync = TrackResponse(responseContinuation.ResponseAsync, rpcScope);
+            var responseHeaders = responseContinuation.ResponseHeadersAsync;
+            var responseAsync = RestoreCallerAndTrackResponse(responseContinuation.ResponseAsync, rpcScope);
 
             return new AsyncClientStreamingCall<TRequest, TResponse>(
                 clientRequestStreamProxy,
                 responseAsync,
-                responseContinuation.ResponseHeadersAsync,
+                responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
                 responseContinuation.WithBestEffortDispose(rpcScope));
         }
         catch (Exception e)
         {
-            rpcScope?.CompleteWithException(e);
+            CleanupFailedHandoff(responseContinuation, rpcScope, e);
             throw;
-        }
-        finally
-        {
-            rpcScope?.RestoreParentActivity();
         }
     }
 
@@ -156,6 +153,7 @@ public class ClientTracingInterceptor : Interceptor
         Guard.ThrowIfNull(continuation);
 
         ClientRpcScope<TRequest, TResponse>? rpcScope = null;
+        AsyncServerStreamingCall<TResponse>? responseContinuation = null;
 
         try
         {
@@ -164,7 +162,7 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning restore CA2000
             rpcScope.StartActivity(this.options);
             rpcScope.RecordRequest(request);
-            var responseContinuation = continuation(request, rpcScope.Context);
+            responseContinuation = continuation(request, rpcScope.Context);
 
             var responseStreamProxy = new AsyncStreamReaderProxy<TResponse>(
                 responseContinuation.ResponseStream,
@@ -172,21 +170,20 @@ public class ClientTracingInterceptor : Interceptor
                 rpcScope.Complete,
                 rpcScope.CompleteWithException);
 
-            return new AsyncServerStreamingCall<TResponse>(
+            var call = new AsyncServerStreamingCall<TResponse>(
                 responseStreamProxy,
                 responseContinuation.ResponseHeadersAsync,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
                 responseContinuation.WithBestEffortDispose(rpcScope));
+
+            rpcScope.RestoreParentActivity();
+            return call;
         }
         catch (Exception e)
         {
-            rpcScope?.CompleteWithException(e);
+            CleanupFailedHandoff(responseContinuation, rpcScope, e);
             throw;
-        }
-        finally
-        {
-            rpcScope?.RestoreParentActivity();
         }
     }
 
@@ -199,6 +196,7 @@ public class ClientTracingInterceptor : Interceptor
         Guard.ThrowIfNull(continuation);
 
         ClientRpcScope<TRequest, TResponse>? rpcScope = null;
+        AsyncDuplexStreamingCall<TRequest, TResponse>? responseContinuation = null;
 
         try
         {
@@ -206,7 +204,7 @@ public class ClientTracingInterceptor : Interceptor
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
             rpcScope.StartActivity(this.options);
-            var responseContinuation = continuation(rpcScope.Context);
+            responseContinuation = continuation(rpcScope.Context);
 
             var requestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
@@ -219,31 +217,45 @@ public class ClientTracingInterceptor : Interceptor
                 rpcScope.Complete,
                 rpcScope.CompleteWithException);
 
-            return new AsyncDuplexStreamingCall<TRequest, TResponse>(
+            var call = new AsyncDuplexStreamingCall<TRequest, TResponse>(
                 requestStreamProxy,
                 responseStreamProxy,
                 responseContinuation.ResponseHeadersAsync,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
                 responseContinuation.WithBestEffortDispose(rpcScope));
+
+            rpcScope.RestoreParentActivity();
+            return call;
         }
         catch (Exception e)
         {
-            rpcScope?.CompleteWithException(e);
+            CleanupFailedHandoff(responseContinuation, rpcScope, e);
             throw;
-        }
-        finally
-        {
-            rpcScope?.RestoreParentActivity();
         }
     }
 
-    private static Task<TResponse> TrackResponse<TRequest, TResponse>(
+    private static Task<TResponse> RestoreCallerAndTrackResponse<TRequest, TResponse>(
         Task<TResponse> response,
         ClientRpcScope<TRequest, TResponse> scope)
         where TRequest : class
         where TResponse : class
-        => response.ContinueWith(
+    {
+        var callContext = ExecutionContext.Capture();
+        var scheduler = TaskScheduler.Current;
+        scope.RestoreParentActivity();
+
+        // Start observing the response after restoration succeeds, but keep the context of the RPC.
+        if (callContext is null)
+        {
+            return TrackResponse();
+        }
+
+        Task<TResponse>? trackedResponse = null;
+        ExecutionContext.Run(callContext, _ => trackedResponse = TrackResponse(), null);
+        return trackedResponse!;
+
+        Task<TResponse> TrackResponse() => response.ContinueWith(
             responseTask =>
             {
                 try
@@ -264,7 +276,40 @@ public class ClientTracingInterceptor : Interceptor
                     throw;
                 }
             },
-            TaskScheduler.Current);
+            scheduler);
+    }
+
+    private static void CleanupFailedHandoff<TRequest, TResponse>(
+        IDisposable? call,
+        ClientRpcScope<TRequest, TResponse>? scope,
+        Exception failure)
+        where TRequest : class
+        where TResponse : class
+    {
+        // Each cleanup must run even if an observer or transport throws. The caller sees the handoff failure.
+        TryCleanup("span completion", () => scope?.CompleteWithException(failure));
+        TryCleanup("call disposal", () => call?.Dispose());
+        TryCleanup("activity restoration", () => scope?.RestoreParentActivity());
+
+        static void TryCleanup(string step, Action cleanup)
+        {
+            try
+            {
+                cleanup();
+            }
+            catch (Exception cleanupException)
+            {
+                try
+                {
+                    GrpcCoreInstrumentationEventSource.Log.CallHandoffCleanupFailed(step, cleanupException.GetType().Name);
+                }
+                catch (EventSourceException)
+                {
+                    // A legacy framework listener can throw while receiving the cleanup diagnostic.
+                }
+            }
+        }
+    }
 
     /// <summary>
     /// A class to help track the lifetime of a client-side RPC.
