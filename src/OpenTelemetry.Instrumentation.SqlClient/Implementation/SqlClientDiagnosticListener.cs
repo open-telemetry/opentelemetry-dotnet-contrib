@@ -576,9 +576,9 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
     private void RecordDuration(Activity? activity, object? payload, bool hasError = false)
     {
-        // The pending command is always consumed, even when metrics are disabled, so that
-        // entries cannot accumulate for the lifetime of the listener.
-        var pendingCommand = this.TakePendingCommand(payload);
+        // Each execution uses either an activity or a pending timestamp. An activity stop
+        // observer can start another execution of the same command before this metric records.
+        var pendingCommand = activity == null ? this.TakePendingCommand(payload) : null;
 
         if (SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
         {

@@ -305,6 +305,82 @@ public class SqlClientTests
 
 #if !NETFRAMEWORK
     [Fact]
+    public void TracedCommandCompletionKeepsTimestampForNextExecutionOfSameCommand()
+    {
+        var metrics = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddSqlClientInstrumentation()
+            .Build();
+        using var source = new DiagnosticListener(SqlClientInstrumentation.SqlClientDiagnosticListenerName);
+        using var command = new FakeDbCommand
+        {
+            CommandType = CommandType.StoredProcedure,
+            CommandText = "SP_GetOrders",
+        };
+
+        var firstOperationId = Guid.NewGuid();
+        var nextOperationId = Guid.NewGuid();
+        var activitySource = SqlTelemetryHelper.ActivitySource;
+        var stopObserved = false;
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = activitySourceName => activitySourceName == activitySource,
+            ActivityStopped = _ =>
+            {
+                // Start a later execution after the provider has completed the first one,
+                // but before its stop callback returns. The new execution collects only metrics.
+                tracerProvider.Dispose();
+                WriteBegin(nextOperationId);
+                stopObserved = true;
+            },
+        };
+
+        ActivitySource.AddActivityListener(observer);
+        WriteBegin(firstOperationId);
+        WriteEnd(firstOperationId);
+        Assert.True(stopObserved);
+        WriteEnd(nextOperationId);
+
+        Assert.True(meterProvider.ForceFlush());
+        var metric = Assert.Single(metrics, m => m.Name == "db.client.operation.duration");
+        var metricPoints = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            metricPoints.Add(point);
+        }
+
+        Assert.Equal(2, Assert.Single(metricPoints).GetHistogramCount());
+
+        void WriteBegin(Guid operationId) =>
+            source.Write(
+                SqlClientDiagnosticListener.SqlMicrosoftBeforeExecuteCommand,
+                new
+                {
+                    OperationId = operationId,
+                    Operation = "ExecuteNonQuery",
+                    Command = command,
+                    Timestamp = (long?)1000000,
+                });
+
+        void WriteEnd(Guid operationId) =>
+            source.Write(
+                SqlClientDiagnosticListener.SqlMicrosoftAfterExecuteCommand,
+                new
+                {
+                    OperationId = operationId,
+                    Operation = "ExecuteNonQuery",
+                    Command = command,
+                    Statistics = (IDictionary?)null,
+                    Timestamp = 2000000L,
+                });
+    }
+
+    [Fact]
     public void MetricDurationUsesPerCommandStartTimestampForReEntrantCommands()
     {
         var metrics = new List<Metric>();
