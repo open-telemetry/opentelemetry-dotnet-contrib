@@ -225,6 +225,60 @@ public class SqlClientTests
         Assert.Equal(stoppedActivity.Duration.TotalSeconds, metricPoint.GetHistogramSum());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ThrowingStartObserverClosesTheIncompleteSpanWithoutExportingIt(bool stoppedCaller)
+    {
+        var exported = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(exported)
+            .Build();
+
+        var sqlActivitySource = SqlTelemetryHelper.ActivitySource;
+        var started = new List<Activity>();
+        var stopped = new List<Activity>();
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = source => source == sqlActivitySource,
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStarted = activity =>
+            {
+                started.Add(activity);
+                throw new InvalidOperationException("The listener failed to observe the started activity.");
+            },
+            ActivityStopped = stopped.Add,
+        };
+
+        ActivitySource.AddActivityListener(observer);
+
+        using var caller = new Activity("caller").Start();
+        if (stoppedCaller)
+        {
+            var callerContext = ExecutionContext.Capture()!;
+            caller.Stop();
+            ExecutionContext.Run(callerContext, _ => ExecuteCommand(), null);
+        }
+        else
+        {
+            ExecuteCommand();
+        }
+
+        var activity = Assert.Single(started);
+        Assert.Same(activity, Assert.Single(stopped));
+        Assert.True(activity.IsStopped);
+        Assert.Empty(exported);
+
+        void ExecuteCommand()
+        {
+            Assert.Same(caller, Activity.Current);
+            MockCommandExecutor.ExecuteCommand(TestConnectionString, CommandType.StoredProcedure, "SP_GetOrders", false, SqlClientLibrary.MicrosoftDataSqlClient);
+            Assert.Same(caller, Activity.Current);
+        }
+    }
+
     [Fact]
     public void CurrentCommandActivityUnwindsToItsParentWhenStopObserverThrows()
     {

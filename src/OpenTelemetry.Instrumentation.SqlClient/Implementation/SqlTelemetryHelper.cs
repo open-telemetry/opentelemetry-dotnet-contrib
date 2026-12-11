@@ -88,7 +88,7 @@ internal sealed class SqlTelemetryHelper
 
         try
         {
-            return activity.Start();
+            return StartCommandActivity(activity);
         }
         finally
         {
@@ -147,8 +147,35 @@ internal sealed class SqlTelemetryHelper
     {
         Activity? activity = null;
         RunWithRestoredExecutionContext(() =>
-            activity = ActivitySource.StartActivity(name, ActivityKind.Client, default(ActivityContext), tags));
+        {
+            if (ActivitySource.CreateActivity(name, ActivityKind.Client, default(ActivityContext), tags) is { } created)
+            {
+                activity = StartCommandActivity(created);
+            }
+        });
+
         return activity;
+    }
+
+    private static Activity StartCommandActivity(Activity activity)
+    {
+        try
+        {
+            return activity.Start();
+        }
+        catch
+        {
+            if (activity.Id != null && !activity.IsStopped)
+            {
+                // ActivityStarted can throw after the span becomes current but before the
+                // command can track it. Close it without exporting a partially initialized span.
+                activity.IsAllDataRequested = false;
+                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
+                StopActivity(activity);
+            }
+
+            throw;
+        }
     }
 
     private static void RestoreCurrent(Activity? current, Activity? introduced)
