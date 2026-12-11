@@ -97,8 +97,7 @@ internal sealed class SqlTelemetryHelper
     }
 
     /// <summary>
-    /// Stops the activity of a command without changing the current activity of the execution context
-    /// which the command completes on.
+    /// Stops the activity of a command and preserves an unrelated current activity when it completes.
     /// </summary>
     /// <param name="activity">The activity of the command.</param>
     public static void StopActivity(Activity activity)
@@ -106,26 +105,38 @@ internal sealed class SqlTelemetryHelper
         // Stopping an activity sets the current activity to its parent, which is not necessarily the
         // current activity of the execution context which the command completes on.
         var current = Activity.Current;
-
-        if (ReferenceEquals(current, activity))
-        {
-            activity.Stop();
-            return;
-        }
-
-        if (current is { IsStopped: true })
-        {
-            RunWithRestoredExecutionContext(activity.Stop);
-            return;
-        }
+        var isCurrent = ReferenceEquals(current, activity);
 
         try
         {
-            activity.Stop();
+            if (!isCurrent && current is { IsStopped: true })
+            {
+                RunWithRestoredExecutionContext(activity.Stop);
+                return;
+            }
+
+            try
+            {
+                activity.Stop();
+            }
+            finally
+            {
+                if (!isCurrent)
+                {
+                    RestoreCurrent(current, activity.Parent);
+                }
+                else if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
+                {
+                    // A throwing stop observer can prevent Activity.Stop from unwinding this span.
+                    RestoreCurrent(activity.Parent, activity);
+                }
+            }
         }
-        finally
+        catch (Exception ex)
         {
-            RestoreCurrent(current, activity.Parent);
+            // The duration is already set when Activity.Stop notifies observers. Let the completion
+            // handler record its metric even if an observer fails.
+            SqlClientInstrumentationEventSource.Log.UnknownErrorProcessingEvent(nameof(SqlTelemetryHelper), nameof(StopActivity), ex);
         }
     }
 

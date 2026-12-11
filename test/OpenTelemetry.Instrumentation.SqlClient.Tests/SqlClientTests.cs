@@ -176,6 +176,79 @@ public class SqlClientTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CommandDurationIsRecordedWhenStopObserverThrows(bool error)
+    {
+        var metrics = new List<Metric>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddSqlClientInstrumentation()
+            .Build();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(metrics)
+            .Build();
+
+        Activity? stoppedActivity = null;
+        var sqlActivitySource = SqlTelemetryHelper.ActivitySource;
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = source => source == sqlActivitySource,
+            ActivityStopped = activity =>
+            {
+                stoppedActivity = activity;
+                throw new InvalidOperationException("The listener failed to observe the stopped activity.");
+            },
+        };
+
+        ActivitySource.AddActivityListener(observer);
+
+        using var caller = new Activity("caller").Start();
+        MockCommandExecutor.ExecuteCommand(TestConnectionString, CommandType.StoredProcedure, "SP_GetOrders", error, SqlClientLibrary.MicrosoftDataSqlClient);
+
+        Assert.Same(caller, Activity.Current);
+        Assert.NotNull(stoppedActivity);
+        Assert.True(stoppedActivity.IsStopped);
+        Assert.True(meterProvider.ForceFlush());
+
+        var metric = Assert.Single(metrics, m => m.Name == "db.client.operation.duration");
+        var metricPoints = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            metricPoints.Add(point);
+        }
+
+        var metricPoint = Assert.Single(metricPoints);
+        Assert.Equal(1, metricPoint.GetHistogramCount());
+        Assert.Equal(stoppedActivity.Duration.TotalSeconds, metricPoint.GetHistogramSum());
+    }
+
+    [Fact]
+    public void CurrentCommandActivityUnwindsToItsParentWhenStopObserverThrows()
+    {
+        var sqlActivitySource = SqlTelemetryHelper.ActivitySource;
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = source => source == sqlActivitySource,
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ => throw new InvalidOperationException("The listener failed to observe the stopped activity."),
+        };
+
+        ActivitySource.AddActivityListener(observer);
+
+        using var caller = new Activity("caller").Start();
+        using var activity = SqlTelemetryHelper.StartActivity("command", default);
+        Assert.NotNull(activity);
+        Activity.Current = activity;
+
+        SqlTelemetryHelper.StopActivity(activity);
+
+        Assert.True(activity.IsStopped);
+        Assert.Same(caller, Activity.Current);
+    }
+
 #if !NETFRAMEWORK
     [Fact]
     public void MetricDurationUsesPerCommandStartTimestampForReEntrantCommands()
