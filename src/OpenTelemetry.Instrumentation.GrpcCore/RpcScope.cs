@@ -495,10 +495,23 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             new("name", "message"),
             new(SemanticConventions.AttributeMessageType, sent ? "SENT" : "RECEIVED"),
             new(SemanticConventions.AttributeMessageId, request ? this.requestMessageCounter : this.responseMessageCounter),
-
-            // The compressed size is not set, because an interceptor sees the message before compression.
-            new(SemanticConventions.AttributeMessageUncompressedSize, message.CalculateSize()),
         ]);
+
+        int? uncompressedSize = null;
+        try
+        {
+            uncompressedSize = message.CalculateSize();
+        }
+        catch (Exception)
+        {
+            // A custom marshaller can process the message independently of CalculateSize.
+            // Keep the event and leave the RPC result to the application and transport.
+        }
+
+        if (uncompressedSize is { } size)
+        {
+            attributes.Add(SemanticConventions.AttributeMessageUncompressedSize, size);
+        }
 
         this.activity.AddEvent(new ActivityEvent(eventName, default, attributes));
     }

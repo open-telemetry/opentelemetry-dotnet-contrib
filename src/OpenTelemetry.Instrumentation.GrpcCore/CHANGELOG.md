@@ -78,6 +78,9 @@ Released 2026-Dec-18
 * Forwarded cancellable writes through client and server stream proxies on
   runtimes that support the gRPC cancellation-token overload.
 
+* Kept message recording from failing an RPC when a protobuf message cannot
+  report its size.
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

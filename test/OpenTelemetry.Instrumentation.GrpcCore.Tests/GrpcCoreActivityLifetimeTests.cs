@@ -87,10 +87,10 @@ public class GrpcCoreActivityLifetimeTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ResponseCallStopsActivityWhenMessageRecordingFails(bool clientStreaming)
+    public async Task ResponseCallSucceedsWhenMessageSizeCannotBeMeasured(bool clientStreaming)
     {
-        var failure = new InvalidOperationException("Could not measure the response.");
-        var response = Task.FromResult(new ThrowingPayload(failure));
+        var payload = new ThrowingPayload(new InvalidOperationException("Could not measure the response."));
+        var response = Task.FromResult(payload);
         var testTags = new TestActivityTags();
         var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
         {
@@ -111,7 +111,7 @@ public class GrpcCoreActivityLifetimeTests
                     static () => [],
                     static () => { }));
 
-            await AssertResponseFailedAndActivityStopped(call.ResponseAsync, listener, failure);
+            Assert.Same(payload, await call.ResponseAsync);
         }
         else
         {
@@ -125,14 +125,20 @@ public class GrpcCoreActivityLifetimeTests
                     static () => [],
                     static () => { }));
 
-            await AssertResponseFailedAndActivityStopped(call.ResponseAsync, listener, failure);
+            Assert.Same(payload, await call.ResponseAsync);
         }
+
+        AssertTerminalStatus(listener, "OK");
+        AssertUnmeasuredMessageEvent(listener, "RECEIVED");
     }
 
-    [Fact]
-    public async Task ClientStreamingStopsActivityWhenRequestRecordingFails()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClientStreamingWritesWhenMessageSizeCannotBeMeasured(bool transportFails)
     {
-        var failure = new InvalidOperationException("Could not measure the request.");
+        var payload = new ThrowingPayload(new InvalidOperationException("Could not measure the request."));
+        var nativeFailure = new RpcException(new Status(StatusCode.Aborted, string.Empty));
         var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
         var testTags = new TestActivityTags();
         var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
@@ -141,28 +147,47 @@ public class GrpcCoreActivityLifetimeTests
             RecordMessageEvents = true,
         });
 
+        var writes = 0;
+        var writer = new TestClientStreamWriter(() =>
+        {
+            writes++;
+            return transportFails ? Task.FromException(nativeFailure) : Task.CompletedTask;
+        });
         using var listener = new InterceptorActivityListener(testTags);
         using var call = interceptor.AsyncClientStreamingCall(
             CreateContext(MethodType.ClientStreaming),
             _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
-                new TestClientStreamWriter(),
+                writer,
                 response.Task,
                 Task.FromResult(new Metadata()),
                 static () => Status.DefaultSuccess,
                 static () => [],
                 () => response.TrySetResult(new ThrowingPayload(null))));
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-#if NET
-            () => call.RequestStream.WriteAsync(new ThrowingPayload(failure), CancellationToken.None));
-#else
-            () => call.RequestStream.WriteAsync(new ThrowingPayload(failure)));
-#endif
+        if (transportFails)
+        {
+            Assert.Same(nativeFailure, await Assert.ThrowsAsync<RpcException>(WriteRequest));
+            response.SetException(nativeFailure);
+            Assert.Same(nativeFailure, await Assert.ThrowsAsync<RpcException>(() => call.ResponseAsync));
+        }
+        else
+        {
+            await WriteRequest();
+            var expectedResponse = new ThrowingPayload(null);
+            response.SetResult(expectedResponse);
+            Assert.Same(expectedResponse, await call.ResponseAsync);
+        }
 
-        Assert.Same(failure, exception);
-        Assert.NotNull(listener.Activity);
-        Assert.True(listener.Activity.IsStopped);
-        Assert.Equal(ActivityStatusCode.Error, listener.Activity.Status);
+        Assert.Equal(1, writes);
+        AssertTerminalStatus(listener, transportFails ? "ABORTED" : "OK");
+        AssertUnmeasuredMessageEvent(listener, "SENT");
+
+        Task WriteRequest()
+#if NET
+            => call.RequestStream.WriteAsync(payload, CancellationToken.None);
+#else
+            => call.RequestStream.WriteAsync(payload);
+#endif
     }
 
     [Fact]
@@ -509,17 +534,13 @@ public class GrpcCoreActivityLifetimeTests
         return new ClientInterceptorContext<ThrowingPayload, ThrowingPayload>(method, "localhost", default);
     }
 
-    private static async Task AssertResponseFailedAndActivityStopped(
-        Task<ThrowingPayload> response,
-        InterceptorActivityListener listener,
-        InvalidOperationException failure)
+    private static void AssertUnmeasuredMessageEvent(InterceptorActivityListener listener, string direction)
     {
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => response);
-
-        Assert.Same(failure, exception);
         Assert.NotNull(listener.Activity);
-        Assert.True(listener.Activity.IsStopped);
-        Assert.Equal(ActivityStatusCode.Error, listener.Activity.Status);
+        var message = Assert.Single(listener.Activity.Events, candidate =>
+            candidate.Tags.Any(tag => tag.Key == "message.type" && (string?)tag.Value == direction));
+        Assert.Contains(message.Tags, tag => tag.Key == "message.id" && (int?)tag.Value == 1);
+        Assert.DoesNotContain(message.Tags, tag => tag.Key == "message.uncompressed_size");
     }
 
     private static void AssertTerminalStatus(InterceptorActivityListener listener, string expected)
