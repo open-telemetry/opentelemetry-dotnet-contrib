@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Text;
 using Confluent.Kafka;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
@@ -232,6 +233,223 @@ public class InstrumentedProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_SameMessageTwice_ReplacesTraceContextHeader()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        var message = new Message<string, string> { Value = "hello" };
+        await instrumentedProducer.ProduceAsync("retry-topic", message, TestContext.Current.CancellationToken);
+        await instrumentedProducer.ProduceAsync("retry-topic", message, TestContext.Current.CancellationToken);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{activities[1].SpanId}-", Encoding.UTF8.GetString(traceparent.GetValueBytes()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithTraceContextHeader_ReplacesIt()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // For example, a message that forwards the headers of a consumed record.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "app-header", Encoding.UTF8.GetBytes("app-value") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{Assert.Single(activities).SpanId}-", Encoding.UTF8.GetString(traceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Single(message.Headers, h => h.Key == "app-header");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithTraceState_RemovesItWithTraceParent()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // The forwarded tracestate belongs to the forwarded traceparent, and the producer's span has no tracestate.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        Assert.DoesNotContain(message.Headers, h => h.Key == "tracestate");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithTraceStateAndSpanWithTraceState_KeepsOnlyTheNewOne()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+
+        // The producer's span inherits its parent's tracestate.
+        using (new Activity("parent") { ActivityTraceFlags = ActivityTraceFlags.Recorded, TraceStateString = "vendor=new" }.Start())
+        {
+            await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+        }
+
+        var tracestate = Assert.Single(message.Headers, h => h.Key == "tracestate");
+        Assert.Equal("vendor=new", Encoding.UTF8.GetString(tracestate.GetValueBytes()));
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithBaggageAndNoCurrentBaggage_KeepsIt()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // The consumer instrumentation does not set Baggage.Current, so a forwarded
+        // baggage header is the only copy of the upstream baggage.
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "baggage", Encoding.UTF8.GetBytes("key=value") },
+            },
+        };
+        await instrumentedProducer.ProduceAsync("forward-topic", message, TestContext.Current.CancellationToken);
+
+        var baggage = Assert.Single(message.Headers, h => h.Key == "baggage");
+        Assert.Equal("key=value", Encoding.UTF8.GetString(baggage.GetValueBytes()));
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessageWithCustomHeader_CopiesIt()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // Confluent.Kafka 2.16.0 added Headers.Add(IHeader). The minimum supported
+        // version lacks it, so the header is added through the backing list.
+        var headers = new Headers();
+        ((List<IHeader>)headers.BackingList).Add(new CustomHeader("app-header", Encoding.UTF8.GetBytes("app-value")));
+        var message = new Message<string, string> { Value = "hello", Headers = headers };
+        await instrumentedProducer.ProduceAsync("custom-header-topic", message, TestContext.Current.CancellationToken);
+
+        var header = Assert.Single(message.Headers, h => h.Key == "app-header");
+        Assert.Equal("app-value", Encoding.UTF8.GetString(header.GetValueBytes()));
+    }
+
+    [Fact]
+    public async Task ProduceAsync_MessagesSharingHeaders_LeavesSharedHeadersUnchanged()
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+        // A Headers instance shared between messages can also be shared between threads,
+        // which is only safe while the producer does not write to it.
+        var shared = new Headers { { "app-header", Encoding.UTF8.GetBytes("app-value") } };
+        var first = new Message<string, string> { Value = "first", Headers = shared };
+        var second = new Message<string, string> { Value = "second", Headers = shared };
+        await instrumentedProducer.ProduceAsync("shared-headers-topic", first, TestContext.Current.CancellationToken);
+        await instrumentedProducer.ProduceAsync("shared-headers-topic", second, TestContext.Current.CancellationToken);
+
+        var header = Assert.Single(shared);
+        Assert.Equal("app-header", header.Key);
+
+        var firstTraceparent = Assert.Single(first.Headers, h => h.Key == "traceparent");
+        var secondTraceparent = Assert.Single(second.Headers, h => h.Key == "traceparent");
+        Assert.Contains($"-{activities[0].SpanId}-", Encoding.UTF8.GetString(firstTraceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Contains($"-{activities[1].SpanId}-", Encoding.UTF8.GetString(secondTraceparent.GetValueBytes()), StringComparison.Ordinal);
+        Assert.Single(first.Headers, h => h.Key == "app-header");
+    }
+
+    [Fact]
     public void ProduceSync_Topic_CreatesActivity()
     {
         var activities = new List<Activity>();
@@ -392,6 +610,13 @@ public class InstrumentedProducerTests
 
         // One point for each of the sent messages counter and the operation duration histogram.
         Assert.True(partitionPoints >= 2, "Expected the metrics of the rejected topic to be recorded without the topic name.");
+    }
+
+    private sealed class CustomHeader(string key, byte[] value) : IHeader
+    {
+        public string Key => key;
+
+        public byte[] GetValueBytes() => value;
     }
 
     private sealed class FakeProducer<TKey, TValue> : IProducer<TKey, TValue>
