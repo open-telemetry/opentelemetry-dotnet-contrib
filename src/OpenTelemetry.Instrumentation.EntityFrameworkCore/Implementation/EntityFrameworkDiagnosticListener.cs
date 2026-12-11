@@ -420,7 +420,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
             finally
             {
-                StopCommandActivity(activity);
+                if (!DeferredCommandActivity.TryDefer(activity, StopCommandActivity))
+                {
+                    StopCommandActivity(activity);
+                }
             }
         }
     }
