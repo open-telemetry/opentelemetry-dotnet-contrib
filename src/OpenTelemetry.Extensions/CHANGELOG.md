@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 1.21.0-beta.3
+
+Released 2026-Dec-09
+
+* **Breaking Change** `AddBaggageProcessor()` skips keys already in log scopes
+  and caps baggage for all exporters using the log record attribute count limit
+  (`OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, then `OTEL_ATTRIBUTE_COUNT_LIMIT`,
+  128 by default). The processor reserves room for attributes written by
+  OTLP and skips baggage when it cannot inspect a scope safely.
+  ([#6184](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6184))
+
 ## 1.21.0-beta.2
 
 Released 2026-Dec-03

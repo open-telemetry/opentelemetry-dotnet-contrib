@@ -9,6 +9,8 @@ namespace OpenTelemetry.Sampler.AWS;
 internal class RulesCache : IDisposable
 {
     private const int CacheTTL = 60 * 60; // cache expires 1 hour after the refresh (in sec)
+    private const int MaxRules = 100; // rules applied in addition to the default rule (the default quota of X-Ray is 25 per region)
+    private const string DefaultRuleName = "Default";
 
     private readonly ReaderWriterLockSlim rwLock;
     private bool isFallBackEventToWriteSwitch = true;
@@ -69,6 +71,8 @@ internal class RulesCache : IDisposable
 
             List<SamplingRuleApplier> newRuleAppliers = [];
             HashSet<string> newRuleNames = [];
+            var appliedRules = 0;
+            var ignoredRules = 0;
             foreach (var rule in newRules)
             {
                 // Skip rules that cannot be applied, rather than failing the whole update.
@@ -86,6 +90,15 @@ internal class RulesCache : IDisposable
                     continue;
                 }
 
+                // Every root span may be matched against every rule, so only a limited number of rules are applied.
+                // The rules are sorted, so those left out are of the lowest priority. The default rule is always
+                // applied, as it is the one that matches when no other rule does.
+                if (!string.Equals(rule.RuleName, DefaultRuleName, StringComparison.Ordinal) && ++appliedRules > MaxRules)
+                {
+                    ignoredRules++;
+                    continue;
+                }
+
                 // If the ruleApplier already exists in the current list of appliers, then we reuse it.
                 var ruleApplier = existingAppliers.TryGetValue(rule.RuleName, out var currentApplier)
                     ? currentApplier
@@ -95,6 +108,11 @@ internal class RulesCache : IDisposable
                 ruleApplier.Rule = rule;
 
                 newRuleAppliers.Add(ruleApplier);
+            }
+
+            if (ignoredRules > 0)
+            {
+                AWSSamplerEventSource.Log.TooManySamplingRules(ignoredRules, MaxRules);
             }
 
             this.RuleAppliers = newRuleAppliers;

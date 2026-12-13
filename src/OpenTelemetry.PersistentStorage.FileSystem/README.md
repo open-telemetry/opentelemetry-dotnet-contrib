@@ -39,8 +39,9 @@ Sets directory location where blobs are stored. `Required`.
 
 ##### checkPermissions
 
-When running on .NET on non-Windows platforms, whether to verify that the
-directory is private to the current user. `Optional`. Default if not specified:
+Whether to verify that the directory is private to the current user. This
+setting applies to the `net10.0` and `net11.0` assemblies on non-Windows
+platforms. `Optional`. Default if not specified:
 `true`. Only available using the `FileBlobProvider(string path, bool
 checkPermissions)` constructor, which uses the defaults for all other
 parameters.
@@ -212,9 +213,9 @@ preventing unauthorized users from reading its contents.
 
 Stored blobs are replayed using the credentials of the application, and cannot
 authenticate themselves, so the [directory](#path) is the security boundary.
-When running on .NET on non-Windows platforms, the `FileBlobProvider`
-constructor throws an `UnauthorizedAccessException` if the directory could be
-changed by another user:
+With the `net10.0` or `net11.0` assembly on a non-Windows platform, the
+`FileBlobProvider` constructor throws an `UnauthorizedAccessException` if the
+directory could be changed by another user:
 
 * The directory must be owned by the current user, and must not be writable by
   its group or by other users.
@@ -225,13 +226,17 @@ changed by another user:
 * The owner of each directory and symbolic link in the path must be able to be
   determined.
 
-The directory is verified again before blobs are listed, created or removed, and
-no blobs are returned or read from it if it can no longer be trusted. A
-directory that does not exist, and any directory in its path that does not
-exist, is created so that it can only be accessed by the current user. They are
-created one at a time, once the directory above has passed the checks. The
-permissions of directories that already exist are not changed. A relative path
-is resolved when the `FileBlobProvider` is created.
+The provider verifies the directory again before it lists, creates, reads,
+leases, writes or removes blobs. With either assembly on non-Windows platforms,
+leasing and claiming blobs for deletion check for an existing destination before
+renaming the file in the same directory. The rename avoids the copy fallback on
+permission errors.
+
+A directory that does not exist, and any directory in its path that does not
+exist, is created so that it can only be accessed by the current user. The
+provider creates those directories one at a time after the parent passes the
+checks. Existing directories retain their permissions. A relative path is
+resolved when the `FileBlobProvider` is created.
 
 The verification can be disabled by passing `checkPermissions: false` to the
 `FileBlobProvider(string path, bool checkPermissions)` constructor. This may be

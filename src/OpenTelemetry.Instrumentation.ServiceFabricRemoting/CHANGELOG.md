@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.21.0-beta.2
+
+Released 2026-Dec-05
+
 * Server spans for requests with a method name longer than 256 characters now
   use the default span name.
   ([#6177](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6177))

@@ -128,8 +128,12 @@ The parent extraction is supported for the input types listed in the table below
 | Type | Parent extraction source |
 | ---- | ------------------------ |
 | `APIGatewayProxyRequest, APIGatewayHttpApiV2ProxyRequest`, `ApplicationLoadBalancerRequest` | HTTP headers of the request |
-| `SQSEvent` | Attributes of the last `SQSMessage` (if `SetParentFromMessageBatch` is `true`) |
+| `SQSEvent` | Attributes of the last `SQSMessage` (if `SetParentFromBatch` is `true`) |
 | `SNSEvent` | Attributes of the last `SNSRecord` |
+
+For `SQSEvent`, the wrapper applies baggage only when `SetParentFromBatch` is
+`true` and all messages in the batch carry the same baggage. For `SNSEvent`,
+the wrapper applies baggage only when the event holds a single record.
 
 ### Lambda Function
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics.Tracing;
+using Microsoft.Extensions.Configuration;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry;
@@ -10,7 +11,7 @@ namespace OpenTelemetry;
 /// EventSource implementation for OpenTelemetry SDK extensions implementation.
 /// </summary>
 [EventSource(Name = "OpenTelemetry-Extensions")]
-internal sealed class OpenTelemetryExtensionsEventSource : EventSource
+internal sealed class OpenTelemetryExtensionsEventSource : EventSource, IConfigurationExtensionsLogger
 {
     public static OpenTelemetryExtensionsEventSource Log = new OpenTelemetryExtensionsEventSource();
 
@@ -62,4 +63,24 @@ internal sealed class OpenTelemetryExtensionsEventSource : EventSource
     [Event(8, Message = "The limit of {0} events was reached for activity '{1}'. Further log records written while the activity is running will not be attached to it.", Level = EventLevel.Warning)]
     public void ActivityEventLimitExceeded(int limit, string activityName)
         => this.WriteEvent(8, limit, activityName);
+
+    [NonEvent]
+    public void BaggageLogRecordScopeException(Exception ex)
+    {
+        if (this.IsEnabled(EventLevel.Warning, (EventKeywords)(-1)))
+        {
+            this.BaggageLogRecordScopeException(ex.ToInvariantString());
+        }
+    }
+
+    [Event(10, Message = "Reading the scopes of a log record threw an exception. Baggage entries will not be added to the log record. Exception: '{0}'", Level = EventLevel.Warning)]
+    public void BaggageLogRecordScopeException(string exception)
+        => this.WriteEvent(10, exception);
+
+    [Event(9, Message = "Configuration key '{0}' has an invalid value: '{1}'", Level = EventLevel.Warning)]
+    public void InvalidConfigurationValue(string key, string value)
+        => this.WriteEvent(9, key, value);
+
+    void IConfigurationExtensionsLogger.LogInvalidConfigurationValue(string key, string value)
+        => this.InvalidConfigurationValue(key, value);
 }

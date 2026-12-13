@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using Amazon.Lambda.SNSEvents;
 using Amazon.Lambda.SQSEvents;
 using OpenTelemetry.Instrumentation.AWSLambda.Implementation;
 using OpenTelemetry.Trace;
@@ -94,7 +95,74 @@ public class AWSMessagingUtilsTests : IDisposable
         Assert.Single(links!);
     }
 
-    private static SQSEvent CreateSqsEventWithMessages(string[] spans)
+    [Fact]
+    public void ExtractParentContext_SetParentFromMessageBatchIsEnabled_BaggageIsSetFromSingleMessage()
+    {
+        AWSMessagingUtils.SetParentFromMessageBatch = true;
+        var sqsEvent = CreateSqsEventWithMessages([SpanId1], ["tenant=first"]);
+
+        (var parentContext, var links) = AWSMessagingUtils.ExtractParentContext(sqsEvent);
+
+        Assert.Equal(SpanId1, parentContext.ActivityContext.SpanId.ToHexString());
+        Assert.Equal("first", parentContext.Baggage.GetBaggage("tenant"));
+        Assert.Single(links!);
+    }
+
+    [Theory]
+    [InlineData("tenant=same", "tenant=same")]
+    [InlineData("tenant=same,region=west", "tenant=same,region=west")]
+    [InlineData("tenant=same,region=west", "region=west,tenant=same")]
+    public void ExtractParentContext_SetParentFromMessageBatchIsEnabled_BaggageIsSetWhenAllMessagesCarryTheSame(string first, string last)
+    {
+        AWSMessagingUtils.SetParentFromMessageBatch = true;
+        var sqsEvent = CreateSqsEventWithMessages([SpanId1, SpanId2], [first, last]);
+
+        (var parentContext, var links) = AWSMessagingUtils.ExtractParentContext(sqsEvent);
+
+        Assert.Equal(SpanId2, parentContext.ActivityContext.SpanId.ToHexString());
+        Assert.Equal("same", parentContext.Baggage.GetBaggage("tenant"));
+        Assert.Equal(2, links?.Count());
+    }
+
+    [Theory]
+    [InlineData("tenant=first", "tenant=last")]
+    [InlineData(null, "tenant=last")]
+    [InlineData("tenant=last,other=value", "tenant=last")]
+    public void ExtractParentContext_SetParentFromMessageBatchIsEnabled_BaggageIsNotSetWhenMessagesCarryDifferent(string? first, string last)
+    {
+        AWSMessagingUtils.SetParentFromMessageBatch = true;
+        var sqsEvent = CreateSqsEventWithMessages([SpanId1, SpanId2], [first, last]);
+
+        (var parentContext, var links) = AWSMessagingUtils.ExtractParentContext(sqsEvent);
+
+        Assert.Equal(SpanId2, parentContext.ActivityContext.SpanId.ToHexString());
+        Assert.Equal(0, parentContext.Baggage.Count);
+        Assert.Equal(2, links?.Count());
+    }
+
+    [Fact]
+    public void ExtractParentContext_SnsEvent_BaggageIsSetFromSingleRecord()
+    {
+        var snsEvent = CreateSnsEventWithRecords([SpanId1], ["tenant=first"]);
+
+        var parentContext = AWSMessagingUtils.ExtractParentContext(snsEvent);
+
+        Assert.Equal(SpanId1, parentContext.ActivityContext.SpanId.ToHexString());
+        Assert.Equal("first", parentContext.Baggage.GetBaggage("tenant"));
+    }
+
+    [Fact]
+    public void ExtractParentContext_SnsEvent_BaggageIsNotSetFromOneOfSeveralRecords()
+    {
+        var snsEvent = CreateSnsEventWithRecords([SpanId1, SpanId2], ["tenant=first", "tenant=last"]);
+
+        var parentContext = AWSMessagingUtils.ExtractParentContext(snsEvent);
+
+        Assert.Equal(SpanId2, parentContext.ActivityContext.SpanId.ToHexString());
+        Assert.Equal(0, parentContext.Baggage.Count);
+    }
+
+    private static SQSEvent CreateSqsEventWithMessages(string[] spans, string?[]? baggage = null)
     {
         var @event = new SQSEvent { Records = [] };
         for (var i = 0; i < spans.Length; i++)
@@ -102,7 +170,31 @@ public class AWSMessagingUtilsTests : IDisposable
             var message = new SQSMessage { MessageAttributes = [] };
             message.MessageAttributes.Add("traceparent", new MessageAttribute { StringValue = $"00-{TraceId}-{spans[i]}-01" });
             message.MessageAttributes.Add("tracestate", new MessageAttribute { StringValue = $"k1=v1,k2=v2" });
+            if (baggage?[i] != null)
+            {
+                message.MessageAttributes.Add("baggage", new MessageAttribute { StringValue = baggage[i] });
+            }
+
             @event.Records.Add(message);
+        }
+
+        return @event;
+    }
+
+    private static SNSEvent CreateSnsEventWithRecords(string[] spans, string[] baggage)
+    {
+        var @event = new SNSEvent { Records = [] };
+        for (var i = 0; i < spans.Length; i++)
+        {
+            var message = new SNSEvent.SNSMessage
+            {
+                MessageAttributes = new Dictionary<string, SNSEvent.MessageAttribute>
+                {
+                    ["traceparent"] = new() { Type = "String", Value = $"00-{TraceId}-{spans[i]}-01" },
+                    ["baggage"] = new() { Type = "String", Value = baggage[i] },
+                },
+            };
+            @event.Records.Add(new SNSEvent.SNSRecord { Sns = message });
         }
 
         return @event;
