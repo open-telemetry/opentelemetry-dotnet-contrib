@@ -23,9 +23,17 @@ internal static class DeferredCommandActivity
             return false;
         }
 
-        for (var child = current; child is { IsStopped: false, Parent: { } parent }; child = parent)
+        for (var child = current; child is { IsStopped: false }; child = child.Parent)
         {
-            if (!ReferenceEquals(activity, parent))
+            if (child.Parent == null && child.ParentId != null)
+            {
+                // An explicit trace parent hides the ambient predecessor. Finish now and
+                // repair the ambient context only if this command is actually restored.
+                _ = AddPending(activity, null);
+                return false;
+            }
+
+            if (!ReferenceEquals(activity, child.Parent))
             {
                 continue;
             }
@@ -37,27 +45,7 @@ internal static class DeferredCommandActivity
                 activity.SetEndTime(DateTime.UtcNow);
             }
 
-            // Stop restores the command as Current even when the child was detached.
-            // Keep both references weak because either activity may be abandoned.
-            var node = new LinkedListNode<PendingStop>(new(activity, child));
-            lock (Gate)
-            {
-                var wasEmpty = PendingOrder.Count == 0;
-                Pending.Add(activity, node);
-                PendingOrder.AddLast(node);
-
-                if (PendingOrder.Count >= nextPruneAt)
-                {
-                    PruneAbandoned();
-                    nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
-                }
-
-                Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
-                if (wasEmpty)
-                {
-                    Activity.CurrentChanged += OnCurrentChanged;
-                }
-            }
+            var node = AddPending(activity, child);
 
             // A descendant can be stopped by another thread before the handler is registered.
             // If that stop never reaches this handler, finish the EF activity normally.
@@ -67,19 +55,42 @@ internal static class DeferredCommandActivity
         return false;
     }
 
+    private static LinkedListNode<PendingStop> AddPending(Activity activity, Activity? child)
+    {
+        // Stop restores the command as Current even when the child was detached.
+        // Keep both references weak because either activity may be abandoned.
+        var node = new LinkedListNode<PendingStop>(new(activity, child));
+        lock (Gate)
+        {
+            var wasEmpty = PendingOrder.Count == 0;
+            Pending.Add(activity, node);
+            PendingOrder.AddLast(node);
+
+            if (PendingOrder.Count >= nextPruneAt)
+            {
+                PruneAbandoned();
+                nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
+            }
+
+            Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
+            if (wasEmpty)
+            {
+                Activity.CurrentChanged += OnCurrentChanged;
+            }
+        }
+
+        return node;
+    }
+
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
     {
         if (args.Current is { } activity
             && ReferenceEquals(Activity.Current, activity)
-            && Pending.TryGetValue(activity, out var node)
-            && (!node.Value.Child.TryGetTarget(out var child) || child.IsStopped)
-            && TryRemove(activity, node))
+            && Pending.TryGetValue(activity, out var node))
         {
-            // The runtime has already restored the EF activity as current. It can now
-            // unwind its own previous ambient activity, even if that activity is stopped.
             try
             {
-                EntityFrameworkDiagnosticListener.StopCommandActivity(activity);
+                ResumeCommandActivity(activity, node);
             }
             catch (Exception ex)
             {
@@ -95,6 +106,30 @@ internal static class DeferredCommandActivity
             {
                 UpdateSubscription();
             }
+        }
+    }
+
+    private static void ResumeCommandActivity(Activity activity, LinkedListNode<PendingStop> node)
+    {
+        if (node.Value.Child is { } childReference)
+        {
+            if ((!childReference.TryGetTarget(out var child) || child.IsStopped) && TryRemove(activity, node))
+            {
+                // The runtime has restored the command, so Stop can unwind its original context.
+                EntityFrameworkDiagnosticListener.StopCommandActivity(activity);
+            }
+        }
+        else if (activity.IsStopped)
+        {
+            // Several explicitly parented activities can restore the same command independently.
+            var parent = activity.Parent;
+            while (parent is { IsStopped: true } && Pending.TryGetValue(parent, out _))
+            {
+                parent = parent.Parent;
+            }
+
+            // Do not leave a finished command ambient when its caller has also stopped.
+            Activity.Current = parent is { IsStopped: false } ? parent : null;
         }
     }
 
@@ -149,10 +184,10 @@ internal static class DeferredCommandActivity
         }
     }
 
-    private readonly struct PendingStop(Activity command, Activity child)
+    private readonly struct PendingStop(Activity command, Activity? child)
     {
         public WeakReference<Activity> Command { get; } = new(command);
 
-        public WeakReference<Activity> Child { get; } = new(child);
+        public WeakReference<Activity>? Child { get; } = child == null ? null : new(child);
     }
 }

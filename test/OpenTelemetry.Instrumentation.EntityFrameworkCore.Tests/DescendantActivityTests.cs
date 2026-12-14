@@ -13,23 +13,34 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 public class DescendantActivityTests
 {
     [Theory]
-    [InlineData(false, false, false, false)]
-    [InlineData(false, true, false, false)]
-    [InlineData(true, false, false, false)]
-    [InlineData(true, true, false, false)]
-    [InlineData(true, true, true, false)]
-    [InlineData(false, false, false, true)]
-    [InlineData(true, true, true, true)]
+    [InlineData(false, false, false, false, false)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(true, false, false, false, false)]
+    [InlineData(true, true, false, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(false, false, false, true, false)]
+    [InlineData(true, true, true, true, false)]
+    [InlineData(false, false, false, false, true)]
+    [InlineData(false, true, true, true, true)]
     public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(
         bool stoppedCaller,
         bool nestedChild,
         bool twoProviders,
-        bool detachChild)
+        bool detachChild,
+        bool explicitParent)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
 
-        var interceptor = new CommandActivityInterceptor(nestedChild, detachChild);
+        using var interceptorSource = new ActivitySource(new ActivitySourceOptions("EntityFrameworkCore.Tests.Interceptor"));
+        using var interceptorListener = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, interceptorSource),
+            Sample = (ref _) => ActivitySamplingResult.PropagationData,
+        };
+        ActivitySource.AddActivityListener(interceptorListener);
+
+        var interceptor = new CommandActivityInterceptor(nestedChild, detachChild, explicitParent ? interceptorSource : null);
         var options = new DbContextOptionsBuilder()
             .UseSqlite(connection)
             .AddInterceptors(interceptor)
@@ -80,7 +91,10 @@ public class DescendantActivityTests
         }
     }
 
-    private sealed class CommandActivityInterceptor(bool nestedChild, bool detachChild) : DbCommandInterceptor
+    private sealed class CommandActivityInterceptor(
+        bool nestedChild,
+        bool detachChild,
+        ActivitySource? explicitParentSource) : DbCommandInterceptor
     {
         private Activity? child;
         private Activity? grandchild;
@@ -90,7 +104,19 @@ public class DescendantActivityTests
             CommandEventData eventData,
             InterceptionResult<int> result)
         {
-            this.child = new Activity("provider-operation").Start();
+            if (explicitParentSource != null)
+            {
+                var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None);
+                this.child = explicitParentSource.StartActivity("provider-operation", ActivityKind.Internal, parent);
+                Assert.NotNull(this.child);
+                Assert.Null(this.child.Parent);
+                Assert.Equal(parent.SpanId, this.child.ParentSpanId);
+            }
+            else
+            {
+                this.child = new Activity("provider-operation").Start();
+            }
+
             this.grandchild = nestedChild ? new Activity("driver-interceptor").Start() : null;
             return result;
         }

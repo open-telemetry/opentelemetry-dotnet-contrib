@@ -765,9 +765,10 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CommandActivityCompletesAfterProviderDisposal(bool detachedCompletion)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CommandActivityCompletesAfterProviderDisposal(bool detachedCompletion, bool explicitCompletionParent)
     {
         using var provider = Sdk.CreateTracerProviderBuilder()
             .AddEntityFrameworkCoreInstrumentation()
@@ -775,7 +776,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
 
         using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
         parent.ActivityTraceFlags = ActivityTraceFlags.Recorded;
-        using var interceptor = new DisposeProviderInterceptor(provider, parent, detachedCompletion);
+        using var interceptor = new DisposeProviderInterceptor(provider, parent, detachedCompletion, explicitCompletionParent);
         var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
             .UseSqlite(this.connection)
             .AddInterceptors(interceptor)
@@ -1196,7 +1197,8 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     private sealed class DisposeProviderInterceptor(
         TracerProvider provider,
         Activity parent,
-        bool detachedCompletion) : DbCommandInterceptor, IDisposable
+        bool detachedCompletion,
+        bool explicitCompletionParent) : DbCommandInterceptor, IDisposable
     {
         public Activity? CommandActivity { get; private set; }
 
@@ -1213,7 +1215,13 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
             if (detachedCompletion)
             {
                 Activity.Current = parent;
-                this.CompletionActivity = new Activity("completion").Start();
+                var completionActivity = new Activity("completion");
+                if (explicitCompletionParent)
+                {
+                    completionActivity.SetParentId(parent.TraceId, parent.SpanId, parent.ActivityTraceFlags);
+                }
+
+                this.CompletionActivity = completionActivity.Start();
             }
 
             return result;
