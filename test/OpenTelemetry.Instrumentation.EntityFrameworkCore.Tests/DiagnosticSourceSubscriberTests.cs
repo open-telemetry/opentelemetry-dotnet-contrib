@@ -10,6 +10,9 @@ using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
+// Collectible copies publish the same EF EventSource GUID as the default assembly.
+[CollectionDefinition(nameof(DiagnosticSourceSubscriberTests), DisableParallelization = true)]
+[Collection(nameof(DiagnosticSourceSubscriberTests))]
 public class DiagnosticSourceSubscriberTests
 {
     public enum UnloadTiming
