@@ -282,17 +282,12 @@ Web API records selection when the request reaches the action filter stage.
 Applications that enable instrumentation after the first request use the
 route template.
 A controller or action value that matches a configured route default uses the
-spelling from that default. If a name cannot be verified, the corresponding
+name from that default. If a name cannot be verified, the corresponding
 route token stays in the template. For example, a request that completes before
 action selection can report `{controller}/{action}/{id}`.
 
 For Web API attribute routes with multiple candidates, the instrumentation uses
 the template only when every candidate has the same template.
-
-Version 1.20.3 used successful responses to decide when to substitute names
-into `http.route` and span names. As a result of the stricter check, requests
-that end before selection and applications whose custom dispatch is not
-observed can now report the template instead.
 
 For HTTP server failures with a 5xx response, spans and request duration metrics
 report the status code as `error.type` when no exception type was recorded.
