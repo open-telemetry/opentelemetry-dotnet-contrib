@@ -1334,6 +1334,8 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
             var clientActivity = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
             Assert.Equal(parent.SpanId, clientActivity.ParentSpanId);
+            Assert.True(ActivityContext.TryParse(request.Headers["traceparent"], traceState: null, out var propagatedContext));
+            Assert.Equal(clientActivity.SpanId, propagatedContext.SpanId);
 
             var lazyAsyncResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
             lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
