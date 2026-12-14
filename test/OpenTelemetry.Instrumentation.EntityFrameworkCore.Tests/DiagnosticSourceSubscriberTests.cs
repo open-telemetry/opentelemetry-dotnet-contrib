@@ -25,6 +25,17 @@ public class DiagnosticSourceSubscriberTests
         Assert.False(reference.TryGetTarget(out _));
     }
 
+    [Fact]
+    public void CompletionObserverDoesNotRetainEarlierDisposedObserver()
+    {
+        using var source = new DiagnosticListener("EntityFrameworkCore.Tests.ObserverRetention");
+        var reference = SubscribeBeforeCompletionObserver(source);
+
+        GC.Collect();
+        Assert.False(reference.TryGetTarget(out _));
+        GC.KeepAlive(source);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -43,6 +54,16 @@ public class DiagnosticSourceSubscriberTests
         Assert.False(reference.IsAlive);
         GC.KeepAlive(source);
         GC.KeepAlive(command);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference<DiagnosticSourceListener> SubscribeBeforeCompletionObserver(DiagnosticListener source)
+    {
+        var observer = new DiagnosticSourceListener(new TestListenerHandler(source.Name), static (_, _, _) => { });
+        using var subscription = source.Subscribe(observer);
+
+        _ = new EntityFrameworkDiagnosticListener(source, options: null);
+        return new(observer);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

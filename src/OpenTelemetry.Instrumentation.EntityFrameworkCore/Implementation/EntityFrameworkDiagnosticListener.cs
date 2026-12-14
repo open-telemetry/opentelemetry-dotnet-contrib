@@ -37,8 +37,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     // without cutting off completion of commands that are already running.
 #if NET
     private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = [];
+    private static readonly bool RetainCompletionSubscription;
     private static volatile bool isUnloading;
 #else
+    private const bool RetainCompletionSubscription = false;
     private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
 #endif
 
@@ -55,6 +57,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     {
         if (AssemblyLoadContext.GetLoadContext(typeof(EntityFrameworkDiagnosticListener).Assembly) is { IsCollectible: true } loadContext)
         {
+            RetainCompletionSubscription = true;
             loadContext.Unloading += OnLoadContextUnloading;
         }
     }
@@ -309,7 +312,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
 #endif
 
-        private readonly IDisposable subscription;
+        private readonly IDisposable? subscription;
         private volatile bool hasPendingCommands;
         private int pruneThreshold = MinimumPruneThreshold;
         private int subscriptionDisposed;
@@ -318,7 +321,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             : base(source.Name)
         {
             var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
-            this.subscription = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
+            var subscription = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
+
+            // The token retains older subscriptions even after those observers unsubscribe.
+            // Keep it only when unload needs to remove this source-owned observer.
+            this.subscription = RetainCompletionSubscription ? subscription : null;
         }
 
         public override bool SupportsNullActivity => true;
@@ -376,7 +383,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         {
             if (Interlocked.Exchange(ref this.subscriptionDisposed, 1) == 0)
             {
-                this.subscription.Dispose();
+                this.subscription?.Dispose();
             }
         }
 
