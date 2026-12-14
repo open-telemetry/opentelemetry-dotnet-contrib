@@ -146,7 +146,14 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         }
         catch
         {
-            StopCommandActivity(activity);
+            if (activity.Id != null && !activity.IsStopped)
+            {
+                // Starting or enriching the span failed before the execution could track it.
+                activity.IsAllDataRequested = false;
+                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
+                StopCommandActivity(activity);
+            }
+
             throw;
         }
     }

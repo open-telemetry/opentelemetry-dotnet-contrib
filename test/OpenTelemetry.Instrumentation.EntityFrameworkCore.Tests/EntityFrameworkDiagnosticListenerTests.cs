@@ -809,8 +809,10 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
 
         ActivitySource.AddActivityListener(activityListener);
 
+        var exportedItems = new List<Activity>();
         using var provider = Sdk.CreateTracerProviderBuilder()
             .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
             .Build();
 
         using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
@@ -824,6 +826,10 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         }
 
         Assert.Equal(3, observerCalls);
+        if (throwOnStart)
+        {
+            Assert.Empty(exportedItems);
+        }
 
         void ThrowIf(bool stop)
         {
