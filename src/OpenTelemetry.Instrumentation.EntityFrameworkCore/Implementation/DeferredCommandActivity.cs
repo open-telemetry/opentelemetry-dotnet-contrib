@@ -9,8 +9,8 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 internal static class DeferredCommandActivity
 {
     private static readonly object Gate = new();
-    private static readonly ConditionalWeakTable<Activity, LinkedListNode<WeakReference<Activity>>> Pending = new();
-    private static readonly LinkedList<WeakReference<Activity>> PendingOrder = [];
+    private static readonly ConditionalWeakTable<Activity, LinkedListNode<PendingStop>> Pending = new();
+    private static readonly LinkedList<PendingStop> PendingOrder = [];
 
     private static WeakReference<Activity>? firstPending;
     private static long nextPruneAt = 64;
@@ -37,14 +37,13 @@ internal static class DeferredCommandActivity
                 activity.SetEndTime(DateTime.UtcNow);
             }
 
+            // Stop restores the command as Current even when the child was detached.
+            // Keep both references weak because either activity may be abandoned.
+            var node = new LinkedListNode<PendingStop>(new(activity, child));
             lock (Gate)
             {
                 var wasEmpty = PendingOrder.Count == 0;
-
-                // The runtime reports the exact immediate child as Previous when it restores
-                // the EF activity. That child already owns its Parent, so only weakly track it.
-                var node = new LinkedListNode<WeakReference<Activity>>(new(child));
-                Pending.Add(child, node);
+                Pending.Add(activity, node);
                 PendingOrder.AddLast(node);
 
                 if (PendingOrder.Count >= nextPruneAt)
@@ -53,7 +52,7 @@ internal static class DeferredCommandActivity
                     nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
                 }
 
-                Volatile.Write(ref firstPending, PendingOrder.First?.Value);
+                Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
                 if (wasEmpty)
                 {
                     Activity.CurrentChanged += OnCurrentChanged;
@@ -62,7 +61,7 @@ internal static class DeferredCommandActivity
 
             // A descendant can be stopped by another thread before the handler is registered.
             // If that stop never reaches this handler, finish the EF activity normally.
-            return !child.IsStopped || !TryRemove(child);
+            return !child.IsStopped || !TryRemove(activity, node);
         }
 
         return false;
@@ -70,10 +69,11 @@ internal static class DeferredCommandActivity
 
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
     {
-        if (args is { Current: { } activity, Previous: { IsStopped: true } child }
-            && ReferenceEquals(child.Parent, activity)
+        if (args.Current is { } activity
             && ReferenceEquals(Activity.Current, activity)
-            && TryRemove(child))
+            && Pending.TryGetValue(activity, out var node)
+            && (!node.Value.Child.TryGetTarget(out var child) || child.IsStopped)
+            && TryRemove(activity, node))
         {
             // The runtime has already restored the EF activity as current. It can now
             // unwind its own previous ambient activity, even if that activity is stopped.
@@ -98,13 +98,8 @@ internal static class DeferredCommandActivity
         }
     }
 
-    private static bool TryRemove(Activity child)
+    private static bool TryRemove(Activity activity, LinkedListNode<PendingStop> node)
     {
-        if (!Pending.TryGetValue(child, out var node))
-        {
-            return false;
-        }
-
         lock (Gate)
         {
             if (node.List == null)
@@ -112,7 +107,7 @@ internal static class DeferredCommandActivity
                 return false;
             }
 
-            _ = Pending.Remove(child);
+            _ = Pending.Remove(activity);
             PendingOrder.Remove(node);
             UpdateSubscription();
             return true;
@@ -126,7 +121,7 @@ internal static class DeferredCommandActivity
         for (var node = PendingOrder.First; node != null;)
         {
             var next = node.Next;
-            if (!node.Value.TryGetTarget(out _))
+            if (!node.Value.Command.TryGetTarget(out _))
             {
                 PendingOrder.Remove(node);
             }
@@ -137,12 +132,12 @@ internal static class DeferredCommandActivity
 
     private static void UpdateSubscription()
     {
-        while (PendingOrder.First is { } head && !head.Value.TryGetTarget(out _))
+        while (PendingOrder.First is { } head && !head.Value.Command.TryGetTarget(out _))
         {
             PendingOrder.RemoveFirst();
         }
 
-        Volatile.Write(ref firstPending, PendingOrder.First?.Value);
+        Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
         if (PendingOrder.First == null)
         {
             Activity.CurrentChanged -= OnCurrentChanged;
@@ -152,5 +147,12 @@ internal static class DeferredCommandActivity
         {
             nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
         }
+    }
+
+    private readonly struct PendingStop(Activity command, Activity child)
+    {
+        public WeakReference<Activity> Command { get; } = new(command);
+
+        public WeakReference<Activity> Child { get; } = new(child);
     }
 }

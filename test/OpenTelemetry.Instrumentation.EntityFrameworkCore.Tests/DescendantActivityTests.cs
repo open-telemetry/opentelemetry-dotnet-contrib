@@ -13,17 +13,23 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 public class DescendantActivityTests
 {
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, true, true)]
-    public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(bool stoppedCaller, bool nestedChild, bool twoProviders)
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, true, true, true)]
+    public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(
+        bool stoppedCaller,
+        bool nestedChild,
+        bool twoProviders,
+        bool detachChild)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
 
-        var interceptor = new CommandActivityInterceptor(nestedChild);
+        var interceptor = new CommandActivityInterceptor(nestedChild, detachChild);
         var options = new DbContextOptionsBuilder()
             .UseSqlite(connection)
             .AddInterceptors(interceptor)
@@ -74,7 +80,7 @@ public class DescendantActivityTests
         }
     }
 
-    private sealed class CommandActivityInterceptor(bool nestedChild) : DbCommandInterceptor
+    private sealed class CommandActivityInterceptor(bool nestedChild, bool detachChild) : DbCommandInterceptor
     {
         private Activity? child;
         private Activity? grandchild;
@@ -93,6 +99,11 @@ public class DescendantActivityTests
         {
             Assert.Same(this.grandchild ?? this.child, Activity.Current);
             this.grandchild?.Stop();
+            if (detachChild)
+            {
+                Activity.Current = null;
+            }
+
             this.child?.Stop();
             return result;
         }
