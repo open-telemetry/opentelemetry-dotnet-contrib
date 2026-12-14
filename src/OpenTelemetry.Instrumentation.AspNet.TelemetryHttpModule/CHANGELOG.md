@@ -6,7 +6,7 @@
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 * Initialize ASP.NET route selection observers before the first request dispatch.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6231](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6231))
 
 ## 1.21.0
 

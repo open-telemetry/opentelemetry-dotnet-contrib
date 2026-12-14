@@ -11,7 +11,7 @@
   when Web API attribute route candidates have different templates. For 5xx
   responses, use the status code as `error.type` on duration metrics and spans
   with error status when no error type was recorded.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6231](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6231))
 
 ## 1.21.0
 
