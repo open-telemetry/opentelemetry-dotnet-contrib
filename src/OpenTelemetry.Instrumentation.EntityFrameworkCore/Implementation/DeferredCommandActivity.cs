@@ -94,17 +94,23 @@ internal static class DeferredCommandActivity
     {
         // The public setter cannot reattach a stopped caller. Follow the local ancestry
         // to the nearest running activity, or clear the completed command from Current.
-        var parent = activity.Parent;
-        while (parent is { IsStopped: true })
+        for (var parent = activity.Parent; parent != null; parent = parent.Parent)
         {
-            parent = parent.Parent;
+            if (parent.IsStopped)
+            {
+                continue;
+            }
+
+            Activity.Current = parent;
+            if (!ReferenceEquals(Activity.Current, activity))
+            {
+                return;
+            }
+
+            // The parent stopped before the runtime could make it current.
         }
 
-        Activity.Current = parent;
-        if (ReferenceEquals(Activity.Current, activity))
-        {
-            Activity.Current = null;
-        }
+        Activity.Current = null;
     }
 
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
