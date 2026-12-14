@@ -249,8 +249,8 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
                 break;
             case SqlDataAfterExecuteCommand:
-            case SqlMicrosoftAfterExecuteCommand:
             case SqlDataWriteCommandError:
+            case SqlMicrosoftAfterExecuteCommand:
             case SqlMicrosoftWriteCommandError:
                 {
                     if (!TryFetchCommand(this.commandFetcher, payload, out var command))
@@ -480,8 +480,8 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
         => statistics["SelectRows"] is long selectRows ? selectRows - baseline : null;
 
     private static bool IsCompletionEvent(string name) =>
-        name is SqlDataAfterExecuteCommand or SqlMicrosoftAfterExecuteCommand
-            or SqlDataWriteCommandError or SqlMicrosoftWriteCommandError;
+        name is SqlDataAfterExecuteCommand or SqlDataWriteCommandError
+            or SqlMicrosoftAfterExecuteCommand or SqlMicrosoftWriteCommandError;
 
     private PendingCommand TrackCommand(IDbCommand command, string? dataSource, string? databaseName, Activity? activity = null)
     {
