@@ -9,7 +9,7 @@
   `HttpWebRequest` uploads and corrected how .NET Framework reports server
   authority for requests with a custom `Host` header. Included default ports
   in HTTP client duration metrics from the legacy DiagnosticSource listener.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6230](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6230))
 
 ## 1.21.0
 
