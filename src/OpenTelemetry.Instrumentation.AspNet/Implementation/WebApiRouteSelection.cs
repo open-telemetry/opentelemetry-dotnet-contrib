@@ -229,6 +229,9 @@ internal static class WebApiRouteSelection
             InterfaceMethod,
             execute.ReturnType,
             [parameters[0].ParameterType, parameters[1].ParameterType, parameters[2].ParameterType]);
+
+        // Run the observer before dispatch, then invoke the continuation supplied
+        // by Web API. Returning its task directly preserves cancellation and exceptions.
         il = executeImplementation.GetILGenerator();
         il.Emit(OpCodes.Ldsfld, callback);
         il.Emit(OpCodes.Ldarg_1);

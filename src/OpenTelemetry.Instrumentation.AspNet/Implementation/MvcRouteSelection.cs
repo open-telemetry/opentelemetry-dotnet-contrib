@@ -182,6 +182,10 @@ internal static class MvcRouteSelection
             MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
             contractMethod.ReturnType,
             [parameters[0].ParameterType, parameters[1].ParameterType]);
+
+        // MVC calls through IFilterProvider.GetFilters with the framework-selected arguments.
+        // Forward those arguments to the observer and return a reusable empty filter array,
+        // so the observer does not add filters to the action pipeline.
         var il = getFilters.GetILGenerator();
         il.Emit(OpCodes.Ldsfld, callback);
         il.Emit(OpCodes.Ldarg_1);
