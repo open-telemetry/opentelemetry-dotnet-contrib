@@ -423,6 +423,42 @@ public class SqlClientTests
     }
 
     [Fact]
+    public void TracedCommandDurationIsRecordedWhenAStopObserverEnablesMetrics()
+    {
+        var metrics = new List<Metric>();
+        MeterProvider? meterProvider = null;
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddSqlClientInstrumentation()
+            .Build();
+        using var observer = new ActivityListener
+        {
+            ShouldListenTo = source => ReferenceEquals(source, SqlTelemetryHelper.ActivitySource),
+            ActivityStopped = _ =>
+            {
+                meterProvider = Sdk.CreateMeterProviderBuilder()
+                    .AddSqlClientInstrumentation()
+                    .AddInMemoryExporter(metrics)
+                    .Build();
+            },
+        };
+
+        ActivitySource.AddActivityListener(observer);
+        try
+        {
+            MockCommandExecutor.ExecuteCommand(TestConnectionString, CommandType.StoredProcedure, "SP_GetOrders", false, SqlClientLibrary.MicrosoftDataSqlClient);
+
+            Assert.NotNull(meterProvider);
+            Assert.True(meterProvider.ForceFlush());
+            Assert.Single(metrics, metric => metric.Name == "db.client.operation.duration");
+        }
+        finally
+        {
+            meterProvider?.Dispose();
+        }
+    }
+
+    [Fact]
     public void MetricDurationUsesPerCommandStartTimestampForReEntrantCommands()
     {
         var metrics = new List<Metric>();

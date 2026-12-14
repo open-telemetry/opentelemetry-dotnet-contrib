@@ -513,36 +513,34 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
     private void StopAndRecordDuration(PendingCommand pendingCommand, IDbCommand command, object? payload, bool hasError)
     {
-        var recordDuration = SqlClientInstrumentation.Instance.HandleManager.MetricHandles != 0;
-        var commandType = default(CommandType);
-        string? commandText = null;
-        try
-        {
-            if (recordDuration)
-            {
-                // A stop observer may change the command before starting its next execution.
-                commandType = command.CommandType;
-                if (commandType is CommandType.StoredProcedure or CommandType.Text)
-                {
-                    commandText = command.CommandText;
-                }
-            }
-        }
-        finally
-        {
-            if (pendingCommand.Activity is { } activity)
-            {
-                SqlTelemetryHelper.StopActivity(activity);
-            }
-        }
-
-        if (!recordDuration || SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
+        var activity = pendingCommand.Activity;
+        if (activity == null && SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
         {
             return;
         }
 
-        var duration = pendingCommand.Activity?.Duration.TotalSeconds
-            ?? SqlTelemetryHelper.CalculateDurationFromTimestamp(pendingCommand.BeginTimestamp);
+        var duration = activity == null ? SqlTelemetryHelper.CalculateDurationFromTimestamp(pendingCommand.BeginTimestamp) : 0d;
+        CommandType commandType;
+        string? commandText;
+        try
+        {
+            // A stop observer can reuse the command or enable the first metric provider.
+            commandType = command.CommandType;
+            commandText = commandType is CommandType.StoredProcedure or CommandType.Text ? command.CommandText : null;
+        }
+        finally
+        {
+            if (activity != null)
+            {
+                SqlTelemetryHelper.StopActivity(activity);
+                duration = activity.Duration.TotalSeconds;
+            }
+        }
+
+        if (SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
+        {
+            return;
+        }
 
         // Derive metric dimensions from the command and its connection snapshot.
         // Activity processors and enrichment must not be able to change them.
