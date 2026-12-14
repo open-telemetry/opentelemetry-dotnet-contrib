@@ -40,8 +40,6 @@ internal static class HttpWebRequestActivitySource
         description: "Duration of HTTP client requests.",
         advice: new InstrumentAdvice<double> { HistogramBucketBoundaries = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10] });
 
-    private static readonly PropertyInfo? UseCustomHostProperty = typeof(HttpWebRequest).GetProperty("UseCustomHost", BindingFlags.NonPublic | BindingFlags.Instance);
-    private static readonly PropertyInfo? UsesProxySemanticsProperty = typeof(HttpWebRequest).GetProperty("UsesProxySemantics", BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly FieldInfo? WebExceptionInternalStatusField = typeof(WebException).GetField("m_InternalStatus", BindingFlags.NonPublic | BindingFlags.Instance);
 
     // All of the objects resolved via reflection used to hook into HttpWebRequest.
@@ -159,7 +157,7 @@ internal static class HttpWebRequestActivitySource
         }
     }
 
-    private static (string Address, int Port) GetServerAuthority(HttpWebRequest request)
+    private static (string Address, int Port) GetServerAuthority(ReflectionHolder reflection, HttpWebRequest request)
     {
         var uri = request.RequestUri;
         try
@@ -167,8 +165,8 @@ internal static class HttpWebRequestActivitySource
             // The framework's internal CONNECT request exposes the proxy through Host, but
             // serializes the destination as its authority. Only read an explicit Host override
             // on an origin-form request.
-            if (UseCustomHostProperty?.GetValue(request) is true &&
-                UsesProxySemanticsProperty?.GetValue(request) is false &&
+            if (reflection.UseCustomHostAccessor?.Invoke(request) == true &&
+                reflection.RequestUsesProxySemanticsAccessor?.Invoke(request) == false &&
                 Uri.TryCreate(string.Concat(uri.Scheme, Uri.SchemeDelimiter, request.Host, "/"), UriKind.Absolute, out var hostUri) &&
                 string.IsNullOrEmpty(hostUri.UserInfo) &&
                 string.Equals(hostUri.AbsolutePath, "/", StringComparison.Ordinal) &&
@@ -354,7 +352,7 @@ internal static class HttpWebRequestActivitySource
 
             // A redirect may later change Host while RequestUri remains the original URI.
             // Keep the span and metric on one authority snapshot, including metrics-only requests.
-            var serverAuthority = GetServerAuthority(request);
+            var serverAuthority = GetServerAuthority(reflection, request);
 
             var asyncContext = reflection.WriteAResultAccessor(request);
             if (asyncContext != null)
@@ -818,6 +816,23 @@ internal static class HttpWebRequestActivitySource
             var newArrayList = new HttpWebRequestArrayList(originalArrayList, value);
 
             reflection.WriteListField.SetValue(value, newArrayList);
+        }
+    }
+
+    private static Func<HttpWebRequest, bool>? CreateRequestPropertyGetter(string name)
+    {
+        try
+        {
+            var getter = typeof(HttpWebRequest).GetProperty(name, BindingFlags.NonPublic | BindingFlags.Instance)?.GetGetMethod(nonPublic: true);
+            return getter == null
+                ? null
+                : Delegate.CreateDelegate(typeof(Func<HttpWebRequest, bool>), getter, throwOnBindFailure: false) as Func<HttpWebRequest, bool>;
+        }
+        catch (Exception ex)
+        {
+            // Authority tagging can use the URI when private getters cannot be bound.
+            HttpInstrumentationEventSource.Log.ExceptionInitializingInstrumentation(typeof(HttpWebRequestActivitySource).FullName, ex);
+            return null;
         }
     }
 
@@ -1371,6 +1386,8 @@ internal static class HttpWebRequestActivitySource
         public readonly Func<object, int>? AbortedAccessor;
         public readonly Func<object, bool>? BodyStartedAccessor;
         public readonly Func<object, bool>? OnceFailedAccessor;
+        public readonly Func<HttpWebRequest, bool>? UseCustomHostAccessor;
+        public readonly Func<HttpWebRequest, bool>? RequestUsesProxySemanticsAccessor;
 
         // LazyAsyncResult & ContextAwareResult
         public readonly Func<object, AsyncCallback?> AsyncCallbackAccessor;
@@ -1523,6 +1540,8 @@ internal static class HttpWebRequestActivitySource
             this.AbortedAccessor = abortedAccessor;
             this.BodyStartedAccessor = bodyStartedAccessor;
             this.OnceFailedAccessor = onceFailedAccessor;
+            this.UseCustomHostAccessor = CreateRequestPropertyGetter("UseCustomHost");
+            this.RequestUsesProxySemanticsAccessor = CreateRequestPropertyGetter("UsesProxySemantics");
             this.AsyncCallbackAccessor = asyncCallbackAccessor;
             this.AsyncCallbackModifier = asyncCallbackModifier;
             this.EndCalledAccessor = endCalledAccessor;
