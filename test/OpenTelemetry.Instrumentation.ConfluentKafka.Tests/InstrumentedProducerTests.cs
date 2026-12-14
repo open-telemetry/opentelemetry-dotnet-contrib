@@ -384,6 +384,32 @@ public class InstrumentedProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_PropagatorWithoutFields_KeepsExistingTraceContext()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+
+        // Like the no-op propagator, this one reports no fields and injects nothing.
+        await ProduceWithPropagatorAsync(new FixedHeadersPropagator { ReportsFields = false }, message);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Equal("00-11111111111111111111111111111111-2222222222222222-01", Encoding.UTF8.GetString(traceparent.GetValueBytes()));
+        var tracestate = Assert.Single(message.Headers, h => h.Key == "tracestate");
+        Assert.Equal("vendor=old", Encoding.UTF8.GetString(tracestate.GetValueBytes()));
+    }
+
+    [Fact]
     public async Task ProduceAsync_NoHeadersAndNothingInjected_LeavesHeadersNull()
     {
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
@@ -675,7 +701,9 @@ public class InstrumentedProducerTests
 
     private sealed class FixedHeadersPropagator(params (string Key, string Value)[] headers) : TextMapPropagator
     {
-        public override ISet<string> Fields => new HashSet<string>(headers.Select(h => h.Key));
+        public bool ReportsFields { get; init; } = true;
+
+        public override ISet<string>? Fields => this.ReportsFields ? new HashSet<string>(headers.Select(h => h.Key)) : null;
 
         public override PropagationContext Extract<T>(PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter) => context;
 
