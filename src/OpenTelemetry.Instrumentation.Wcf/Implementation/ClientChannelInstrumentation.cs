@@ -16,7 +16,14 @@ internal static class ClientChannelInstrumentation
     {
         if (!ShouldInstrumentRequest(request, out var options))
         {
-            return new() { SuppressionScope = SuppressDownstreamInstrumentation(options) };
+            var filteredAction = request.Headers.Action ?? string.Empty;
+            var isOneWay = GetActionMetadata(request, filteredAction).IsOneWay;
+            return new()
+            {
+                SuppressionScope = SuppressDownstreamInstrumentation(options),
+                IsOneWay = isOneWay,
+                RequiresCorrelation = options != null && !isOneWay,
+            };
         }
 
         var action = request.Headers.Action ?? string.Empty;
@@ -81,6 +88,7 @@ internal static class ClientChannelInstrumentation
             SuppressionScope = suppressionScope,
             Activity = activity,
             IsOneWay = actionMetadata.IsOneWay,
+            RequiresCorrelation = true,
         };
     }
 
