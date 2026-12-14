@@ -1093,7 +1093,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
     }
 
     [Fact]
-    public async Task TestFirstRecoverableUploadCompletesTelemetryWithSuccessfulResponse()
+    public void TestFirstRecoverableUploadCompletesTelemetryWithSuccessfulResponse()
     {
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         using var eventRecords = new ActivitySourceRecorder();
@@ -1105,6 +1105,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         request.Method = "POST";
         request.Proxy = null;
         request.Timeout = 10000;
+        request.ReadWriteTimeout = 10000;
         request.ContentLength = 1;
         request.AllowWriteStreamBuffering = true;
         request.ServicePoint.Expect100Continue = false;
@@ -1152,14 +1153,13 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             stream.WriteByte((byte)'x');
         }
 
-        // Let the same HttpWebRequest finish through its normal response callback.
-        var responseTask = request.GetResponseAsync();
+        // Let the same HttpWebRequest finish within its response and read timeouts.
         this.releaseHeldResponses.Set();
-        using (var response = (HttpWebResponse)await responseTask)
+        using (var response = (HttpWebResponse)request.GetResponse())
         using (var reader = new StreamReader(response.GetResponseStream()))
         {
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal("x", await reader.ReadToEndAsync());
+            Assert.Equal("x", reader.ReadToEnd());
         }
 
         var started = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
