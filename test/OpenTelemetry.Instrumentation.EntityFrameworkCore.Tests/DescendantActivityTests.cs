@@ -127,6 +127,12 @@ public class DescendantActivityTests
             this.grandchild?.Stop();
             if (detachChild)
             {
+                if (this.child?.Parent is { } commandActivity)
+                {
+                    Activity.Current = commandActivity;
+                    Assert.False(commandActivity.IsStopped);
+                }
+
                 Activity.Current = null;
             }
 

@@ -765,6 +765,39 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted)]
+    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandError)]
+    public void CompletionOnlyConsumesTheMatchingExecution(string completionEvent)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var command = this.connection.CreateCommand();
+        command.CommandText = "select 1";
+
+        var execution = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, execution);
+
+        var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+        source.Write(completionEvent, new { Command = command, CommandId = Guid.NewGuid() });
+        Assert.Same(activity, Activity.Current);
+        Assert.False(activity.IsStopped);
+        Assert.Empty(exportedItems);
+
+        source.Write(completionEvent, execution);
+        Assert.Same(activity, Assert.Single(exportedItems));
+        Assert.Same(caller, Activity.Current);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
