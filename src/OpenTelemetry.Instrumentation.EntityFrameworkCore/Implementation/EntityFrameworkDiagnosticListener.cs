@@ -5,6 +5,9 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+#if NET
+using System.Runtime.Loader;
+#endif
 using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 using ActivitySourceFactory = OpenTelemetry.Trace.ActivitySourceFactory;
@@ -34,6 +37,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     // without cutting off completion of commands that are already running.
 #if NET
     private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = [];
+    private static volatile bool isUnloading;
 #else
     private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
 #endif
@@ -46,6 +50,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     private readonly EntityFrameworkInstrumentationOptions options;
     private readonly CompletionListener completionListener;
 
+#if NET
+    static EntityFrameworkDiagnosticListener()
+    {
+        if (AssemblyLoadContext.GetLoadContext(typeof(EntityFrameworkDiagnosticListener).Assembly) is { IsCollectible: true } loadContext)
+        {
+            loadContext.Unloading += OnLoadContextUnloading;
+        }
+    }
+#endif
+
     public EntityFrameworkDiagnosticListener(DiagnosticListener source, EntityFrameworkInstrumentationOptions? options)
         : base(source.Name)
     {
@@ -53,9 +67,21 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         // Install once even if multiple TracerProviders register with the same source.
         this.completionListener = CompletionListeners.GetValue(source, static listener => new(() => new(listener))).Value;
+#if NET
+        if (isUnloading)
+        {
+            // Unloading can start while Lazy is still publishing the subscription.
+            _ = CompletionListeners.Remove(source);
+            this.completionListener.Dispose();
+        }
+#endif
     }
 
     public override bool SupportsNullActivity => true;
+
+#if NET
+    internal static bool IsUnloading => isUnloading;
+#endif
 
     public override void OnEventWritten(string name, object? payload)
     {
@@ -72,6 +98,30 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         ReferenceEquals(source, ActivitySource)
         || ReferenceEquals(source, ActivitySourceNew)
         || ReferenceEquals(source, ActivitySourceBoth);
+
+#if NET
+    private static void OnLoadContextUnloading(AssemblyLoadContext loadContext)
+    {
+        isUnloading = true;
+        DeferredCommandActivity.StopObserving();
+
+        // A shared EF diagnostic source can outlive every tracer provider and this assembly.
+        try
+        {
+            foreach (var registration in CompletionListeners)
+            {
+                if (registration.Value.IsValueCreated)
+                {
+                    registration.Value.Value.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            CompletionListeners.Clear();
+        }
+    }
+#endif
 
     private static bool IsCompletionEvent(string eventName) => eventName is
         EntityFrameworkCoreCommandExecuted or
@@ -243,7 +293,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         this.AddTag(activity, (SemanticConventions.AttributeDbSystem, SemanticConventions.AttributeDbSystemName), values);
     }
 
-    private sealed class CompletionListener : ListenerHandler
+    private sealed class CompletionListener : ListenerHandler, IDisposable
     {
         private const int MinimumPruneThreshold = 64;
 
@@ -259,14 +309,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
 #endif
 
+        private readonly IDisposable subscription;
         private volatile bool hasPendingCommands;
         private int pruneThreshold = MinimumPruneThreshold;
+        private int subscriptionDisposed;
 
         public CompletionListener(DiagnosticListener source)
             : base(source.Name)
         {
             var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
-            _ = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
+            this.subscription = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
         }
 
         public override bool SupportsNullActivity => true;
@@ -317,6 +369,14 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 }
 
                 this.hasPendingCommands = true;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref this.subscriptionDisposed, 1) == 0)
+            {
+                this.subscription.Dispose();
             }
         }
 

@@ -3,9 +3,6 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-#if NET
-using System.Runtime.Loader;
-#endif
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 
@@ -15,16 +12,27 @@ internal static class DeferredCommandActivity
 
     static DeferredCommandActivity()
     {
+#if NET
+        if (EntityFrameworkDiagnosticListener.IsUnloading)
+        {
+            return;
+        }
+#endif
+
         // A child can restore a completed command after its tracer provider is disposed.
         Activity.CurrentChanged += OnCurrentChanged;
 
 #if NET
-        if (AssemblyLoadContext.GetLoadContext(typeof(DeferredCommandActivity).Assembly) is { IsCollectible: true } loadContext)
+        if (EntityFrameworkDiagnosticListener.IsUnloading)
         {
-            loadContext.Unloading += static _ => Activity.CurrentChanged -= OnCurrentChanged;
+            StopObserving();
         }
 #endif
     }
+
+#if NET
+    public static void StopObserving() => Activity.CurrentChanged -= OnCurrentChanged;
+#endif
 
     public static bool TryDefer(Activity activity)
     {

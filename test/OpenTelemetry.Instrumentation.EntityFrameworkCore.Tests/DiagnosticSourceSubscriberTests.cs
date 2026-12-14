@@ -3,6 +3,9 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using Microsoft.Data.Sqlite;
+using OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
@@ -20,6 +23,75 @@ public class DiagnosticSourceSubscriberTests
 
         GC.Collect();
         Assert.False(reference.TryGetTarget(out _));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReleasesCompletionSubscriptionOnCollectibleContextUnload(bool unloadDuringSubscription)
+    {
+        using var source = new CallbackDiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        using var command = new SqliteCommand("select 1");
+        var reference = SubscribeInCollectibleContext(source, command, unloadDuringSubscription);
+
+        for (var i = 0; i < 10 && reference.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.False(reference.IsAlive);
+        GC.KeepAlive(source);
+        GC.KeepAlive(command);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference SubscribeInCollectibleContext(
+        CallbackDiagnosticListener source,
+        SqliteCommand command,
+        bool unloadDuringSubscription)
+    {
+        var loadContext = new AssemblyLoadContext("EFCore completion subscription test", isCollectible: true);
+        try
+        {
+            var assembly = loadContext.LoadFromAssemblyPath(typeof(EntityFrameworkDiagnosticListener).Assembly.Location);
+            var deferred = assembly.GetType(typeof(DeferredCommandActivity).FullName!, throwOnError: true)!;
+            RuntimeHelpers.RunClassConstructor(deferred.TypeHandle);
+
+            if (unloadDuringSubscription)
+            {
+                source.OnSubscribed = loadContext.Unload;
+            }
+
+            var listener = assembly.GetType(typeof(EntityFrameworkDiagnosticListener).FullName!, throwOnError: true)!;
+            var instance = Activator.CreateInstance(listener, source, null);
+            if (!unloadDuringSubscription)
+            {
+                using var sampler = new ActivityListener
+                {
+                    ShouldListenTo = activitySource => activitySource.Name == EntityFrameworkDiagnosticListener.ActivitySource.Name,
+                    Sample = (ref _) => ActivitySamplingResult.AllData,
+                };
+                ActivitySource.AddActivityListener(sampler);
+
+                var payload = new { Command = command, CommandId = Guid.NewGuid() };
+                var onEventWritten = listener.GetMethod(nameof(EntityFrameworkDiagnosticListener.OnEventWritten))!;
+                onEventWritten.Invoke(instance, [EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload]);
+                var activity = Activity.Current;
+                Assert.NotNull(activity);
+                Assert.False(activity.IsStopped);
+
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+                Assert.True(activity.IsStopped);
+            }
+        }
+        finally
+        {
+            source.OnSubscribed = null;
+            loadContext.Unload();
+        }
+
+        return new(loadContext);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
