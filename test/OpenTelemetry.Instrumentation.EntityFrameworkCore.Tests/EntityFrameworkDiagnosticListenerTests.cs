@@ -897,6 +897,45 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         Assert.Same(caller, Activity.Current);
     }
 
+    [Fact]
+    public void StopRestoresLiveAncestorIfParentStopsDuringAssignment()
+    {
+        using var source = new ActivitySource(new ActivitySourceOptions("EntityFrameworkCore.Tests.ParentStop"));
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ => throw new InvalidOperationException("The listener failed."),
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        using var ancestor = new Activity("ancestor").Start();
+        var ancestorContext = ExecutionContext.Capture()!;
+        using var parent = new Activity("parent").Start();
+        using var command = source.StartActivity("command");
+        Assert.NotNull(command);
+
+        Activity.CurrentChanged += StopParentWhenRestored;
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => DeferredCommandActivity.Stop(command));
+            Assert.True(parent.IsStopped);
+            Assert.Same(ancestor, Activity.Current);
+        }
+        finally
+        {
+            Activity.CurrentChanged -= StopParentWhenRestored;
+        }
+
+        void StopParentWhenRestored(object? sender, ActivityChangedEventArgs args)
+        {
+            if (ReferenceEquals(args.Previous, command) && ReferenceEquals(args.Current, parent))
+            {
+                ExecutionContext.Run(ancestorContext, static state => ((Activity)state!).Stop(), parent);
+            }
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

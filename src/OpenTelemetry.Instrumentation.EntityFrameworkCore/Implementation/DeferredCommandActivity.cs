@@ -101,13 +101,21 @@ internal static class DeferredCommandActivity
                 continue;
             }
 
+            var previous = Activity.Current;
             Activity.Current = parent;
-            if (!ReferenceEquals(Activity.Current, activity))
+            var current = Activity.Current;
+            if (ReferenceEquals(current, parent))
             {
+                if (!parent.IsStopped)
+                {
+                    return;
+                }
+            }
+            else if (!ReferenceEquals(current, previous))
+            {
+                // Honor a different context selected by a CurrentChanged observer.
                 return;
             }
-
-            // The parent stopped before the runtime could make it current.
         }
 
         Activity.Current = null;
