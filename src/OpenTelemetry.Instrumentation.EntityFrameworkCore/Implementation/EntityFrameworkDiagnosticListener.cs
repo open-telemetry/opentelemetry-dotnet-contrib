@@ -24,14 +24,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal const string EntityFrameworkCoreCommandError = "Microsoft.EntityFrameworkCore.Database.Command.CommandError";
 
     internal static readonly Version SemanticConventionsVersion = new(1, 24, 0);
-    internal static readonly ActivitySource ActivitySource = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersion);
+    internal static readonly ActivitySource ActivitySource;
 
     private static readonly Version SemanticConventionsVersionNew = new(1, 45, 0);
-    private static readonly ActivitySource ActivitySourceNew = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersionNew);
-
-    private static readonly ActivitySource ActivitySourceBoth = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(null);
-
-    private static readonly string ActivityName = ActivitySource.Name + ".Execute";
+    private static readonly ActivitySource ActivitySourceNew;
+    private static readonly ActivitySource ActivitySourceBoth;
+    private static readonly string ActivityName;
 
     // The source owns its completion observer, so disposal of a TracerProvider stops new spans
     // without cutting off completion of commands that are already running.
@@ -52,16 +50,22 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     private readonly EntityFrameworkInstrumentationOptions options;
     private readonly CompletionListener completionListener;
 
-#if NET
     static EntityFrameworkDiagnosticListener()
     {
+#if NET
+        // Creating an ActivitySource invokes external listeners that can unload this context.
         if (AssemblyLoadContext.GetLoadContext(typeof(EntityFrameworkDiagnosticListener).Assembly) is { IsCollectible: true } loadContext)
         {
             RetainCompletionSubscription = true;
             loadContext.Unloading += OnLoadContextUnloading;
         }
-    }
 #endif
+
+        ActivitySource = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersion);
+        ActivitySourceNew = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersionNew);
+        ActivitySourceBoth = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(null);
+        ActivityName = ActivitySource.Name + ".Execute";
+    }
 
     public EntityFrameworkDiagnosticListener(DiagnosticListener source, EntityFrameworkInstrumentationOptions? options)
         : base(source.Name)
