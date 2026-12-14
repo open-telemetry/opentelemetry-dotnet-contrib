@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 * Fixed duplicate `traceparent`, `tracestate` and `baggage` headers when a
   message is produced again, shares its `Headers`, or already carries them,
   and a data race when sends on several threads use one `Headers` instance.

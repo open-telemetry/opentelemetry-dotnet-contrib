@@ -6,9 +6,9 @@
 
   <!-- OpenTelemetry packages -->
   <PropertyGroup>
-    <OpenTelemetryCoreLatestVersion>1.21.0</OpenTelemetryCoreLatestVersion>
-    <OpenTelemetryCoreUnstableLatestVersion>1.21.0-beta.1</OpenTelemetryCoreUnstableLatestVersion>
-    <OpenTelemetryCoreLatestPrereleaseVersion>1.22.0-rc.1</OpenTelemetryCoreLatestPrereleaseVersion>
+    <OpenTelemetryCoreLatestVersion>1.22.0</OpenTelemetryCoreLatestVersion>
+    <OpenTelemetryCoreUnstableLatestVersion>1.22.0-beta.1</OpenTelemetryCoreUnstableLatestVersion>
+    <OpenTelemetryCoreLatestPrereleaseVersion>1.22.0-rc.2</OpenTelemetryCoreLatestPrereleaseVersion>
     <OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>1.21.0</OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>
     <OpenTelemetryInstrumentationHttpLatestStableVersion>1.21.0</OpenTelemetryInstrumentationHttpLatestStableVersion>
     <OpenTelemetryInstrumentationRuntimeLatestStableVersion>1.21.0</OpenTelemetryInstrumentationRuntimeLatestStableVersion>
@@ -104,7 +104,7 @@
     <PackageVersion Include="FsCheck.Xunit.v3" Version="3.6.0" />
     <PackageVersion Include="GitHubActionsTestLogger" Version="3.0.6" />
     <PackageVersion Include="Google.Api.Gax" Version="4.16.1" />
-    <PackageVersion Include="Google.Protobuf" Version="3.36.2" />
+    <PackageVersion Include="Google.Protobuf" Version="3.37.0" />
     <PackageVersion Include="Grpc" Version="2.46.6" />
     <PackageVersion Include="Grpc.AspNetCore.Server" Version="2.85.0" />
     <PackageVersion Include="Grpc.Net.Client" Version="2.85.0" />
@@ -136,7 +136,7 @@
     <PackageVersion Include="Microsoft.VisualStudio.DiagnosticsHub.BenchmarkDotNetDiagnosers" Version="18.13.37903.2" />
     <PackageVersion Include="Microsoft.Web.Xdt" Version="3.3.1" />
     <PackageVersion Include="MinVer" Version="8.0.0" />
-    <PackageVersion Include="MessagePack" Version="3.1.12" />
+    <PackageVersion Include="MessagePack" Version="4.0.0" />
     <PackageVersion Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageVersion Include="Newtonsoft.Json.Schema" Version="4.0.2" />
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />

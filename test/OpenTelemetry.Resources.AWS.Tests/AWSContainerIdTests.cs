@@ -53,6 +53,23 @@ public static class AWSContainerIdTests
         }
     }
 
+    [Fact]
+    public static void GetECSContainerIdParsesFargateCgroupFile()
+    {
+        const string taskId = "55091c13b8a14c4e84b5ef3a9f3e1fd0";
+        const string fargateId = $"{taskId}-2570125050";
+        var path = WriteCgroupFile($"13:rdma:/\n12:pids:/ecs/{taskId}/{fargateId}\n11:cpu:/ecs/{taskId}/{fargateId}");
+
+        try
+        {
+            Assert.Equal(fargateId, AWSECSDetector.GetECSContainerId(path));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static string WriteCgroupFile(string content)
     {
         var path = Path.GetTempFileName();

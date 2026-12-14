@@ -22,6 +22,12 @@ public class ContainerDetectorTests
             expectedContainerId: "d86d75589bf6cc254f3e2cc29debdf85dde404998aa128997a819ff991827356",
             cgroupVersion: ContainerDetector.ParseMode.V1),
 
+        new(
+            name: "cgroupv1 on ECS Fargate, whose container id is <task id>-<number>",
+            line: "11:cpu:/ecs/55091c13b8a14c4e84b5ef3a9f3e1fd0/55091c13b8a14c4e84b5ef3a9f3e1fd0-2570125050",
+            expectedContainerId: "55091c13b8a14c4e84b5ef3a9f3e1fd0-2570125050",
+            cgroupVersion: ContainerDetector.ParseMode.V1),
+
     ];
 
     private readonly List<TestCase> testValidCasesV2 =
