@@ -3,17 +3,28 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+#if NET
+using System.Runtime.Loader;
+#endif
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 
 internal static class DeferredCommandActivity
 {
-    private static readonly object Gate = new();
-    private static readonly ConditionalWeakTable<Activity, LinkedListNode<PendingStop>> Pending = new();
-    private static readonly LinkedList<PendingStop> PendingOrder = [];
+    private static readonly ConditionalWeakTable<Activity, WeakReference<Activity>> Pending = new();
 
-    private static WeakReference<Activity>? firstPending;
-    private static long nextPruneAt = 64;
+    static DeferredCommandActivity()
+    {
+        // A child can restore a completed command after its tracer provider is disposed.
+        Activity.CurrentChanged += OnCurrentChanged;
+
+#if NET
+        if (AssemblyLoadContext.GetLoadContext(typeof(DeferredCommandActivity).Assembly) is { IsCollectible: true } loadContext)
+        {
+            loadContext.Unloading += static _ => Activity.CurrentChanged -= OnCurrentChanged;
+        }
+#endif
+    }
 
     public static bool TryDefer(Activity activity)
     {
@@ -23,171 +34,110 @@ internal static class DeferredCommandActivity
             return false;
         }
 
-        for (var child = current; child is { IsStopped: false }; child = child.Parent)
+        for (var child = current; child is { IsStopped: false, Parent: { } parent }; child = parent)
         {
-            if (child.Parent == null && child.ParentId != null)
-            {
-                // An explicit trace parent hides the ambient predecessor. Finish now and
-                // repair the ambient context only if this command is actually restored.
-                _ = AddPending(activity, null);
-                return false;
-            }
-
-            if (!ReferenceEquals(activity, child.Parent))
+            if (!ReferenceEquals(activity, parent))
             {
                 continue;
             }
 
-            // The interceptor still owns its child. Ending the EF span now would let the
-            // child's eventual Stop put a stopped EF span back into Activity.Current.
+            // Preserve the command's end time while the interceptor finishes its child.
             if (activity.Duration == TimeSpan.Zero)
             {
                 activity.SetEndTime(DateTime.UtcNow);
             }
 
-            var node = AddPending(activity, child);
+            Pending.Add(activity, new(child));
 
-            // A descendant can be stopped by another thread before the handler is registered.
-            // If that stop never reaches this handler, finish the EF activity normally.
-            return !child.IsStopped || !TryRemove(activity, node);
+            // A stop on another thread might already have restored the command.
+            // If the observer did not claim it, let the completion path stop it.
+            return !child.IsStopped || !Pending.Remove(activity);
         }
 
         return false;
     }
 
-    private static LinkedListNode<PendingStop> AddPending(Activity activity, Activity? child)
+    public static void Stop(Activity activity)
     {
-        // Stop restores the command as Current even when the child was detached.
-        // Keep both references weak because either activity may be abandoned.
-        var node = new LinkedListNode<PendingStop>(new(activity, child));
-        lock (Gate)
+        if (!ReferenceEquals(Activity.Current, activity))
         {
-            var wasEmpty = PendingOrder.Count == 0;
-            Pending.Add(activity, node);
-            PendingOrder.AddLast(node);
-
-            if (PendingOrder.Count >= nextPruneAt)
-            {
-                PruneAbandoned();
-                nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
-            }
-
-            Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
-            if (wasEmpty)
-            {
-                Activity.CurrentChanged += OnCurrentChanged;
-            }
+            // Run Stop synchronously and restore the completion context, including a
+            // stopped ambient activity or a context with flow suppressed.
+            var callback = new StopActivityCallback(activity);
+            AsyncTaskMethodBuilder.Create().Start(ref callback);
+            return;
         }
 
-        return node;
+        try
+        {
+            activity.Stop();
+        }
+        finally
+        {
+            // A throwing stop observer can prevent the runtime from unwinding this activity.
+            if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
+            {
+                RestoreParent(activity);
+            }
+        }
+    }
+
+    private static void RestoreParent(Activity activity)
+    {
+        // The public setter cannot reattach a stopped caller. Follow the local ancestry
+        // to the nearest running activity, or clear the completed command from Current.
+        var parent = activity.Parent;
+        while (parent is { IsStopped: true })
+        {
+            parent = parent.Parent;
+        }
+
+        Activity.Current = parent;
+        if (ReferenceEquals(Activity.Current, activity))
+        {
+            Activity.Current = null;
+        }
     }
 
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
     {
-        if (args.Current is { } activity
-            && ReferenceEquals(Activity.Current, activity)
-            && Pending.TryGetValue(activity, out var node))
+        if (args.Current is not { } activity
+            || !EntityFrameworkDiagnosticListener.IsCommandActivitySource(activity.Source)
+            || !ReferenceEquals(Activity.Current, activity))
         {
-            try
+            return;
+        }
+
+        try
+        {
+            if (activity.IsStopped)
             {
-                ResumeCommandActivity(activity, node);
+                // Activity.Stop can restore its start-time ambient predecessor even
+                // if the child detached or selected a different trace parent.
+                _ = Pending.Remove(activity);
+                RestoreParent(activity);
             }
-            catch (Exception ex)
+            else if (Pending.TryGetValue(activity, out var childReference)
+                && (!childReference.TryGetTarget(out var child) || child.IsStopped)
+                && Pending.Remove(activity))
             {
-                EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(
-                    EntityFrameworkDiagnosticListener.DiagnosticSourceName,
-                    nameof(OnCurrentChanged),
-                    ex);
+                Stop(activity);
             }
         }
-        else if (Volatile.Read(ref firstPending) is { } first && !first.TryGetTarget(out _))
+        catch (Exception ex)
         {
-            lock (Gate)
-            {
-                UpdateSubscription();
-            }
+            EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(
+                EntityFrameworkDiagnosticListener.DiagnosticSourceName,
+                nameof(OnCurrentChanged),
+                ex);
         }
     }
 
-    private static void ResumeCommandActivity(Activity activity, LinkedListNode<PendingStop> node)
+    private readonly struct StopActivityCallback(Activity activity) : IAsyncStateMachine
     {
-        if (node.Value.Child is { } childReference)
-        {
-            if ((!childReference.TryGetTarget(out var child) || child.IsStopped) && TryRemove(activity, node))
-            {
-                // The runtime has restored the command, so Stop can unwind its original context.
-                EntityFrameworkDiagnosticListener.StopCommandActivity(activity);
-            }
-        }
-        else if (activity.IsStopped)
-        {
-            // Several explicitly parented activities can restore the same command independently.
-            var parent = activity.Parent;
-            while (parent is { IsStopped: true } && Pending.TryGetValue(parent, out _))
-            {
-                parent = parent.Parent;
-            }
+        public void MoveNext() => activity.Stop();
 
-            // Do not leave a finished command ambient when its caller has also stopped.
-            Activity.Current = parent is { IsStopped: false } ? parent : null;
-        }
-    }
-
-    private static bool TryRemove(Activity activity, LinkedListNode<PendingStop> node)
-    {
-        lock (Gate)
-        {
-            if (node.List == null)
-            {
-                return false;
-            }
-
-            _ = Pending.Remove(activity);
-            PendingOrder.Remove(node);
-            UpdateSubscription();
-            return true;
-        }
-    }
-
-    // Called with Gate held. Periodically remove dead entries anywhere in the list so a live
-    // head cannot retain the bookkeeping of other commands whose activities were collected.
-    private static void PruneAbandoned()
-    {
-        for (var node = PendingOrder.First; node != null;)
-        {
-            var next = node.Next;
-            if (!node.Value.Command.TryGetTarget(out _))
-            {
-                PendingOrder.Remove(node);
-            }
-
-            node = next;
-        }
-    }
-
-    private static void UpdateSubscription()
-    {
-        while (PendingOrder.First is { } head && !head.Value.Command.TryGetTarget(out _))
-        {
-            PendingOrder.RemoveFirst();
-        }
-
-        Volatile.Write(ref firstPending, PendingOrder.First?.Value.Command);
-        if (PendingOrder.First == null)
-        {
-            Activity.CurrentChanged -= OnCurrentChanged;
-        }
-
-        if (4L * PendingOrder.Count < nextPruneAt)
-        {
-            nextPruneAt = Math.Max(64, 2L * PendingOrder.Count);
-        }
-    }
-
-    private readonly struct PendingStop(Activity command, Activity? child)
-    {
-        public WeakReference<Activity> Command { get; } = new(command);
-
-        public WeakReference<Activity>? Child { get; } = child == null ? null : new(child);
+        // Start calls MoveNext synchronously. This callback never registers a continuation.
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 }

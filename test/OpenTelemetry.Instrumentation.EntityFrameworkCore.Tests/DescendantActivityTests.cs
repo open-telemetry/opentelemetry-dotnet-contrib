@@ -12,21 +12,31 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
 public class DescendantActivityTests
 {
+    public enum DetachTiming
+    {
+        Never,
+        BeforeCompletion,
+        AfterCompletion,
+    }
+
     [Theory]
-    [InlineData(false, false, false, false, false)]
-    [InlineData(false, true, false, false, false)]
-    [InlineData(true, false, false, false, false)]
-    [InlineData(true, true, false, false, false)]
-    [InlineData(true, true, true, false, false)]
-    [InlineData(false, false, false, true, false)]
-    [InlineData(true, true, true, true, false)]
-    [InlineData(false, false, false, false, true)]
-    [InlineData(false, true, true, true, true)]
+    [InlineData(false, false, false, DetachTiming.Never, false)]
+    [InlineData(false, true, false, DetachTiming.Never, false)]
+    [InlineData(true, false, false, DetachTiming.Never, false)]
+    [InlineData(true, true, false, DetachTiming.Never, false)]
+    [InlineData(true, true, true, DetachTiming.Never, false)]
+    [InlineData(false, false, false, DetachTiming.AfterCompletion, false)]
+    [InlineData(true, true, true, DetachTiming.AfterCompletion, false)]
+    [InlineData(false, false, false, DetachTiming.Never, true)]
+    [InlineData(false, true, true, DetachTiming.AfterCompletion, true)]
+    [InlineData(true, false, true, DetachTiming.AfterCompletion, true)]
+    [InlineData(false, true, false, DetachTiming.BeforeCompletion, true)]
+    [InlineData(true, true, true, DetachTiming.BeforeCompletion, false)]
     public void InterceptorCanUnwindItsOwnChildAfterCommandCompletion(
         bool stoppedCaller,
         bool nestedChild,
         bool twoProviders,
-        bool detachChild,
+        DetachTiming detachTiming,
         bool explicitParent)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
@@ -40,7 +50,7 @@ public class DescendantActivityTests
         };
         ActivitySource.AddActivityListener(interceptorListener);
 
-        var interceptor = new CommandActivityInterceptor(nestedChild, detachChild, explicitParent ? interceptorSource : null);
+        var interceptor = new CommandActivityInterceptor(nestedChild, detachTiming, explicitParent ? interceptorSource : null);
         var options = new DbContextOptionsBuilder()
             .UseSqlite(connection)
             .AddInterceptors(interceptor)
@@ -56,7 +66,8 @@ public class DescendantActivityTests
             ? Sdk.CreateTracerProviderBuilder().AddEntityFrameworkCoreInstrumentation().Build()
             : null;
 
-        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var ancestor = new Activity("ancestor").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var caller = new Activity("caller").Start();
         caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
         var callerContext = ExecutionContext.Capture()!;
         if (stoppedCaller)
@@ -64,17 +75,20 @@ public class DescendantActivityTests
             caller.Stop();
         }
 
-        ExecutionContext.Run(
-            callerContext,
-            _ =>
-            {
-                for (var i = 0; i < 3; i++)
+        var expected = stoppedCaller && (explicitParent || detachTiming == DetachTiming.BeforeCompletion)
+            ? ancestor
+            : caller;
+        for (var i = 0; i < 3; i++)
+        {
+            ExecutionContext.Run(
+                callerContext,
+                _ =>
                 {
                     db.Database.ExecuteSqlRaw("select 1");
-                    Assert.Same(caller, Activity.Current);
-                }
-            },
-            null);
+                    Assert.Same(expected, Activity.Current);
+                },
+                null);
+        }
 
         Assert.Equal(twoProviders ? 6 : 3, activities.Count);
         Assert.All(activities, activity => Assert.True(activity.IsStopped));
@@ -93,7 +107,7 @@ public class DescendantActivityTests
 
     private sealed class CommandActivityInterceptor(
         bool nestedChild,
-        bool detachChild,
+        DetachTiming detachTiming,
         ActivitySource? explicitParentSource) : DbCommandInterceptor
     {
         private Activity? child;
@@ -118,14 +132,23 @@ public class DescendantActivityTests
             }
 
             this.grandchild = nestedChild ? new Activity("driver-interceptor").Start() : null;
+            if (detachTiming == DetachTiming.BeforeCompletion)
+            {
+                Activity.Current = this.child.Parent;
+            }
+
             return result;
         }
 
         public override int NonQueryExecuted(DbCommand command, CommandExecutedEventData eventData, int result)
         {
-            Assert.Same(this.grandchild ?? this.child, Activity.Current);
+            if (detachTiming != DetachTiming.BeforeCompletion)
+            {
+                Assert.Same(this.grandchild ?? this.child, Activity.Current);
+            }
+
             this.grandchild?.Stop();
-            if (detachChild)
+            if (detachTiming == DetachTiming.AfterCompletion)
             {
                 if (this.child?.Parent is { } commandActivity)
                 {

@@ -68,35 +68,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal static bool IsHandledEvent(string eventName)
         => eventName == EntityFrameworkCoreCommandExecuting || IsCompletionEvent(eventName);
 
-    internal static void StopCommandActivity(Activity activity)
-    {
-        if (!ReferenceEquals(Activity.Current, activity))
-        {
-            // Activity.Stop restores the context from Start even when this event runs under a
-            // different activity. Let the builder restore the completion context synchronously,
-            // including when it contains a stopped activity or context flow is suppressed.
-            var callback = new StopActivityCallback(activity);
-            AsyncTaskMethodBuilder.Create().Start(ref callback);
-            return;
-        }
-
-        try
-        {
-            activity.Stop();
-        }
-        finally
-        {
-            // A throwing stop observer can prevent the runtime from unwinding this activity.
-            if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
-            {
-                Activity.Current = activity.Parent;
-                if (ReferenceEquals(Activity.Current, activity))
-                {
-                    Activity.Current = null;
-                }
-            }
-        }
-    }
+    internal static bool IsCommandActivitySource(ActivitySource source) =>
+        ReferenceEquals(source, ActivitySource)
+        || ReferenceEquals(source, ActivitySourceNew)
+        || ReferenceEquals(source, ActivitySourceBoth);
 
     private static bool IsCompletionEvent(string eventName) => eventName is
         EntityFrameworkCoreCommandExecuted or
@@ -138,7 +113,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
 
                 // Unwind before the provider executes so its spans can use the original parent.
-                StopCommandActivity(activity);
+                DeferredCommandActivity.Stop(activity);
                 return;
             }
 
@@ -151,7 +126,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 // Starting or enriching the span failed before the execution could track it.
                 activity.IsAllDataRequested = false;
                 activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-                StopCommandActivity(activity);
+                DeferredCommandActivity.Stop(activity);
             }
 
             throw;
@@ -266,14 +241,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         }
 
         this.AddTag(activity, (SemanticConventions.AttributeDbSystem, SemanticConventions.AttributeDbSystemName), values);
-    }
-
-    private readonly struct StopActivityCallback(Activity activity) : IAsyncStateMachine
-    {
-        public void MoveNext() => activity.Stop();
-
-        // Start calls MoveNext synchronously. This callback never registers a continuation.
-        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 
     private sealed class CompletionListener : ListenerHandler
@@ -430,7 +397,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             {
                 if (!DeferredCommandActivity.TryDefer(activity))
                 {
-                    StopCommandActivity(activity);
+                    DeferredCommandActivity.Stop(activity);
                 }
             }
         }

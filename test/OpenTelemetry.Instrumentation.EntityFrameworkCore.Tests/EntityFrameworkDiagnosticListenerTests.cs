@@ -873,11 +873,11 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
                     using var flow = ExecutionContext.SuppressFlow();
                     if (throwOnStop)
                     {
-                        Assert.Throws<InvalidOperationException>(() => EntityFrameworkDiagnosticListener.StopCommandActivity(command));
+                        Assert.Throws<InvalidOperationException>(() => DeferredCommandActivity.Stop(command));
                     }
                     else
                     {
-                        EntityFrameworkDiagnosticListener.StopCommandActivity(command);
+                        DeferredCommandActivity.Stop(command);
                     }
 
                     Assert.True(ExecutionContext.IsFlowSuppressed());
