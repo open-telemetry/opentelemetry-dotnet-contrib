@@ -66,7 +66,5 @@ public class DiagnosticSourceSubscriberTests
         }
     }
 
-    private sealed class TestListenerHandler(string name) : ListenerHandler(name)
-    {
-    }
+    private sealed class TestListenerHandler(string name) : ListenerHandler(name);
 }
