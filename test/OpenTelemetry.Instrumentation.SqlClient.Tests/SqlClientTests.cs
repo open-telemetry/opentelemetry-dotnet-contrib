@@ -334,8 +334,11 @@ public class SqlClientTests
     }
 
     [Fact]
-    public void TracedCommandCompletionKeepsTimestampForNextExecutionOfSameCommand()
+    public void TracedCommandCompletionKeepsMetricsForEachExecutionOfReusedCommand()
     {
+        const string FirstProcedure = "SP_GetOrders";
+        const string NextProcedure = "SP_UpdateOrders";
+
         var metrics = new List<Metric>();
         using var meterProvider = Sdk.CreateMeterProviderBuilder()
             .AddSqlClientInstrumentation()
@@ -349,41 +352,51 @@ public class SqlClientTests
         using var command = new FakeDbCommand
         {
             CommandType = CommandType.StoredProcedure,
-            CommandText = "SP_GetOrders",
+            CommandText = FirstProcedure,
         };
 
         var firstOperationId = Guid.NewGuid();
         var nextOperationId = Guid.NewGuid();
         var activitySource = SqlTelemetryHelper.ActivitySource;
-        var stopObserved = false;
+        Activity? completedActivity = null;
         using var observer = new ActivityListener
         {
             ShouldListenTo = activitySourceName => activitySourceName == activitySource,
-            ActivityStopped = _ =>
+            ActivityStopped = activity =>
             {
                 // Start a later execution after the provider has completed the first one,
                 // but before its stop callback returns. The new execution collects only metrics.
+                completedActivity = activity;
                 tracerProvider.Dispose();
+                command.CommandText = NextProcedure;
                 WriteBegin(nextOperationId);
-                stopObserved = true;
             },
         };
 
         ActivitySource.AddActivityListener(observer);
         WriteBegin(firstOperationId);
         WriteEnd(firstOperationId);
-        Assert.True(stopObserved);
+        Assert.NotNull(completedActivity);
         WriteEnd(nextOperationId);
 
         Assert.True(meterProvider.ForceFlush());
         var metric = Assert.Single(metrics, m => m.Name == "db.client.operation.duration");
-        var metricPoints = new List<MetricPoint>();
+        var pointsByProcedure = new Dictionary<string, MetricPoint>();
         foreach (var point in metric.GetMetricPoints())
         {
-            metricPoints.Add(point);
+            foreach (var tag in point.Tags)
+            {
+                if (tag.Key == SemanticConventions.AttributeDbStoredProcedureName && tag.Value is string procedure)
+                {
+                    pointsByProcedure.Add(procedure, point);
+                }
+            }
         }
 
-        Assert.Equal(2, Assert.Single(metricPoints).GetHistogramCount());
+        Assert.Equal(2, pointsByProcedure.Count);
+        Assert.Equal(1, pointsByProcedure[FirstProcedure].GetHistogramCount());
+        Assert.Equal(completedActivity.Duration.TotalSeconds, pointsByProcedure[FirstProcedure].GetHistogramSum());
+        Assert.Equal(1, pointsByProcedure[NextProcedure].GetHistogramCount());
 
         void WriteBegin(Guid operationId) =>
             source.Write(

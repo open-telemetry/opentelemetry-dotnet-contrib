@@ -7,7 +7,8 @@
 
 * Preserve command activities and duration metrics when an ambient activity has
   already stopped, an activity observer fails, or a command is reused during
-  completion.
+  completion. Keep the duration and metric dimensions associated with the
+  execution that just finished.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Keep application statements instrumented when their text matches the internal

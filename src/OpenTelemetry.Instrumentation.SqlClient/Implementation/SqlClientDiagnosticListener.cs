@@ -312,12 +312,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                     }
                     finally
                     {
-                        if (activity != null)
-                        {
-                            SqlTelemetryHelper.StopActivity(activity);
-                        }
-
-                        this.RecordDuration(pendingCommand, command, payload, hasError);
+                        this.StopAndRecordDuration(pendingCommand, command, payload, hasError);
                     }
                 }
 
@@ -516,9 +511,32 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 #endif
     }
 
-    private void RecordDuration(PendingCommand pendingCommand, IDbCommand command, object? payload, bool hasError)
+    private void StopAndRecordDuration(PendingCommand pendingCommand, IDbCommand command, object? payload, bool hasError)
     {
-        if (SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
+        var recordDuration = SqlClientInstrumentation.Instance.HandleManager.MetricHandles != 0;
+        var commandType = default(CommandType);
+        string? commandText = null;
+        try
+        {
+            if (recordDuration)
+            {
+                // A stop observer may change the command before starting its next execution.
+                commandType = command.CommandType;
+                if (commandType is CommandType.StoredProcedure or CommandType.Text)
+                {
+                    commandText = command.CommandText;
+                }
+            }
+        }
+        finally
+        {
+            if (pendingCommand.Activity is { } activity)
+            {
+                SqlTelemetryHelper.StopActivity(activity);
+            }
+        }
+
+        if (!recordDuration || SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
         {
             return;
         }
@@ -533,16 +551,16 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
             pendingCommand.DatabaseName,
             out var ignored);
 
-        if (command.CommandType is CommandType.StoredProcedure)
+        if (commandType is CommandType.StoredProcedure)
         {
             DatabaseSemanticConventionHelper.AddTagsForSamplingAndUpdateActivityNameForStoredProcedure(
                 ref tags,
-                command.CommandText,
+                commandText,
                 ref ignored);
         }
-        else if (command.CommandType is CommandType.Text)
+        else if (commandType is CommandType.Text)
         {
-            var querySummary = SqlProcessor.GetSanitizedSql(command.CommandText, SqlProcessor.SqlDialect.SqlServer).DbQuerySummary;
+            var querySummary = SqlProcessor.GetSanitizedSql(commandText, SqlProcessor.SqlDialect.SqlServer).DbQuerySummary;
             if (!string.IsNullOrEmpty(querySummary))
             {
                 tags.Add(SemanticConventions.AttributeDbQuerySummary, querySummary);
