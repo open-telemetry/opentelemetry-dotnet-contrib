@@ -40,6 +40,9 @@
   operation that disposes it.
   ([#6179](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6179))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 1.0.0-beta.20
 
 Released 2026-Nov-11

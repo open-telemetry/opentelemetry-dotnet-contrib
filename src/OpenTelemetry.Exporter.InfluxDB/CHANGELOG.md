@@ -11,6 +11,9 @@
   [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
   ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 1.0.0-alpha.18
 
 Released 2026-Nov-11
