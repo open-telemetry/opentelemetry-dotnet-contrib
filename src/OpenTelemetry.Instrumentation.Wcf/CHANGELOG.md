@@ -11,7 +11,7 @@
 
 * Isolated outgoing WCF request completion and callbacks from unrelated
   activity, baggage, and instrumentation suppression scopes.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6232](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6232))
 
 ## 1.21.0-beta.2
 
