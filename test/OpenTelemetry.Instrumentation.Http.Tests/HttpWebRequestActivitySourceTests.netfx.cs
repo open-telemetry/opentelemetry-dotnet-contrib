@@ -904,7 +904,8 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             ]);
 
             var exceptionEvent = Assert.Single(activity.Events);
-            Assert.Equal(new DateTimeOffset(endTime), exceptionEvent.Timestamp);
+            Assert.Equal(endTime, exceptionEvent.Timestamp.UtcDateTime);
+            Assert.Equal(TimeSpan.Zero, exceptionEvent.Timestamp.Offset);
             Assert.Equal(endTime, activity.StartTimeUtc + activity.Duration);
         }
         finally
