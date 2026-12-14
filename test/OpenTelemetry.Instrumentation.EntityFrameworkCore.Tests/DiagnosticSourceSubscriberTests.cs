@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Microsoft.Data.Sqlite;
 using OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
+using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
@@ -53,6 +54,32 @@ public class DiagnosticSourceSubscriberTests
         using var command = new SqliteCommand("select 1");
         var reference = SubscribeInCollectibleContext(source, command, timing);
 
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+        GC.KeepAlive(command);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisposedCollectibleProvidersDoNotRetainOtherLoadContexts(bool startCommand)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var remainingContext = new AssemblyLoadContext("EFCore remaining instrumentation", isCollectible: true);
+        try
+        {
+            var reference = UnloadEarlierProvider(source, remainingContext, startCommand);
+            AssertCollected(reference);
+            GC.KeepAlive(source);
+        }
+        finally
+        {
+            remainingContext.Unload();
+        }
+    }
+
+    private static void AssertCollected(WeakReference reference)
+    {
         for (var i = 0; i < 10 && reference.IsAlive; i++)
         {
             GC.Collect();
@@ -60,8 +87,57 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
-        GC.KeepAlive(source);
-        GC.KeepAlive(command);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference UnloadEarlierProvider(
+        DiagnosticListener source,
+        AssemblyLoadContext remainingContext,
+        bool startCommand)
+    {
+        var earlierContext = new AssemblyLoadContext("EFCore earlier instrumentation", isCollectible: true);
+        try
+        {
+            using var earlier = CreateCollectibleProvider(earlierContext);
+            using var remaining = CreateCollectibleProvider(remainingContext);
+            using var command = new SqliteCommand("select 1");
+            var payload = new { Command = command, CommandId = Guid.NewGuid() };
+            var caller = Activity.Current;
+            Activity? activity = null;
+            if (startCommand)
+            {
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+                activity = Activity.Current;
+                Assert.NotNull(activity);
+                Assert.NotSame(caller, activity);
+            }
+
+            remaining.Dispose();
+            earlier.Dispose();
+
+            if (activity != null)
+            {
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+                Assert.True(activity.IsStopped);
+                Assert.Same(caller, Activity.Current);
+            }
+        }
+        finally
+        {
+            earlierContext.Unload();
+        }
+
+        return new(earlierContext);
+    }
+
+    private static TracerProvider CreateCollectibleProvider(AssemblyLoadContext context)
+    {
+        var assembly = context.LoadFromAssemblyPath(typeof(EntityFrameworkDiagnosticListener).Assembly.Location);
+        var extensions = assembly.GetType("OpenTelemetry.Trace.TracerProviderBuilderExtensions", throwOnError: true)!;
+        var addInstrumentation = extensions.GetMethod("AddEntityFrameworkCoreInstrumentation", [typeof(TracerProviderBuilder)])!;
+        var builder = Sdk.CreateTracerProviderBuilder().SetSampler(new AlwaysOnSampler());
+        addInstrumentation.Invoke(null, [builder]);
+        return builder.Build();
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -120,7 +196,7 @@ public class DiagnosticSourceSubscriberTests
                         unloadedBeforePublicationReturned = unloadWorker.Join(TimeSpan.FromSeconds(5));
                     }
 
-                    return timing == UnloadTiming.AfterCompletion;
+                    return timing != UnloadTiming.DuringSourcePublication;
                 },
                 Sample = (ref _) => ActivitySamplingResult.AllData,
             };
@@ -147,17 +223,27 @@ public class DiagnosticSourceSubscriberTests
                 Assert.True(unloadedBeforePublicationReturned, "Unload waited for activity source publication.");
             }
 
-            if (timing == UnloadTiming.AfterCompletion)
+            if (timing != UnloadTiming.DuringSourcePublication)
             {
                 var payload = new { Command = command, CommandId = Guid.NewGuid() };
                 var onEventWritten = listener.GetMethod(nameof(EntityFrameworkDiagnosticListener.OnEventWritten))!;
+                var caller = Activity.Current;
                 onEventWritten.Invoke(instance, [EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload]);
-                var activity = Activity.Current;
-                Assert.NotNull(activity);
-                Assert.False(activity.IsStopped);
 
-                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
-                Assert.True(activity.IsStopped);
+                if (timing == UnloadTiming.DuringSubscription)
+                {
+                    Assert.True(unloaded);
+                    Assert.Same(caller, Activity.Current);
+                }
+                else
+                {
+                    var activity = Activity.Current;
+                    Assert.NotNull(activity);
+                    Assert.False(activity.IsStopped);
+
+                    source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+                    Assert.True(activity.IsStopped);
+                }
             }
         }
         finally

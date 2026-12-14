@@ -66,6 +66,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         || ReferenceEquals(source, ActivitySourceNew)
         || ReferenceEquals(source, ActivitySourceBoth);
 
+    private static void DiscardCommandActivity(Activity activity)
+    {
+        if (activity.Id != null && !activity.IsStopped)
+        {
+            activity.IsAllDataRequested = false;
+            activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
+            DeferredCommandActivity.Stop(activity);
+        }
+    }
+
     private static bool IsCompletionEvent(string eventName) => eventName is
         EntityFrameworkCoreCommandExecuted or
         EntityFrameworkCoreCommandCanceled or
@@ -102,26 +112,20 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
             if (activity.IsAllDataRequested && !this.TryEnrichCommandActivity(activity, command, connection, database, payload))
             {
-                activity.IsAllDataRequested = false;
-                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-
                 // Unwind before the provider executes so its spans can use the original parent.
-                DeferredCommandActivity.Stop(activity);
+                DiscardCommandActivity(activity);
                 return;
             }
 
-            this.completionListener.TrackCommandActivity(command, commandId, activity);
+            if (!this.completionListener.TryTrackCommandActivity(command, commandId, activity))
+            {
+                DiscardCommandActivity(activity);
+            }
         }
         catch
         {
-            if (activity.Id != null && !activity.IsStopped)
-            {
-                // Starting or enriching the span failed before the execution could track it.
-                activity.IsAllDataRequested = false;
-                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-                DeferredCommandActivity.Stop(activity);
-            }
-
+            // Starting or enriching the span failed before the execution could track it.
+            DiscardCommandActivity(activity);
             throw;
         }
     }
@@ -239,7 +243,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal static class CompletionLifetime
     {
 #if !NET
-        internal const bool RetainCompletionSubscription = false;
+        internal const bool IsCollectible = false;
 #endif
 
         private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
@@ -251,14 +255,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         {
             if (AssemblyLoadContext.GetLoadContext(typeof(CompletionLifetime).Assembly) is { IsCollectible: true } loadContext)
             {
-                RetainCompletionSubscription = true;
+                IsCollectible = true;
                 loadContext.Unloading += OnLoadContextUnloading;
             }
         }
 
-        internal static bool RetainCompletionSubscription { get; }
+        internal static bool IsCollectible { get; }
 
         internal static bool IsUnloading => isUnloading;
+#else
+        internal static bool IsUnloading => false;
 #endif
 
         // Initialize this holder before ActivitySource calls external listeners. The unload
@@ -274,7 +280,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             {
                 // Unloading can start while Lazy is still publishing the subscription.
                 _ = CompletionListeners.Remove(source);
-                listener.Dispose();
+                listener.Unsubscribe();
             }
 #endif
 
@@ -294,7 +300,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 {
                     if (registration.Value.IsValueCreated)
                     {
-                        registration.Value.Value.Dispose();
+                        registration.Value.Value.Unsubscribe();
                     }
                 }
             }
@@ -306,11 +312,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 #endif
     }
 
-    internal sealed class CompletionListener : ListenerHandler, IDisposable
+    internal sealed class CompletionListener : ListenerHandler
     {
         private const int MinimumPruneThreshold = 64;
 
         private readonly object gate = new();
+        private readonly DiagnosticListener source;
         private readonly LinkedList<WeakReference<CommandActivities>> pendingCommands = new();
         private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
         private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
@@ -322,20 +329,18 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
 #endif
 
-        private readonly IDisposable? subscription;
+        private IDisposable? subscription;
         private volatile bool hasPendingCommands;
         private int pruneThreshold = MinimumPruneThreshold;
-        private int subscriptionDisposed;
 
         public CompletionListener(DiagnosticListener source)
             : base(source.Name)
         {
-            var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
-            var subscription = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
-
-            // The token retains older subscriptions even after those observers unsubscribe.
-            // Keep it only when unload needs to remove this source-owned observer.
-            this.subscription = CompletionLifetime.RetainCompletionSubscription ? subscription : null;
+            this.source = source;
+            if (!CompletionLifetime.IsCollectible)
+            {
+                _ = this.Subscribe();
+            }
         }
 
         public override bool SupportsNullActivity => true;
@@ -366,10 +371,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
         }
 
-        public void TrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
+        public bool TryTrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
         {
+            bool subscribeWhilePending;
             lock (this.gate)
             {
+                if (CompletionLifetime.IsUnloading)
+                {
+                    return false;
+                }
+
                 var activities = this.activeCommands.GetValue(command, static _ => new());
                 activities.Add(commandId, activity);
                 if (activities.PendingNode.List == null)
@@ -386,15 +397,59 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 }
 
                 this.hasPendingCommands = true;
+                subscribeWhilePending = CompletionLifetime.IsCollectible && this.subscription == null;
+            }
+
+            return !subscribeWhilePending || this.SubscribeWhilePending();
+        }
+
+        public void Unsubscribe()
+        {
+            lock (this.gate)
+            {
+                this.ReleaseSubscription();
             }
         }
 
-        public void Dispose()
+        private IDisposable Subscribe()
         {
-            if (Interlocked.Exchange(ref this.subscriptionDisposed, 1) == 0)
+            var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
+            return this.source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
+        }
+
+        private bool SubscribeWhilePending()
+        {
+            // Subscribing can call external code. It may unload the context or complete a
+            // command before Subscribe returns, so adopt the token only if still needed.
+            var candidate = this.Subscribe();
+            lock (this.gate)
             {
-                this.subscription?.Dispose();
+                if (!CompletionLifetime.IsUnloading && this.hasPendingCommands && this.subscription == null)
+                {
+                    this.subscription = candidate;
+                    return true;
+                }
             }
+
+            candidate.Dispose();
+            return !CompletionLifetime.IsUnloading;
+        }
+
+        private void UpdatePendingCommands()
+        {
+            this.hasPendingCommands = this.pendingCommands.Count != 0;
+            if (!this.hasPendingCommands)
+            {
+                // A retained token also owns older observers. Release the collectible
+                // subscription when the last command completes, including after disposal.
+                this.ReleaseSubscription();
+            }
+        }
+
+        private void ReleaseSubscription()
+        {
+            this.subscription?.Dispose();
+            this.subscription = null;
         }
 
         private bool HasPendingCommands()
@@ -413,7 +468,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                     this.pendingCommands.RemoveFirst();
                 }
 
-                this.hasPendingCommands = this.pendingCommands.Count != 0;
+                this.UpdatePendingCommands();
                 return this.hasPendingCommands;
             }
         }
@@ -446,7 +501,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 if (pending != null)
                 {
                     this.pendingCommands.Remove(activities.PendingNode);
-                    this.hasPendingCommands = this.pendingCommands.Count != 0;
+                    this.UpdatePendingCommands();
                 }
 
                 return pending;
