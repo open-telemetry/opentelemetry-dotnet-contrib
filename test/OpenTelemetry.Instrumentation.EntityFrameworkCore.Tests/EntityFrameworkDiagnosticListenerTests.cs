@@ -794,6 +794,77 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DetachedStopPreservesSuppressedExecutionContext(bool throwOnStop)
+    {
+        using var source = new ActivitySource(new ActivitySourceOptions("EntityFrameworkCore.Tests.DetachedStop"));
+        var ambientValue = new AsyncLocal<int>();
+        var syncContext = new SynchronizationContext();
+        var observerCalled = false;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = activitySource => ReferenceEquals(activitySource, source),
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ =>
+            {
+                observerCalled = true;
+                ambientValue.Value = 2;
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                if (throwOnStop)
+                {
+                    throw new InvalidOperationException("The listener failed.");
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        using var caller = new Activity("caller").Start();
+        using var command = source.StartActivity("command");
+        Assert.NotNull(command);
+        Activity.Current = caller;
+
+        using var completion = new Activity("completion").Start();
+        ambientValue.Value = 1;
+        var completionContext = ExecutionContext.Capture()!;
+        completion.Stop();
+
+        ExecutionContext.Run(
+            completionContext,
+            _ =>
+            {
+                var previousContext = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(syncContext);
+                try
+                {
+                    using var flow = ExecutionContext.SuppressFlow();
+                    if (throwOnStop)
+                    {
+                        Assert.Throws<InvalidOperationException>(() => EntityFrameworkDiagnosticListener.StopCommandActivity(command));
+                    }
+                    else
+                    {
+                        EntityFrameworkDiagnosticListener.StopCommandActivity(command);
+                    }
+
+                    Assert.True(ExecutionContext.IsFlowSuppressed());
+                    Assert.Same(completion, Activity.Current);
+                    Assert.Equal(1, ambientValue.Value);
+                    Assert.Same(syncContext, SynchronizationContext.Current);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(previousContext);
+                }
+            },
+            null);
+
+        Assert.True(observerCalled);
+        Assert.True(command.IsStopped);
+        Assert.Same(caller, Activity.Current);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void ThrowingActivityObserverPreservesCaller(bool throwOnStart)

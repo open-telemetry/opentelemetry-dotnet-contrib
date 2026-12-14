@@ -272,6 +272,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     {
         public void MoveNext() => activity.Stop();
 
+        // Start calls MoveNext synchronously. This callback never registers a continuation.
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 
