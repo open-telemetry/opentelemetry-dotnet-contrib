@@ -141,20 +141,34 @@ internal static class WebApiRouteSelection
             return null;
         }
 
+        // Bind the framework getters once so each selected request can read them
+        // without late-bound invocation or inspecting application subclass properties.
+        var getRequest = CreateGetter(requestProperty);
+        var getRequestProperties = CreateGetter(requestProperties);
+        var getRequestUri = CreateGetter(requestUri);
+        var getRequestMethod = CreateGetter(requestMethod);
+        var getMethodName = CreateGetter(methodName);
+        var getSelectedAction = CreateGetter(selectedAction);
+        var getActionName = CreateGetter(actionName);
+        var getActionMethod = CreateGetter(actionMethod);
+        var getControllerDescriptor = CreateGetter(controllerDescriptor);
+        var getControllerType = CreateGetter(controllerType);
+        var getOriginalRoute = CreateGetter(originalRoute);
+
         return CreateFilterAdapter(actionFilter, execute, allowMultiple, parameters, invoke, ObserveSelection);
 
         void ObserveSelection(object actionContext)
         {
             try
             {
-                var request = requestProperty.GetValue(actionContext);
+                var request = getRequest(actionContext);
                 if (request == null ||
-                    requestProperties.GetValue(request) is not IDictionary<string, object> properties ||
+                    getRequestProperties(request) is not IDictionary<string, object> properties ||
                     properties.ContainsKey("MS_BatchRequest") ||
                     !properties.TryGetValue("MS_HttpContext", out var hostContext) || hostContext is not HttpContextBase context ||
                     !VerifiedRouteCapture.IsEnabled(context) ||
                     !properties.TryGetValue("MS_HttpActionDescriptor", out var descriptor) || descriptor?.GetType() != descriptorType ||
-                    !ReferenceEquals(descriptor, selectedAction.GetValue(actionContext)) ||
+                    !ReferenceEquals(descriptor, getSelectedAction(actionContext)) ||
                     !properties.TryGetValue("MS_HttpRouteData", out var route) || route?.GetType() != hostedRouteType)
                 {
                     return;
@@ -163,20 +177,20 @@ internal static class WebApiRouteSelection
                 // Only use the descriptor from this hosted request. Subrequests and replaced
                 // route data may share the same System.Web context.
                 var hostRequest = context.Request;
-                var method = requestMethod.GetValue(request);
-                if (!Equals(hostRequest.Url, requestUri.GetValue(request)) || method == null ||
-                    !string.Equals(hostRequest.HttpMethod, methodName.GetValue(method) as string, StringComparison.OrdinalIgnoreCase) ||
-                    originalRoute.GetValue(route) is not RouteData routeData ||
+                var method = getRequestMethod(request);
+                if (!Equals(hostRequest.Url, getRequestUri(request)) || method == null ||
+                    !string.Equals(hostRequest.HttpMethod, getMethodName(method) as string, StringComparison.OrdinalIgnoreCase) ||
+                    getOriginalRoute(route) is not RouteData routeData ||
                     !ReferenceEquals(routeData, hostRequest.RequestContext?.RouteData))
                 {
                     return;
                 }
 
-                var selectedController = controllerDescriptor.GetValue(descriptor);
+                var selectedController = getControllerDescriptor(descriptor);
                 if (selectedController?.GetType() != controllerDescriptorType ||
-                    controllerType.GetValue(selectedController) is not Type selectedControllerType ||
+                    getControllerType(selectedController) is not Type selectedControllerType ||
                     selectedControllerType.Assembly.IsDynamic ||
-                    actionMethod.GetValue(descriptor) is not MethodInfo { DeclaringType: { } declaringType } ||
+                    getActionMethod(descriptor) is not MethodInfo { DeclaringType: { } declaringType } ||
                     declaringType.Assembly.IsDynamic ||
                     !declaringType.IsAssignableFrom(selectedControllerType))
                 {
@@ -191,13 +205,30 @@ internal static class WebApiRouteSelection
                     return;
                 }
 
-                VerifiedRouteCapture.Record(context, routeData, controller.Substring(0, controller.Length - ControllerSuffix.Length), actionName.GetValue(descriptor) as string);
+                VerifiedRouteCapture.Record(context, routeData, controller.Substring(0, controller.Length - ControllerSuffix.Length), getActionName(descriptor) as string);
             }
             catch (Exception ex)
             {
                 AspNetInstrumentationEventSource.Log.EnrichmentException("Web API action selection", ex);
             }
         }
+    }
+
+    private static Func<object, object?> CreateGetter(PropertyInfo property)
+    {
+        if (property.GetMethod is not { IsStatic: false, ReturnType.IsValueType: false } getter)
+        {
+            throw new InvalidOperationException("The Web API observer requires an instance getter that returns a reference.");
+        }
+
+        // HostedHttpRouteData.OriginalRouteData is internal to the optional framework.
+        var method = new DynamicMethod("Read" + property.Name, typeof(object), [typeof(object)], typeof(WebApiRouteSelection), skipVisibility: true);
+        var il = method.GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Castclass, getter.DeclaringType!);
+        il.Emit(OpCodes.Callvirt, getter);
+        il.Emit(OpCodes.Ret);
+        return (Func<object, object?>)method.CreateDelegate(typeof(Func<object, object?>));
     }
 
     private static object CreateFilterAdapter(
