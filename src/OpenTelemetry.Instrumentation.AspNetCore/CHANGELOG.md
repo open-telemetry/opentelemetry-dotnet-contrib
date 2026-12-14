@@ -16,6 +16,9 @@
   registered name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 * Fixed samplers not seeing request attributes, such as `http.request.method`
   and `url.path`, when a non-W3C propagator (for example B3) extracts a parent
   that ASP.NET Core did not see.
