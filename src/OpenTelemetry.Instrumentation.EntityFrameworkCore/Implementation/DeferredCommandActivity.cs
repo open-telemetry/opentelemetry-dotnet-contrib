@@ -13,7 +13,7 @@ internal static class DeferredCommandActivity
     static DeferredCommandActivity()
     {
 #if NET
-        if (EntityFrameworkDiagnosticListener.IsUnloading)
+        if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
         {
             return;
         }
@@ -23,7 +23,7 @@ internal static class DeferredCommandActivity
         Activity.CurrentChanged += OnCurrentChanged;
 
 #if NET
-        if (EntityFrameworkDiagnosticListener.IsUnloading)
+        if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
         {
             StopObserving();
         }

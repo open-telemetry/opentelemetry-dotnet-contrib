@@ -82,6 +82,9 @@ public class DiagnosticSourceSubscriberTests
     {
         var loadContext = new AssemblyLoadContext("EFCore completion subscription test", isCollectible: true);
         var unloaded = false;
+        Thread? unloadWorker = null;
+        Exception? unloadFailure = null;
+        var unloadedBeforePublicationReturned = false;
         try
         {
             var assembly = loadContext.LoadFromAssemblyPath(typeof(EntityFrameworkDiagnosticListener).Assembly.Location);
@@ -99,7 +102,22 @@ public class DiagnosticSourceSubscriberTests
                     if (unloadWhenPublished)
                     {
                         unloadWhenPublished = false;
-                        UnloadOnce();
+                        unloadWorker = new Thread(() =>
+                        {
+                            try
+                            {
+                                UnloadOnce();
+                            }
+                            catch (Exception ex)
+                            {
+                                unloadFailure = ex;
+                            }
+                        })
+                        {
+                            IsBackground = true,
+                        };
+                        unloadWorker.Start();
+                        unloadedBeforePublicationReturned = unloadWorker.Join(TimeSpan.FromSeconds(5));
                     }
 
                     return timing == UnloadTiming.AfterCompletion;
@@ -118,8 +136,16 @@ public class DiagnosticSourceSubscriberTests
             }
 
             var listener = assembly.GetType(typeof(EntityFrameworkDiagnosticListener).FullName!, throwOnError: true)!;
+            RuntimeHelpers.RunClassConstructor(listener.TypeHandle);
             var instance = Activator.CreateInstance(listener, source, null);
             Assert.False(unloadWhenPublished);
+            if (timing == UnloadTiming.DuringSourcePublication)
+            {
+                Assert.NotNull(unloadWorker);
+                Assert.True(unloadWorker.Join(TimeSpan.FromSeconds(5)));
+                Assert.Null(unloadFailure);
+                Assert.True(unloadedBeforePublicationReturned, "Unload waited for activity source publication.");
+            }
 
             if (timing == UnloadTiming.AfterCompletion)
             {

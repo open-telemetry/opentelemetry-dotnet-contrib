@@ -24,23 +24,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal const string EntityFrameworkCoreCommandError = "Microsoft.EntityFrameworkCore.Database.Command.CommandError";
 
     internal static readonly Version SemanticConventionsVersion = new(1, 24, 0);
-    internal static readonly ActivitySource ActivitySource;
+    internal static readonly ActivitySource ActivitySource = CompletionLifetime.CreateActivitySource(SemanticConventionsVersion);
 
     private static readonly Version SemanticConventionsVersionNew = new(1, 45, 0);
-    private static readonly ActivitySource ActivitySourceNew;
-    private static readonly ActivitySource ActivitySourceBoth;
-    private static readonly string ActivityName;
-
-    // The source owns its completion observer, so disposal of a TracerProvider stops new spans
-    // without cutting off completion of commands that are already running.
-#if NET
-    private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = [];
-    private static readonly bool RetainCompletionSubscription;
-    private static volatile bool isUnloading;
-#else
-    private const bool RetainCompletionSubscription = false;
-    private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
-#endif
+    private static readonly ActivitySource ActivitySourceNew = CompletionLifetime.CreateActivitySource(SemanticConventionsVersionNew);
+    private static readonly ActivitySource ActivitySourceBoth = CompletionLifetime.CreateActivitySource(null);
+    private static readonly string ActivityName = ActivitySource.Name + ".Execute";
 
     private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
     private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
@@ -50,45 +39,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     private readonly EntityFrameworkInstrumentationOptions options;
     private readonly CompletionListener completionListener;
 
-    static EntityFrameworkDiagnosticListener()
-    {
-#if NET
-        // Creating an ActivitySource invokes external listeners that can unload this context.
-        if (AssemblyLoadContext.GetLoadContext(typeof(EntityFrameworkDiagnosticListener).Assembly) is { IsCollectible: true } loadContext)
-        {
-            RetainCompletionSubscription = true;
-            loadContext.Unloading += OnLoadContextUnloading;
-        }
-#endif
-
-        ActivitySource = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersion);
-        ActivitySourceNew = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersionNew);
-        ActivitySourceBoth = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(null);
-        ActivityName = ActivitySource.Name + ".Execute";
-    }
-
     public EntityFrameworkDiagnosticListener(DiagnosticListener source, EntityFrameworkInstrumentationOptions? options)
         : base(source.Name)
     {
         this.options = options ?? new EntityFrameworkInstrumentationOptions();
 
-        // Install once even if multiple TracerProviders register with the same source.
-        this.completionListener = CompletionListeners.GetValue(source, static listener => new(() => new(listener))).Value;
-#if NET
-        if (isUnloading)
-        {
-            // Unloading can start while Lazy is still publishing the subscription.
-            _ = CompletionListeners.Remove(source);
-            this.completionListener.Dispose();
-        }
-#endif
+        // The source owns completion for commands that outlive their TracerProvider.
+        this.completionListener = CompletionLifetime.GetCompletionListener(source);
     }
 
     public override bool SupportsNullActivity => true;
-
-#if NET
-    internal static bool IsUnloading => isUnloading;
-#endif
 
     public override void OnEventWritten(string name, object? payload)
     {
@@ -105,30 +65,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         ReferenceEquals(source, ActivitySource)
         || ReferenceEquals(source, ActivitySourceNew)
         || ReferenceEquals(source, ActivitySourceBoth);
-
-#if NET
-    private static void OnLoadContextUnloading(AssemblyLoadContext loadContext)
-    {
-        isUnloading = true;
-        DeferredCommandActivity.StopObserving();
-
-        // A shared EF diagnostic source can outlive every tracer provider and this assembly.
-        try
-        {
-            foreach (var registration in CompletionListeners)
-            {
-                if (registration.Value.IsValueCreated)
-                {
-                    registration.Value.Value.Dispose();
-                }
-            }
-        }
-        finally
-        {
-            CompletionListeners.Clear();
-        }
-    }
-#endif
 
     private static bool IsCompletionEvent(string eventName) => eventName is
         EntityFrameworkCoreCommandExecuted or
@@ -300,7 +236,77 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         this.AddTag(activity, (SemanticConventions.AttributeDbSystem, SemanticConventions.AttributeDbSystemName), values);
     }
 
-    private sealed class CompletionListener : ListenerHandler, IDisposable
+    internal static class CompletionLifetime
+    {
+#if !NET
+        internal const bool RetainCompletionSubscription = false;
+#endif
+
+        private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
+
+#if NET
+        private static volatile bool isUnloading;
+
+        static CompletionLifetime()
+        {
+            if (AssemblyLoadContext.GetLoadContext(typeof(CompletionLifetime).Assembly) is { IsCollectible: true } loadContext)
+            {
+                RetainCompletionSubscription = true;
+                loadContext.Unloading += OnLoadContextUnloading;
+            }
+        }
+
+        internal static bool RetainCompletionSubscription { get; }
+
+        internal static bool IsUnloading => isUnloading;
+#endif
+
+        // Initialize this holder before ActivitySource calls external listeners. The unload
+        // callback can then run independently of the EF listener's static initialization.
+        internal static ActivitySource CreateActivitySource(Version? version) =>
+            ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(version);
+
+        internal static CompletionListener GetCompletionListener(DiagnosticListener source)
+        {
+            var listener = CompletionListeners.GetValue(source, static diagnosticListener => new(() => new(diagnosticListener))).Value;
+#if NET
+            if (isUnloading)
+            {
+                // Unloading can start while Lazy is still publishing the subscription.
+                _ = CompletionListeners.Remove(source);
+                listener.Dispose();
+            }
+#endif
+
+            return listener;
+        }
+
+#if NET
+        private static void OnLoadContextUnloading(AssemblyLoadContext loadContext)
+        {
+            isUnloading = true;
+            DeferredCommandActivity.StopObserving();
+
+            // A shared EF diagnostic source can outlive every tracer provider and this assembly.
+            try
+            {
+                foreach (var registration in CompletionListeners)
+                {
+                    if (registration.Value.IsValueCreated)
+                    {
+                        registration.Value.Value.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                CompletionListeners.Clear();
+            }
+        }
+#endif
+    }
+
+    internal sealed class CompletionListener : ListenerHandler, IDisposable
     {
         private const int MinimumPruneThreshold = 64;
 
@@ -329,7 +335,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
             // The token retains older subscriptions even after those observers unsubscribe.
             // Keep it only when unload needs to remove this source-owned observer.
-            this.subscription = RetainCompletionSubscription ? subscription : null;
+            this.subscription = CompletionLifetime.RetainCompletionSubscription ? subscription : null;
         }
 
         public override bool SupportsNullActivity => true;
