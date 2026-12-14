@@ -18,6 +18,70 @@ public class InstrumentedChannelAsyncCallbackTests
 {
     private const string RuntimeContextSlotTypeVariable = "OTEL_WCF_TEST_CONTEXT_SLOT_TYPE";
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void UnavailableRequestSuppressionPreservesApplicationScopeAndExport(bool completeInCallback, bool suppressDispatcher)
+    {
+        using var callerScope = SuppressInstrumentationScope.Begin(false);
+        var callerContext = ClientChannelExecutionContext.Capture();
+        var suppressionValues = ClientChannelExecutionContext.CreateExplicitSuppressionValues(
+            _ => throw new NotSupportedException("The SDK suppression value cannot be cloned."));
+        Assert.Null(suppressionValues);
+        Assert.False(Sdk.SuppressInstrumentation);
+
+        var exported = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(WcfInstrumentationActivitySource.ActivitySource.Name)
+            .AddInMemoryExporter(exported)
+            .Build();
+        using var activity = WcfInstrumentationActivitySource.ActivitySource.StartActivity(WcfInstrumentationActivitySource.OutgoingRequestActivityName);
+        Assert.NotNull(activity);
+
+        var state = new RequestTelemetryState(suppressionValues)
+        {
+            Activity = activity,
+            IsOneWay = true,
+        };
+        state.EnterContext();
+
+        using var dispatcherScope = suppressDispatcher ? SuppressInstrumentationScope.Begin() : null;
+        var dispatcherValue = ClientChannelExecutionContext.GetSuppressionValue();
+        if (completeInCallback)
+        {
+            var callback = AsyncResultWithTelemetryState.GetAsyncCallback(
+                _ => Complete(), state, callerContext, new ClientChannelExecutionContext.BeginInvocation());
+            Assert.NotNull(callback);
+            var result = new FakeAsyncResult(asyncState: null);
+            using var waitHandle = result.AsyncWaitHandle;
+            callback(result);
+        }
+        else
+        {
+            Complete();
+        }
+
+        Assert.True(activity.IsStopped);
+        Assert.Equal(suppressDispatcher, Sdk.SuppressInstrumentation);
+        Assert.Same(dispatcherValue, ClientChannelExecutionContext.GetSuppressionValue());
+        if (suppressDispatcher)
+        {
+            Assert.Empty(exported);
+        }
+        else
+        {
+            Assert.Same(activity, Assert.Single(exported));
+        }
+
+        void Complete()
+        {
+            Assert.Equal(suppressDispatcher, Sdk.SuppressInstrumentation);
+            ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
+        }
+    }
+
     [Fact]
     public void BeginRequest_CleansUpTelemetryWhenInnerBeginRequestThrows()
     {

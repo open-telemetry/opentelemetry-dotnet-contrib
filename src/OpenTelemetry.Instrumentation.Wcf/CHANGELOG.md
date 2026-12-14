@@ -10,7 +10,8 @@
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 * Isolated outgoing WCF request completion and callbacks from unrelated
-  activity, baggage, and instrumentation suppression scopes.
+  activity, baggage, and instrumentation suppression scopes. Downstream
+  instrumentation stays enabled when its suppression cannot be isolated safely.
   ([#6232](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6232))
 
 ## 1.21.0-beta.2

@@ -16,7 +16,8 @@ internal static class ClientChannelExecutionContext
 
     private static readonly Lazy<bool> BaggageFlow = new(DetectBaggageFlow);
     private static readonly Lazy<bool> SuppressionFlow = new(DetectSuppressionFlow);
-    private static readonly Lazy<(object Sdk, object Wcf)?> ExplicitSuppressionValues = new(CreateExplicitSuppressionValues);
+    private static readonly Lazy<(object Sdk, object Wcf)?> ExplicitSuppressionValues =
+        new(() => CreateExplicitSuppressionValues(CloneSuppressionValue));
 
     [ThreadStatic]
     private static object? threadLocalSuppressionOwner;
@@ -53,17 +54,21 @@ internal static class ClientChannelExecutionContext
         return RuntimeContext.GetValue(SuppressionSlotName);
     }
 
-    internal static object? InstallRequestSuppressionValue()
+    internal static (object Sdk, object Wcf)? GetExplicitSuppressionValues() => ExplicitSuppressionValues.Value;
+
+    internal static IDisposable? BeginRequestSuppression((object Sdk, object Wcf) values, out object? requestValue)
     {
-        if (ExplicitSuppressionValues.Value is { } values
-            && ReferenceEquals(RuntimeContext.GetValue(SuppressionSlotName), values.Sdk))
+        requestValue = null;
+        var scope = SuppressInstrumentationScope.Begin();
+        if (!ReferenceEquals(RuntimeContext.GetValue(SuppressionSlotName), values.Sdk))
         {
-            RuntimeContext.SetValue(SuppressionSlotName, values.Wcf);
-            return values.Wcf;
+            scope.Dispose();
+            return null;
         }
 
-        // If this SDK's explicit value cannot be distinguished, preserve application suppression.
-        return null;
+        RuntimeContext.SetValue(SuppressionSlotName, values.Wcf);
+        requestValue = values.Wcf;
+        return scope;
     }
 
     internal static void RunIsolated(Action action)
@@ -153,8 +158,9 @@ internal static class ClientChannelExecutionContext
         Baggage.Current = baggage;
     }
 
-    private static (object Sdk, object Wcf)? CreateExplicitSuppressionValues()
+    internal static (object Sdk, object Wcf)? CreateExplicitSuppressionValues(Func<object, object?> cloneValue)
     {
+        using var scope = SuppressInstrumentationScope.Begin();
         var sdkValue = RuntimeContext.GetValue(SuppressionSlotName);
         if (sdkValue == null || sdkValue.GetType().IsValueType)
         {
@@ -163,10 +169,7 @@ internal static class ClientChannelExecutionContext
 
         try
         {
-            // The SDK reuses one object for explicit scopes. Copy the opaque value without
-            // assuming its private type or fields so a new SDK scope changes the slot identity.
-            var cloneMethod = typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic);
-            if (cloneMethod?.Invoke(sdkValue, parameters: null) is not { } wcfValue || ReferenceEquals(sdkValue, wcfValue))
+            if (cloneValue(sdkValue) is not { } wcfValue || ReferenceEquals(sdkValue, wcfValue))
             {
                 return null;
             }
@@ -194,10 +197,16 @@ internal static class ClientChannelExecutionContext
         {
             return null;
         }
-        finally
-        {
-            RuntimeContext.SetValue(SuppressionSlotName, sdkValue);
-        }
+    }
+
+    private static object? CloneSuppressionValue(object sdkValue)
+    {
+        // Begin() reuses one SDK object for every explicit scope. A distinct object lets
+        // WCF detect a later application Begin(), even when the WCF context flowed to the
+        // callback dispatcher. Clone the opaque SDK value once to retain explicit (negative
+        // depth) suppression semantics without relying on the SDK's private type or fields.
+        var cloneMethod = typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic);
+        return cloneMethod?.Invoke(sdkValue, parameters: null);
     }
 
     private static bool DetectBaggageFlow()

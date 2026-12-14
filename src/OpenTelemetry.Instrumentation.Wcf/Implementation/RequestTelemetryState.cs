@@ -27,12 +27,18 @@ internal sealed class RequestTelemetryState
     private object? previousSuppressionOwner;
 
     public RequestTelemetryState(bool suppressDownstreamInstrumentation = false)
+        : this(suppressDownstreamInstrumentation ? ClientChannelExecutionContext.GetExplicitSuppressionValues() : null)
     {
-        if (suppressDownstreamInstrumentation)
+    }
+
+    internal RequestTelemetryState((object Sdk, object Wcf)? suppressionValues)
+    {
+        // A shared SDK suppression value cannot be distinguished from an application scope.
+        // Leave downstream instrumentation enabled when we cannot safely unwind our own scope.
+        if (suppressionValues is { } values)
         {
             this.suppressionBeforeScope = ClientChannelExecutionContext.GetSuppressionValue();
-            this.SuppressionScope = SuppressInstrumentationScope.Begin();
-            this.requestSuppression = ClientChannelExecutionContext.InstallRequestSuppressionValue();
+            this.SuppressionScope = ClientChannelExecutionContext.BeginRequestSuppression(values, out this.requestSuppression);
         }
     }
 
