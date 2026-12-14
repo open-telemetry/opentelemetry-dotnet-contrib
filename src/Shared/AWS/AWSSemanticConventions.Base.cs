@@ -297,7 +297,8 @@ internal partial class AWSSemanticConventions
         public virtual string AttributeLogStreamArns => string.Empty;
 
         /// <summary>
-        /// The full invoked ARN as provided on the Lambda <c>Context</c>, including any alias or version suffix.
+        /// The full invoked ARN as provided on the Lambda <c>Context</c>. This may differ from
+        /// <c>cloud.resource_id</c> if an alias is involved.
         /// </summary>
         /// <remarks>
         /// AwsAttributes.AttributeAwsLambdaInvokedArn
