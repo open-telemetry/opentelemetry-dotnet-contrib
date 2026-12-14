@@ -1092,6 +1092,86 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task TestFirstRecoverableUploadCompletesTelemetryWithSuccessfulResponse()
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        using var eventRecords = new ActivitySourceRecorder();
+        var measurements = new ConcurrentQueue<Dictionary<string, object?>>();
+        using var meterListener = ListenForDuration((_, _, tags, _) =>
+            measurements.Enqueue(tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value)));
+
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl(queryString: "hold=1")));
+        request.Method = "POST";
+        request.Proxy = null;
+        request.Timeout = 10000;
+        request.ContentLength = 1;
+        request.AllowWriteStreamBuffering = true;
+        request.ServicePoint.Expect100Continue = false;
+
+        using (var stream = request.GetRequestStream())
+        {
+            // Drive the instrumentation's write-list hook with Framework's first-attempt
+            // Recoverable state before the application asks for the response. A peer closing
+            // after the body starts does not reliably produce this classification.
+            Assert.False((bool)typeof(HttpWebRequest).GetField("m_OnceFailed", NonPublicInstance)!.GetValue(request)!);
+            Assert.Null(typeof(HttpWebRequest).GetField("_ReadAResult", NonPublicInstance)!.GetValue(request));
+            var bodyStarted = typeof(HttpWebRequest).GetField("m_BodyStarted", NonPublicInstance)!;
+
+            var exception = new WebException("retryable upload failure", WebExceptionStatus.SendFailure);
+            var internalStatus = typeof(WebException).GetField("m_InternalStatus", NonPublicInstance)!;
+            internalStatus.SetValue(exception, Enum.Parse(internalStatus.FieldType, "Recoverable"));
+
+            var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
+            var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
+            connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, exception);
+            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
+            var writeList = (System.Collections.IList)Activator.CreateInstance(
+                writeListType,
+                BindingFlags.Public | NonPublicInstance,
+                null,
+                [new System.Collections.ArrayList { request }, connection],
+                null)!;
+
+            lock (connection)
+            {
+                var wasBodyStarted = bodyStarted.GetValue(request);
+                try
+                {
+                    bodyStarted.SetValue(request, true);
+                    writeList.Clear();
+                }
+                finally
+                {
+                    bodyStarted.SetValue(request, wasBodyStarted);
+                }
+            }
+
+            Assert.DoesNotContain(eventRecords.Records, record => record.Key == "Stop");
+            Assert.Empty(measurements);
+            stream.WriteByte((byte)'x');
+        }
+
+        // Let the same HttpWebRequest finish through its normal response callback.
+        var responseTask = request.GetResponseAsync();
+        this.releaseHeldResponses.Set();
+        using (var response = (HttpWebResponse)await responseTask)
+        using (var reader = new StreamReader(response.GetResponseStream()))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("x", await reader.ReadToEndAsync());
+        }
+
+        var started = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+        var stopped = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+        Assert.Same(started, stopped);
+        Assert.Equal(ActivityStatusCode.Unset, stopped.Status);
+        Assert.Equal(200, stopped.GetTagValue(SemanticConventions.AttributeHttpResponseStatusCode));
+        var measurement = Assert.Single(measurements);
+        Assert.Equal(200, measurement[SemanticConventions.AttributeHttpResponseStatusCode]);
+        Assert.DoesNotContain(SemanticConventions.AttributeErrorType, measurement.Keys);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
