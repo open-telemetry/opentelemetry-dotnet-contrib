@@ -297,6 +297,14 @@ internal partial class AWSSemanticConventions
         public virtual string AttributeLogStreamArns => string.Empty;
 
         /// <summary>
+        /// The full invoked ARN as provided on the Lambda <c>Context</c>, including any alias or version suffix.
+        /// </summary>
+        /// <remarks>
+        /// AwsAttributes.AttributeAwsLambdaInvokedArn
+        /// </remarks>
+        public virtual string AttributeAWSLambdaInvokedArn => string.Empty;
+
+        /// <summary>
         /// The keys in the <c>RequestItems</c> object field.
         /// </summary>
         /// <remarks>

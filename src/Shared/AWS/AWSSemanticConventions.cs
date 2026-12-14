@@ -267,9 +267,9 @@ internal partial class AWSSemanticConventions
     {
         private readonly AWSSemanticConventions awsSemanticConventions;
 
-        // Set the initial capacity to prevent array resizing on the hot path: the function and the HTTP
-        // attributes built for every AWS Lambda invocation are at most 8 each.
-        private readonly List<KeyValuePair<string, object>> state = [with(capacity: 8)];
+        // Set the initial capacity to prevent array resizing on the hot path: the function attributes
+        // built for every AWS Lambda invocation are at most 9 and the HTTP attributes at most 8.
+        private readonly List<KeyValuePair<string, object>> state = [with(capacity: 9)];
 
         public AttributeBuilderImpl(AWSSemanticConventions semanticConventions)
         {
@@ -368,6 +368,10 @@ internal partial class AWSSemanticConventions
         /// <inheritdoc cref="AWSSemanticConventionsBase.AttributeLogStreamArns"/>
         public AttributeBuilderImpl AddAttributeLogStreamArns(object? value, bool addIfEmpty = false) =>
             this.awsSemanticConventions.Add(this, x => x.AttributeLogStreamArns, value, addIfEmpty);
+
+        /// <inheritdoc cref="AWSSemanticConventionsBase.AttributeAWSLambdaInvokedArn"/>
+        public AttributeBuilderImpl AddAttributeAWSLambdaInvokedArn(object? value, bool addIfEmpty = false) =>
+            this.awsSemanticConventions.Add(this, x => x.AttributeAWSLambdaInvokedArn, value, addIfEmpty);
 
         #endregion
 
