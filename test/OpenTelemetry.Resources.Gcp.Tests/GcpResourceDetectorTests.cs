@@ -128,6 +128,9 @@ public class GcpResourceDetectorTests
     [InlineData("projects/12345/zones/us-central1-a")]
     [InlineData("us-central1 ")]
     [InlineData(" us-central1")]
+    [InlineData("us-central1!")]
+    [InlineData("us-central1-?")]
+    [InlineData("US-CENTRAL1")]
     public void TestExtractGkeResourceAttributesMalformedClusterLocation(string clusterLocation)
     {
         var details = new GkePlatformDetails(

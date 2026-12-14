@@ -202,11 +202,6 @@ internal sealed class GcpResourceDetector : IResourceDetector
         for (var i = 0; i < clusterLocation.Length; i++)
         {
             var ch = clusterLocation[i];
-            if (ch == '/' || char.IsWhiteSpace(ch))
-            {
-                return;
-            }
-
             if (ch == '-')
             {
                 hyphenCount++;
@@ -222,6 +217,10 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 {
                     return;
                 }
+            }
+            else if (ch is not ((>= 'a' and <= 'z') or (>= '0' and <= '9')))
+            {
+                return;
             }
         }
 
