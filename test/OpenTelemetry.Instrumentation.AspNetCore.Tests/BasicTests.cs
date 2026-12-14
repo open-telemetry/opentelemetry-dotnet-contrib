@@ -1847,6 +1847,119 @@ public sealed class BasicTests
     }
 
     [Fact]
+    public void SiblingSpanHasNoRequestTagsWhenSamplerDropsIt()
+    {
+        try
+        {
+            // Arrange
+            var extractedContext = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded, isRemote: true);
+            Sdk.SetDefaultTextMapPropagator(new ExtractOnlyPropagator(extractedContext, default));
+
+            var sampler = new OpenTelemetry.Tests.TestSampler
+            {
+                SamplingAction = _ => new SamplingResult(SamplingDecision.Drop),
+            };
+            var exportedItems = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddSource(ActivitySourceName)
+                .SetSampler(sampler)
+                .AddInMemoryExporter(exportedItems)
+                .Build();
+            using var source = new ActivitySource(ActivitySourceName);
+
+            var context = CreateContext();
+            context.Request.Scheme = "https";
+            context.Request.Host = new HostString("example.com", 8080);
+            context.Request.Path = "/webshop/articles/4";
+            context.Request.QueryString = new QueryString("?s=1&t=2");
+            context.Request.Headers.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:72.0) Gecko/20100101 Firefox/72.0";
+
+            var listener = CreateListener(options => options.EnableNewRootSpan = false);
+            using var frameworkActivity = StartFrameworkActivity(source);
+
+            // Act
+            listener.OnStartActivity(frameworkActivity, context);
+
+            var sibling = Activity.Current;
+            var samplingParameters = sampler.LatestSamplingParameters;
+
+            // Assert
+            Assert.NotNull(sibling);
+            Assert.NotSame(frameworkActivity, sibling);
+            Assert.False(sibling.IsAllDataRequested);
+            Assert.Equal(extractedContext.SpanId, samplingParameters.ParentContext.SpanId);
+            Assert.NotNull(samplingParameters.Tags);
+
+            var tags = samplingParameters.Tags.ToDictionary(tag => tag.Key, tag => tag.Value);
+
+            Assert.Equal(7, tags.Count);
+
+            foreach (var tag in tags)
+            {
+                Assert.Null(sibling.GetTagItem(tag.Key));
+            }
+
+            listener.OnStopActivity(sibling, context);
+            frameworkActivity.Stop();
+        }
+        finally
+        {
+            Sdk.SetDefaultTextMapPropagator(new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]));
+        }
+    }
+
+    [Fact]
+    public void SiblingSpanKeepsRequestValueWhenSamplerReturnsSameKey()
+    {
+        try
+        {
+            // Arrange
+            var extractedContext = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded, isRemote: true);
+            Sdk.SetDefaultTextMapPropagator(new ExtractOnlyPropagator(extractedContext, default));
+
+            var attributes = new Dictionary<string, object>
+            {
+                { SemanticConventions.AttributeUrlPath, "from-sampler" },
+                { "SomeTag", "SomeKey" },
+            };
+            var exportedItems = new List<Activity>();
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddSource(ActivitySourceName)
+                .SetSampler(new TestSampler(SamplingDecision.RecordAndSample, attributes))
+                .AddInMemoryExporter(exportedItems)
+                .Build();
+            using var source = new ActivitySource(ActivitySourceName);
+
+            var context = CreateContext();
+
+            var listener = CreateListener(options => options.EnableNewRootSpan = false);
+            using var frameworkActivity = StartFrameworkActivity(source);
+
+            // Act
+            listener.OnStartActivity(frameworkActivity, context);
+
+            var sibling = Activity.Current;
+
+            listener.OnStopActivity(Activity.Current!, context);
+            frameworkActivity.Stop();
+
+            // Assert
+            var activity = Assert.Single(exportedItems);
+
+            Assert.Same(sibling, activity);
+
+            var urlPath = Assert.Single(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeUrlPath);
+
+            Assert.Equal("/api/values", urlPath.Value);
+            Assert.Equal("SomeKey", activity.GetTagItem("SomeTag"));
+        }
+        finally
+        {
+            Sdk.SetDefaultTextMapPropagator(new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]));
+        }
+    }
+
+    [Fact]
     public void GrpcTagsAreCopiedToRootSpan()
     {
         // Arrange

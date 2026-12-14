@@ -151,6 +151,32 @@ internal class HttpInListener : ListenerHandler
                     // For NET7.0 onwards activity is created using ActivitySource so,
                     // we will use the source of the activity to create the new one.
                     newOne = activity.Source.CreateActivity(ActivityOperationName, ActivityKind.Server, ctx.ActivityContext, tags);
+
+                    if (newOne is not null)
+                    {
+                        var tagCount = 0;
+                        var tagEnumerator = newOne.EnumerateTagObjects();
+                        while (tagEnumerator.MoveNext())
+                        {
+                            tagCount++;
+                        }
+
+                        // The runtime keeps the creation tags on a dropped activity, and appends
+                        // sampler attributes after them even when the key is already there.
+                        if (!newOne.IsAllDataRequested || tagCount > tags.Count)
+                        {
+                            for (var i = 0; i < tags.Count; i++)
+                            {
+                                var tag = tags[i];
+                                newOne.SetTag(tag.Key, null);
+
+                                if (newOne.IsAllDataRequested)
+                                {
+                                    newOne.SetTag(tag.Key, tag.Value);
+                                }
+                            }
+                        }
+                    }
                 }
                 else
                 {
