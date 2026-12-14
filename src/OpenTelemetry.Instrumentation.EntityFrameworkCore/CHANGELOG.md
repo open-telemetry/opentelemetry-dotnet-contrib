@@ -5,6 +5,15 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Start command activities after the connection opens and complete the exact
+  execution. Preserve the caller's context during nested commands, provider
+  disposal, activity observer failures, and interceptor-owned child activities.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
+* Sanitize SQL for recognized providers when EF command diagnostics omit the
+  `DbContext`.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
 ## 1.21.0-beta.2
 
 Released 2026-Nov-18
