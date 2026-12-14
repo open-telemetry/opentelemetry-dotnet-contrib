@@ -13,6 +13,12 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Fix Google Kubernetes Engine (GKE) location detection to use
+  `cluster-location` metadata instead of the full node zone path: regional
+  clusters emit `cloud.region` only, and zonal clusters emit the short
+  `cloud.availability_zone` and derived `cloud.region`.
+  ([#6235](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6235))
+
 ## 1.0.0-alpha.10
 
 Released 2026-Nov-11

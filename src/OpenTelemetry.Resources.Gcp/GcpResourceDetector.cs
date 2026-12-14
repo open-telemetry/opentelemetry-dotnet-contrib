@@ -57,12 +57,16 @@ internal sealed class GcpResourceDetector : IResourceDetector
             new(ResourceSemanticConventions.AttributeCloudProvider, ResourceAttributeConstants.GcpCloudProviderValue),
             new(ResourceSemanticConventions.AttributeCloudAccount, platform.ProjectId),
             new(ResourceSemanticConventions.AttributeCloudPlatform, ResourceAttributeConstants.GcpGkePlatformValue),
-            new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, platform.GkeDetails.Zone),
-            new(ResourceSemanticConventions.AttributeHostId, platform.GkeDetails.InstanceId),
-            new(ResourceSemanticConventions.AttributeK8sCluster, platform.GkeDetails.ClusterName),
-            new(ResourceSemanticConventions.AttributeK8sNamespace, platform.GkeDetails.NamespaceId),
-            new(ResourceSemanticConventions.AttributeK8sPod, platform.GkeDetails.HostName),
         ];
+
+        if (platform.GkeDetails is { } details)
+        {
+            AddGkeClusterLocation(attributeList, details.ClusterLocation);
+            attributeList.Add(new(ResourceSemanticConventions.AttributeHostId, details.InstanceId));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeK8sCluster, details.ClusterName));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeK8sNamespace, details.NamespaceId));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeK8sPod, details.HostName));
+        }
 
         return attributeList;
     }
@@ -176,6 +180,72 @@ internal sealed class GcpResourceDetector : IResourceDetector
         }
 
         return attributeList;
+    }
+
+    private static void AddGkeClusterLocation(
+        List<KeyValuePair<string, object>> attributeList,
+        string? clusterLocation)
+    {
+        if (clusterLocation is not { Length: > 0 })
+        {
+            return;
+        }
+
+        // https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/resource/cloud.md
+        // GKE's instance/attributes/cluster-location metadata is either a region
+        // (e.g. "us-central1", 1 hyphen) or a zone (e.g. "us-central1-c" or
+        // "us-west4-ai2b", 2 hyphens).
+        var hyphenCount = 0;
+        var firstHyphen = -1;
+        var secondHyphen = -1;
+
+        for (var i = 0; i < clusterLocation.Length; i++)
+        {
+            var ch = clusterLocation[i];
+            if (ch == '/' || char.IsWhiteSpace(ch))
+            {
+                return;
+            }
+
+            if (ch == '-')
+            {
+                hyphenCount++;
+                if (hyphenCount == 1)
+                {
+                    firstHyphen = i;
+                }
+                else if (hyphenCount == 2)
+                {
+                    secondHyphen = i;
+                }
+                else
+                {
+                    return;
+                }
+            }
+        }
+
+        if (hyphenCount == 1)
+        {
+            if (firstHyphen > 0 && firstHyphen < clusterLocation.Length - 1)
+            {
+                attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, clusterLocation));
+            }
+        }
+        else if (hyphenCount == 2)
+        {
+            if (firstHyphen > 0
+                && secondHyphen > firstHyphen + 1
+                && secondHyphen < clusterLocation.Length - 1)
+            {
+                attributeList.Add(new(
+                    ResourceSemanticConventions.AttributeCloudAvailabilityZone,
+                    clusterLocation));
+                attributeList.Add(new(
+                    ResourceSemanticConventions.AttributeCloudRegion,
+                    clusterLocation.Substring(0, secondHyphen)));
+            }
+        }
     }
 
     private static void AddCloudResourceId(
