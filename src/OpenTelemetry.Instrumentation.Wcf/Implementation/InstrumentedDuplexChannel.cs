@@ -15,7 +15,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         : base(inner)
     {
         this.telemetryTimeout = telemetryTimeout;
-        this.ReplyCorrelationScope = replyCorrelationScope ?? new object();
+        this.ReplyCorrelationScope = replyCorrelationScope ?? new();
 
         // When this channel closes, clean up the outstanding requests it owns.
         inner.Closed += this.OnChannelClosedOrFaulted;
