@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Text;
 using Confluent.Kafka;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
@@ -50,6 +51,67 @@ public class TracingTests(KafkaFixture fixture)
         // so it may not have completed by the time this (first) span is created.
         var clusterId = activity.GetTagValue(SemanticConventions.AttributeKafkaClusterId) as string;
         Assert.True(clusterId is null || clusterId.Length > 0, $"Expected the cluster ID tag to be absent or non-empty, but got '{clusterId}'.");
+    }
+
+    [EnabledOnDockerPlatformFact(DockerPlatform.Linux)]
+    public async Task ProduceAsyncWithForwardedTraceContextTest()
+    {
+        var producerConfig = new ProducerConfig
+        {
+            BootstrapServers = this.connectionString,
+        };
+        InstrumentedProducerBuilder<string, string> producerBuilder = new(producerConfig);
+        var activities = new List<Activity>();
+        var topic = $"otel-topic-{Guid.NewGuid()}";
+
+        // For example, a message that forwards the headers of a consumed record.
+        var message = new Message<string, string>
+        {
+            Value = "any_value",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+                { "app-header", Encoding.UTF8.GetBytes("app-value") },
+            },
+        };
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(activities)
+                   .AddKafkaProducerInstrumentation(producerBuilder)
+                   .Build())
+        {
+            using var producer = producerBuilder.Build();
+            await producer.ProduceAsync(topic, message);
+            await producer.ProduceAsync(topic, message);
+        }
+
+        var consumerConfig = new ConsumerConfig
+        {
+            BootstrapServers = this.connectionString,
+            GroupId = $"test-consumer-group-{Guid.NewGuid()}",
+            AutoOffsetReset = AutoOffsetReset.Earliest,
+        };
+        using var consumer = new ConsumerBuilder<string, string>(consumerConfig).Build();
+        consumer.Subscribe(topic);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var consumeResult = consumer.Consume(TimeSpan.FromSeconds(30));
+            Assert.NotNull(consumeResult);
+
+            var headers = consumeResult.Message.Headers;
+            var traceparent = Assert.Single(headers, h => h.Key == "traceparent");
+            Assert.StartsWith(
+                $"00-{activities[i].TraceId}-{activities[i].SpanId}-",
+                Encoding.UTF8.GetString(traceparent.GetValueBytes()),
+                StringComparison.Ordinal);
+            Assert.DoesNotContain(headers, h => h.Key == "tracestate");
+            var appHeader = Assert.Single(headers, h => h.Key == "app-header");
+            Assert.Equal("app-value", Encoding.UTF8.GetString(appHeader.GetValueBytes()));
+        }
+
+        consumer.Close();
     }
 
     [EnabledOnDockerPlatformFact(DockerPlatform.Linux)]

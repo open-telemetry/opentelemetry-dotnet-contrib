@@ -324,14 +324,6 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
     private static void InjectTraceContext(Headers headers, string key, string value)
     {
         RemoveHeader(headers, key);
-
-        // A tracestate belongs to the traceparent it was sent with, and the propagator
-        // writes one only when the new context has one.
-        if (string.Equals(key, "traceparent", StringComparison.Ordinal))
-        {
-            RemoveHeader(headers, "tracestate");
-        }
-
         headers.Add(key, Encoding.UTF8.GetBytes(value));
     }
 
@@ -421,10 +413,18 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         var headers = new Headers();
         if (message.Headers is { } existing)
         {
+            // A tracestate belongs to the traceparent it was sent with, and the propagator
+            // writes one only when the new context has one.
+            var injectsTraceParent = this.propagator.Fields?.Contains("traceparent") == true;
+
             // Indexing avoids the enumerator that foreach allocates on every send.
             for (var i = 0; i < existing.Count; i++)
             {
                 var header = existing[i];
+                if (injectsTraceParent && string.Equals(header.Key, "tracestate", StringComparison.Ordinal))
+                {
+                    continue;
+                }
 
                 // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
                 headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
@@ -432,6 +432,10 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         }
 
         this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
-        message.Headers = headers;
+
+        if (message.Headers is not null || headers.Count > 0)
+        {
+            message.Headers = headers;
+        }
     }
 }

@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Text;
 using Confluent.Kafka;
+using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
@@ -357,6 +358,45 @@ public class InstrumentedProducerTests
     }
 
     [Fact]
+    public async Task ProduceAsync_PropagatorWritingTraceStateFirst_KeepsTheNewTraceState()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+
+        await ProduceWithPropagatorAsync(
+            new FixedHeadersPropagator(("tracestate", "vendor=new"), ("traceparent", "00-33333333333333333333333333333333-4444444444444444-01")),
+            message);
+
+        var tracestate = Assert.Single(message.Headers, h => h.Key == "tracestate");
+        Assert.Equal("vendor=new", Encoding.UTF8.GetString(tracestate.GetValueBytes()));
+        Assert.Single(message.Headers, h => h.Key == "traceparent");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_NoHeadersAndNothingInjected_LeavesHeadersNull()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var message = new Message<string, string> { Value = "hello" };
+        await ProduceWithPropagatorAsync(new FixedHeadersPropagator(), message);
+
+        Assert.Null(message.Headers);
+    }
+
+    [Fact]
     public async Task ProduceAsync_MessageWithBaggageAndNoCurrentBaggage_KeepsIt()
     {
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
@@ -403,7 +443,7 @@ public class InstrumentedProducerTests
         };
         var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
 
-        // Confluent.Kafka 2.16.0 added Headers.Add(IHeader). The minimum supported
+        // Confluent.Kafka 2.14.2 added Headers.Add(IHeader). The minimum supported
         // version lacks it, so the header is added through the backing list.
         var headers = new Headers();
         ((List<IHeader>)headers.BackingList).Add(new CustomHeader("app-header", Encoding.UTF8.GetBytes("app-value")));
@@ -610,6 +650,42 @@ public class InstrumentedProducerTests
 
         // One point for each of the sent messages counter and the operation duration histogram.
         Assert.True(partitionPoints >= 2, "Expected the metrics of the rejected topic to be recorded without the topic name.");
+    }
+
+    private static async Task ProduceWithPropagatorAsync(TextMapPropagator propagator, Message<string, string> message)
+    {
+        // The producer reads the default propagator when it is created, and the tests in this assembly run one at a time.
+        var previous = Propagators.DefaultTextMapPropagator;
+        Sdk.SetDefaultTextMapPropagator(propagator);
+        try
+        {
+            var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+            {
+                Traces = true,
+                Metrics = false,
+            };
+            var instrumentedProducer = new InstrumentedProducer<string, string>(new FakeProducer<string, string>(), options);
+            await instrumentedProducer.ProduceAsync("propagator-topic", message, TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            Sdk.SetDefaultTextMapPropagator(previous);
+        }
+    }
+
+    private sealed class FixedHeadersPropagator(params (string Key, string Value)[] headers) : TextMapPropagator
+    {
+        public override ISet<string> Fields => new HashSet<string>(headers.Select(h => h.Key));
+
+        public override PropagationContext Extract<T>(PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter) => context;
+
+        public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter)
+        {
+            foreach (var (key, value) in headers)
+            {
+                setter(carrier, key, value);
+            }
+        }
     }
 
     private sealed class CustomHeader(string key, byte[] value) : IHeader
