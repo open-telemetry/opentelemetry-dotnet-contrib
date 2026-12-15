@@ -523,7 +523,16 @@ internal static class HttpWebRequestActivitySource
             // We need to process the result directly because the read callback has already fired. Force a copy because response has likely already been disposed.
             if (writeAsyncContextCallback.TryStartCompletion())
             {
-                ProcessResult(reflection, readAsyncContext, null, writeAsyncContextCallback.Activity, reflection.ResultAccessor(readAsyncContext)!, true, request, writeAsyncContextCallback.StartTimestamp, writeAsyncContextCallback.ServerAuthority);
+                ProcessResult(
+                    reflection,
+                    readAsyncContext,
+                    null,
+                    writeAsyncContextCallback.Activity,
+                    reflection.ResultAccessor(readAsyncContext)!,
+                    forceResponseCopy: true,
+                    request,
+                    writeAsyncContextCallback.StartTimestamp,
+                    writeAsyncContextCallback.ServerAuthority);
             }
 
             return;
@@ -1375,7 +1384,10 @@ internal static class HttpWebRequestActivitySource
                           (bodyStartedAccessor(request) &&
                            IsTerminalConnectionException(connectionException, onceFailedAccessor?.Invoke(request) == true))));
 
-                    HookOrProcessResult(request, terminalWriteFailure ? connection : null, (isPipelinedCancellation ? null : connectionException, connectionStatus));
+                    HookOrProcessResult(
+                        request,
+                        terminalWriteFailure ? connection : null,
+                        (isPipelinedCancellation ? null : connectionException, connectionStatus));
                 }
             }
         }
