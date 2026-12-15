@@ -9,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.AspNet.Implementation;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
 
@@ -341,6 +342,38 @@ public class HttpInListenerTests
 
         Assert.True(isFilterCalled);
         Assert.True(isPropagatorCalled);
+    }
+
+    [Theory]
+    [InlineData(SamplingDecision.Drop, true, false, false)]
+    [InlineData(SamplingDecision.RecordAndSample, false, false, false)]
+    [InlineData(SamplingDecision.RecordOnly, true, false, true)]
+    [InlineData(SamplingDecision.RecordAndSample, true, false, true)]
+    [InlineData(SamplingDecision.Drop, true, true, true)]
+    [InlineData(SamplingDecision.RecordAndSample, false, true, true)]
+    public void CapturesRoutesOnlyWhenTracingOrMetricsNeedThem(SamplingDecision decision, bool passesFilter, bool metricsEnabled, bool expected)
+    {
+        var context = new HttpContextWrapper(RouteTestHelper.BuildHttpContext(
+            "http://localhost/Orders/Details/42", 1, "{controller}/{action}/{id}", "GET"));
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new TestSampler(decision))
+            .AddAspNetInstrumentation(options => options.Filter = _ => passesFilter)
+            .Build();
+        using var meterProvider = metricsEnabled
+            ? Sdk.CreateMeterProviderBuilder().AddAspNetInstrumentation().Build()
+            : null;
+
+        var activity = ActivityHelper.StartAspNetActivity(
+            Propagators.DefaultTextMapPropagator, context, TelemetryHttpModule.Options.OnRequestStartedCallback);
+        try
+        {
+            Assert.Equal(expected, VerifiedRouteCapture.IsEnabled(context));
+        }
+        finally
+        {
+            ActivityHelper.StopAspNetActivity(
+                Propagators.DefaultTextMapPropagator, activity, context, TelemetryHttpModule.Options.OnRequestStoppedCallback);
+        }
     }
 
     private class TestSampler(SamplingDecision samplingDecision) : Sampler

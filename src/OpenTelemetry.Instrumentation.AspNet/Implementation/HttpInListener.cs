@@ -164,7 +164,7 @@ internal sealed class HttpInListener : IDisposable
         var handleManager = AspNetInstrumentation.Instance.HandleManager;
         var metricStartTimestamp = handleManager.MetricHandles > 0 ? Stopwatch.GetTimestamp() : 0L;
 
-        if (handleManager.TracingHandles > 0 || metricStartTimestamp != 0L)
+        if (metricStartTimestamp != 0L)
         {
             VerifiedRouteCapture.Enable(context);
         }
@@ -254,6 +254,11 @@ internal sealed class HttpInListener : IDisposable
             catch (Exception ex)
             {
                 AspNetInstrumentationEventSource.Log.EnrichmentException("OnStartActivity", ex);
+            }
+
+            if (activity.IsAllDataRequested && metricStartTimestamp == 0L)
+            {
+                VerifiedRouteCapture.Enable(context);
             }
         }
 
