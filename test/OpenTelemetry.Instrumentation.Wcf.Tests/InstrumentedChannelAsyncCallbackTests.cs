@@ -2783,12 +2783,14 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void End_InheritedCallbackKeepsDispatcherFlowAndRestoresInnerTelemetry(bool duplex, bool sampled)
-        => AssertInheritedCallbackRestoresInnerTelemetry(duplex, sampled);
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public void End_InheritedCallbackKeepsDispatcherFlowAndRestoresInnerTelemetry(bool duplex, bool sampled, bool startsActivity)
+        => AssertInheritedCallbackRestoresInnerTelemetry(duplex, sampled, startsActivity);
 
     [Theory]
     [InlineData(false)]
@@ -3773,7 +3775,7 @@ public class InstrumentedChannelAsyncCallbackTests
         }
     }
 
-    private static void AssertInheritedCallbackRestoresInnerTelemetry(bool duplex, bool sampled)
+    private static void AssertInheritedCallbackRestoresInnerTelemetry(bool duplex, bool sampled, bool startsActivity = false)
     {
         const string baggageKey = "wcf-callback";
         var originalBaggage = Baggage.Current;
@@ -3830,15 +3832,30 @@ public class InstrumentedChannelAsyncCallbackTests
                 }
             }
 
-            void AssertCallbackContext()
+            void AssertCallbackContext(Activity expectedActivity, string expectedBaggage)
             {
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Null(ExecutionContext.Capture());
-                Assert.Same(parent, Activity.Current);
+                Assert.Same(expectedActivity, Activity.Current);
                 Assert.True(Sdk.SuppressInstrumentation);
                 Assert.Same(dispatcherValue, ambient.Value);
                 Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
-                Assert.Equal("caller", Baggage.GetBaggage(baggageKey));
+                Assert.Equal(expectedBaggage, Baggage.GetBaggage(baggageKey));
+            }
+
+            void CompleteInCallback(Action complete)
+            {
+                AssertCallbackContext(parent, "caller");
+                using var callbackActivity = startsActivity ? new Activity("ApplicationCallback").Start() : null;
+                if (callbackActivity != null)
+                {
+                    Baggage.Current = Baggage.SetBaggage(baggageKey, "application-child");
+                }
+
+                complete();
+                AssertCallbackContext(callbackActivity ?? parent, callbackActivity != null ? "application-child" : "caller");
+                Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
+                Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
             }
 
             void ObserveInnerEnd(IAsyncResult result)
@@ -3859,14 +3876,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
                 _ = channel.BeginSend(
                     request,
-                    result =>
-                    {
-                        AssertCallbackContext();
-                        channel.EndSend(result);
-                        AssertCallbackContext();
-                        Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
-                        Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
-                    },
+                    result => CompleteInCallback(() => channel.EndSend(result)),
                     state);
             }
             else
@@ -3875,14 +3885,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
                 _ = channel.BeginRequest(
                     request,
-                    result =>
-                    {
-                        AssertCallbackContext();
-                        using var reply = channel.EndRequest(result);
-                        AssertCallbackContext();
-                        Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
-                        Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
-                    },
+                    result => CompleteInCallback(() => channel.EndRequest(result).Close()),
                     state);
             }
 

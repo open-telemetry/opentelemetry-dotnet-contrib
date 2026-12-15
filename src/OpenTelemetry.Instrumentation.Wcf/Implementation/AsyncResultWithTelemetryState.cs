@@ -93,7 +93,7 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                         }
 
                         var identity = new CallbackIdentity(suppressedRequestToken);
-                        var callbackContext = new CallbackContext(result, Activity.Current, innerActivity, innerBaggage, identity, previousContext);
+                        var callbackContext = new CallbackContext(result, innerActivity, innerBaggage, identity, previousContext);
                         try
                         {
                             activeCallbackContext = callbackContext;
@@ -120,11 +120,11 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
         var context = GetActiveCallbackContext();
 
         // End may receive the wrapper returned by Begin or the separate callback wrapper.
+        // The application can change its activity while the same callback is still active.
         var suppressDownstream = this.TelemetryState.SuppressDownstreamInstrumentation;
         var ownsCallbackContext = context != null
             && ReferenceEquals(this.TelemetryState, context.Result.TelemetryState)
-            && ReferenceEquals(this.Inner, context.Result.Inner)
-            && ReferenceEquals(Activity.Current, context.ApplicationActivity);
+            && ReferenceEquals(this.Inner, context.Result.Inner);
         if (!suppressDownstream && !ownsCallbackContext)
         {
             end();
@@ -172,7 +172,6 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
 
     private sealed class CallbackContext(
         AsyncResultWithTelemetryState result,
-        Activity? applicationActivity,
         Activity? innerActivity,
         Baggage innerBaggage,
         CallbackIdentity identity,
@@ -181,8 +180,6 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
         public CallbackIdentity Identity { get; } = identity;
 
         public AsyncResultWithTelemetryState Result { get; } = result;
-
-        public Activity? ApplicationActivity { get; } = applicationActivity;
 
         public Activity? InnerActivity { get; } = innerActivity;
 
