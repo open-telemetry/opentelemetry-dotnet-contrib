@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #if NETFRAMEWORK
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
@@ -611,8 +612,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.NotNull(webException);
         Assert.Equal(WebExceptionStatus.NameResolutionFailure, webException.Status);
 
-        // HttpClient uses HttpWebRequest.Timeout=Infinite and aborts for both a caller cancellation
-        // and its own timeout. The instrumentation cannot distinguish the two from this callback.
+        // We should have one Start event and one Stop event with an exception.
         Assert.Equal(2, eventRecords.Records.Count);
         Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Start"));
         Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Stop"));
@@ -967,11 +967,8 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         [MethodImpl(MethodImplOptions.NoInlining)]
         static (IAsyncResult Result, WeakReference<AsyncCallback> Callback) InstallWriteCallback(HttpWebRequest request, Action onCallback)
         {
-            const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
             AsyncCallback callback = _ => onCallback();
-            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-            var result = (IAsyncResult)Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, callback], null)!;
-            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            var result = (IAsyncResult)CreateWriteResult(request, callback);
             return (result, new WeakReference<AsyncCallback>(callback));
         }
     }
@@ -1103,9 +1100,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
         var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
         request.Method = "POST";
-        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+        var result = CreateWriteResult(request);
 
         var beforeStart = Stopwatch.GetTimestamp();
         HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
@@ -1129,13 +1124,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.Equal(recoverableAfterPreviousFailure ? "Recoverable" : "RequestFatal", internalStatusField.GetValue(exception)!.ToString());
         connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, exception);
 
-        var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
-        var writeList = (System.Collections.IList)Activator.CreateInstance(
-            writeListType,
-            BindingFlags.Public | NonPublicInstance,
-            null,
-            [new System.Collections.ArrayList { request }, connection],
-            null)!;
+        var writeList = CreateWriteList(new ArrayList { request }, connection);
 
         var beforeClear = DateTime.UtcNow;
         var beforeClearTimestamp = Stopwatch.GetTimestamp();
@@ -1219,13 +1208,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
             var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
             connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, exception);
-            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
-            var writeList = (System.Collections.IList)Activator.CreateInstance(
-                writeListType,
-                BindingFlags.Public | NonPublicInstance,
-                null,
-                [new System.Collections.ArrayList { request }, connection],
-                null)!;
+            var writeList = CreateWriteList(new ArrayList { request }, connection);
 
             lock (connection)
             {
@@ -1299,9 +1282,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         {
             var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
             request.Method = "POST";
-            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            var result = CreateWriteResult(request);
             HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
             using var stream = new MemoryStream();
@@ -1309,13 +1290,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
                 .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
             typeof(HttpWebRequest).GetField("m_BodyStarted", NonPublicInstance)!.SetValue(request, true);
 
-            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
-            var writeList = (System.Collections.IList)Activator.CreateInstance(
-                writeListType,
-                BindingFlags.Public | NonPublicInstance,
-                null,
-                [new System.Collections.ArrayList { request }, connection],
-                null)!;
+            var writeList = CreateWriteList(new ArrayList { request }, connection);
             lock (connection)
             {
                 writeList.Clear();
@@ -1385,7 +1360,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         try
         {
             using var stream = new MemoryStream();
-            var requests = new System.Collections.ArrayList();
+            var requests = new ArrayList();
             Activity? otherActivity = null;
             if (pipelined)
             {
@@ -1394,13 +1369,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             }
 
             requests.Add(CreateRequest("/abort", aborted: true));
-            var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
-            var writeList = (System.Collections.IList)Activator.CreateInstance(
-                writeListType,
-                BindingFlags.Public | NonPublicInstance,
-                null,
-                [requests, connection],
-                null)!;
+            var writeList = CreateWriteList(requests, connection);
             lock (connection)
             {
                 writeList.Clear();
@@ -1434,9 +1403,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
                 request.Method = "POST";
                 request.Timeout = 10000;
                 typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, aborted ? 1 : 0);
-                var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-                var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-                typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+                var result = CreateWriteResult(request);
                 HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
                 typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
                     .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
@@ -1562,9 +1529,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var request = (HttpWebRequest)WebRequest.Create(new Uri("http://127.0.0.1/"));
         Assert.True(request.RequestUri.IsDefaultPort);
-        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+        var result = CreateWriteResult(request);
 
         HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
@@ -1608,9 +1573,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         request.Proxy = useProxy ? new WebProxy("http://127.0.0.1:8888", false) : null;
         request.Host = "virtual.example:8080";
         Assert.True(request.RequestUri.IsDefaultPort);
-        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+        var result = CreateWriteResult(request);
 
         HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
@@ -1658,9 +1621,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var request = (HttpWebRequest)WebRequest.Create(new Uri("http://127.0.0.1/"));
         request.Proxy = null;
-        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
-        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+        var result = CreateWriteResult(request);
 
         HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
@@ -2300,6 +2261,26 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         Assert.Contains("key=value", baggage);
         Assert.Contains("bad%2Fkey=value", baggage);
         Assert.Contains("goodkey=bad%2Fvalue", baggage);
+    }
+
+    private static object CreateWriteResult(HttpWebRequest request, AsyncCallback? callback = null)
+    {
+        const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+        var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, callback], null)!;
+        typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+        return result;
+    }
+
+    private static IList CreateWriteList(ArrayList requests, object connection)
+    {
+        var writeListType = typeof(HttpWebRequestActivitySource).GetNestedType("HttpWebRequestArrayList", BindingFlags.NonPublic)!;
+        return (IList)Activator.CreateInstance(
+            writeListType,
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+            null,
+            [requests, connection],
+            null)!;
     }
 
     private static MeterListener ListenForDuration(MeasurementCallback<double> callback)

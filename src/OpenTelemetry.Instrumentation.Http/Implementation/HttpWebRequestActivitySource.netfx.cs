@@ -359,7 +359,12 @@ internal static class HttpWebRequestActivitySource
             {
                 // Flow here is for [Begin]GetRequestStream[Async].
 
-                var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp(), serverAuthority);
+                var callback = new AsyncCallbackWrapper(
+                    request,
+                    activity,
+                    reflection.AsyncCallbackAccessor(asyncContext),
+                    Stopwatch.GetTimestamp(),
+                    serverAuthority);
                 reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
             }
             else
@@ -367,7 +372,12 @@ internal static class HttpWebRequestActivitySource
                 // Flow here is for [Begin]GetResponse[Async] without a prior call to [Begin]GetRequestStream[Async].
 
                 asyncContext = reflection.ReadAResultAccessor(request)!;
-                var callback = new AsyncCallbackWrapper(request, activity, reflection.AsyncCallbackAccessor(asyncContext), Stopwatch.GetTimestamp(), serverAuthority);
+                var callback = new AsyncCallbackWrapper(
+                    request,
+                    activity,
+                    reflection.AsyncCallbackAccessor(asyncContext),
+                    Stopwatch.GetTimestamp(),
+                    serverAuthority);
                 reflection.AsyncCallbackModifier(asyncContext, callback.AsyncCallback);
             }
 
@@ -409,7 +419,10 @@ internal static class HttpWebRequestActivitySource
         }
     }
 
-    private static void HookOrProcessResult(HttpWebRequest request, object? terminalConnection = null, (Exception? Cause, WebExceptionStatus? Status)? connectionFailure = null)
+    private static void HookOrProcessResult(
+        HttpWebRequest request,
+        object? terminalConnection = null,
+        (Exception? Cause, WebExceptionStatus? Status)? connectionFailure = null)
     {
         var reflection = Reflection;
         if (reflection is null)
@@ -493,7 +506,13 @@ internal static class HttpWebRequestActivitySource
         }
 
         // Hook into the result callback if it hasn't already fired.
-        var callback = new AsyncCallbackWrapper(writeAsyncContextCallback.Request, writeAsyncContextCallback.Activity, reflection.AsyncCallbackAccessor(readAsyncContext), writeAsyncContextCallback.StartTimestamp, writeAsyncContextCallback.ServerAuthority, writeAsyncContextCallback);
+        var callback = new AsyncCallbackWrapper(
+            writeAsyncContextCallback.Request,
+            writeAsyncContextCallback.Activity,
+            reflection.AsyncCallbackAccessor(readAsyncContext),
+            writeAsyncContextCallback.StartTimestamp,
+            writeAsyncContextCallback.ServerAuthority,
+            writeAsyncContextCallback);
         reflection.AsyncCallbackModifier(readAsyncContext, callback.AsyncCallback);
     }
 
@@ -1299,7 +1318,13 @@ internal static class HttpWebRequestActivitySource
         private AsyncCallback? originalCallback;
         private int completionState;
 
-        public AsyncCallbackWrapper(HttpWebRequest request, Activity? activity, AsyncCallback? originalCallback, long startTimestamp, (string Address, int Port) serverAuthority, AsyncCallbackWrapper? completionOwner = null)
+        public AsyncCallbackWrapper(
+            HttpWebRequest request,
+            Activity? activity,
+            AsyncCallback? originalCallback,
+            long startTimestamp,
+            (string Address, int Port) serverAuthority,
+            AsyncCallbackWrapper? completionOwner = null)
         {
             this.Request = request;
             this.Activity = activity;
