@@ -728,7 +728,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 return false;
             }
 
-            for (var activity = current; activity != null; activity = activity.Parent)
+            for (var activity = current; activity != null; activity = DeferredCommandActivity.GetAmbientParent(activity))
             {
                 for (var pending = this.latest; pending != null; pending = pending.Previous)
                 {

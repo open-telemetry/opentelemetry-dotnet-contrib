@@ -34,6 +34,13 @@ public class DiagnosticSourceSubscriberTests
         SiblingChild,
     }
 
+    public enum ExplicitChildUnloadTiming
+    {
+        AfterCompletion,
+        BeforeCompletion,
+        OnWorkerBeforeChild,
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -113,6 +120,60 @@ public class DiagnosticSourceSubscriberTests
         GC.KeepAlive(child);
         GC.KeepAlive(alternate);
         GC.KeepAlive(source);
+    }
+
+    [Theory]
+    [InlineData(ExplicitChildUnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
+    [InlineData(ExplicitChildUnloadTiming.BeforeCompletion, CurrentInstrumentationResource)]
+    [InlineData(ExplicitChildUnloadTiming.OnWorkerBeforeChild, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(ExplicitChildUnloadTiming.AfterCompletion, NetStandardInstrumentationResource)]
+    [InlineData(ExplicitChildUnloadTiming.BeforeCompletion, NetStandardInstrumentationResource)]
+    [InlineData(ExplicitChildUnloadTiming.OnWorkerBeforeChild, NetStandardInstrumentationResource)]
+#endif
+    public void ExplicitlyParentedChildRestoresCallerAfterCollectibleUnload(ExplicitChildUnloadTiming timing, string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity, child) = CompleteWithExplicitlyParentedChild(source, timing, instrumentationResource);
+
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+        GC.KeepAlive(activity);
+        GC.KeepAlive(child);
+    }
+
+    [Theory]
+    [InlineData(true, CurrentInstrumentationResource)]
+    [InlineData(false, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(true, NetStandardInstrumentationResource)]
+    [InlineData(false, NetStandardInstrumentationResource)]
+#endif
+    public void ExplicitlyParentedChildRestoresCallerWhenStartCallbacksReenter(bool unloadFromStartCallback, string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity, child) = CompleteDuringExplicitChildStart(source, unloadFromStartCallback, instrumentationResource);
+
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+        GC.KeepAlive(activity);
+        GC.KeepAlive(child);
+    }
+
+    [Theory]
+    [InlineData(CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(NetStandardInstrumentationResource)]
+#endif
+    public void ManuallySelectedActivityDoesNotDelayCollectibleUnload(string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity, unrelated) = CompleteWithManuallySelectedActivity(source, instrumentationResource);
+
+        AssertCollected(reference);
+        Assert.False(unrelated.IsStopped);
+        GC.KeepAlive(source);
+        GC.KeepAlive(activity);
     }
 
     [Theory]
@@ -274,6 +335,185 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command, Activity Child) CompleteWithExplicitlyParentedChild(
+        DiagnosticListener source,
+        ExplicitChildUnloadTiming timing,
+        string instrumentationResource)
+    {
+        var context = new AssemblyLoadContext("EFCore explicit-parent child", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var command = new SqliteCommand("select 1");
+        var payload = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+        using var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+        if (timing == ExplicitChildUnloadTiming.OnWorkerBeforeChild)
+        {
+            provider.Dispose();
+            UnloadFromWorkerThread(context);
+        }
+
+        var explicitTraceId = ActivityTraceId.CreateRandom();
+        using var child = new Activity("explicit-parent child")
+            .SetParentId(explicitTraceId, ActivitySpanId.CreateRandom())
+            .Start();
+        Assert.Null(child.Parent);
+        Assert.Equal(explicitTraceId, child.TraceId);
+
+        try
+        {
+            if (timing == ExplicitChildUnloadTiming.AfterCompletion)
+            {
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+            }
+        }
+        finally
+        {
+            if (timing != ExplicitChildUnloadTiming.OnWorkerBeforeChild)
+            {
+                provider.Dispose();
+                context.Unload();
+            }
+        }
+
+        Assert.Same(child, Activity.Current);
+        if (timing != ExplicitChildUnloadTiming.AfterCompletion)
+        {
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+        }
+
+        child.Stop();
+        Assert.True(activity.IsStopped);
+        Assert.Equal(timing != ExplicitChildUnloadTiming.BeforeCompletion, activity.Recorded);
+        Assert.Same(caller, Activity.Current);
+        using var subsequent = new Activity("subsequent work").Start();
+        Assert.Same(caller, subsequent.Parent);
+        return (new(context, trackResurrection: true), activity, child);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command, Activity Child) CompleteDuringExplicitChildStart(
+        DiagnosticListener source,
+        bool unloadFromStartCallback,
+        string instrumentationResource)
+    {
+        var context = new AssemblyLoadContext("EFCore reentrant child start", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        using var command = new SqliteCommand("select 1");
+        var payload = new { Command = command, CommandId = Guid.NewGuid() };
+        using var childSource = new ActivitySource("EFCore.Tests.ExplicitChild");
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = observed => ReferenceEquals(observed, childSource),
+            Sample = (ref _) => ActivitySamplingResult.PropagationData,
+            ActivityStarted = _ =>
+            {
+                if (unloadFromStartCallback)
+                {
+                    CompleteAndUnload();
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        Activity? activity = null;
+        using var sibling = new Activity("interceptor sibling");
+        Activity.CurrentChanged += TemporarilySelectSibling;
+        try
+        {
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+            activity = Activity.Current;
+            Assert.NotNull(activity);
+            Assert.Same(caller, activity.Parent);
+            if (!unloadFromStartCallback)
+            {
+                sibling.Start();
+                Activity.Current = activity;
+            }
+
+            var explicitParent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None);
+            using var child = childSource.StartActivity("explicit-parent child", ActivityKind.Internal, explicitParent);
+            Assert.NotNull(child);
+            Assert.Null(child.Parent);
+            Assert.Equal(explicitParent.TraceId, child.TraceId);
+            if (!unloadFromStartCallback)
+            {
+                CompleteAndUnload();
+            }
+
+            Assert.False(activity.IsStopped);
+            Assert.Same(child, Activity.Current);
+            child.Stop();
+            Assert.True(activity.IsStopped);
+            Assert.Same(caller, Activity.Current);
+            return (new(context, trackResurrection: true), activity, child);
+        }
+        finally
+        {
+            Activity.CurrentChanged -= TemporarilySelectSibling;
+        }
+
+        void CompleteAndUnload()
+        {
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+            provider.Dispose();
+            context.Unload();
+        }
+
+        void TemporarilySelectSibling(object? sender, ActivityChangedEventArgs args)
+        {
+            if (!unloadFromStartCallback
+                && args.Current is { } child
+                && ReferenceEquals(child.Source, childSource)
+                && ReferenceEquals(args.Previous, activity))
+            {
+                Activity.Current = sibling;
+                Activity.Current = child;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command, Activity Unrelated) CompleteWithManuallySelectedActivity(
+        DiagnosticListener source,
+        string instrumentationResource)
+    {
+        var context = new AssemblyLoadContext("EFCore selected activity", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").Start();
+        var unrelated = new Activity("unrelated")
+            .SetParentId(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom())
+            .Start();
+        Activity.Current = caller;
+
+        using var command = new SqliteCommand("select 1");
+        var payload = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+        using var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+        Activity.Current = unrelated;
+
+        try
+        {
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+        }
+        finally
+        {
+            provider.Dispose();
+            context.Unload();
+        }
+
+        Assert.True(activity.IsStopped);
+        Assert.Same(unrelated, Activity.Current);
+        Activity.Current = caller;
+        return (new(context, trackResurrection: true), activity, unrelated);
     }
 
     private static void AssertCollectedAfterAbandonment(WeakReference reference)

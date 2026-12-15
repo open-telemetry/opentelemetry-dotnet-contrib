@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
@@ -27,6 +28,9 @@ internal static class DeferredCommandActivity
 
     public static void StopObservingWhenIdle() => CollectibleObserverLease.ReleaseIfIdle();
 
+    public static Activity? GetAmbientParent(Activity activity) =>
+        activity.Parent ?? (IsCollectible ? AmbientPredecessor.Get(activity) : null);
+
     public static void Complete(Activity activity)
     {
         var current = Activity.Current;
@@ -36,7 +40,7 @@ internal static class DeferredCommandActivity
             return;
         }
 
-        for (var child = current; child is { IsStopped: false, Parent: { } parent }; child = parent)
+        for (var child = current; child is { IsStopped: false } && GetAmbientParent(child) is { } parent; child = parent)
         {
             if (!ReferenceEquals(activity, parent))
             {
@@ -204,6 +208,19 @@ internal static class DeferredCommandActivity
 
         // Start calls MoveNext synchronously. This callback never registers a continuation.
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
+    }
+
+    private static class AmbientPredecessor
+    {
+        // DiagnosticSource saves the ambient activity even when the new activity has an
+        // explicit trace parent. Use the same predecessor that Activity.Stop will restore.
+        // https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Diagnostics.DiagnosticSource/src/System/Diagnostics/Activity.cs
+        private static readonly FieldInfo? PreviousActiveActivity =
+            typeof(Activity).GetField("_previousActiveActivity", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        internal static Activity? Get(Activity activity) => PreviousActiveActivity?.FieldType == typeof(Activity)
+            ? (Activity?)PreviousActiveActivity.GetValue(activity)
+            : null;
     }
 
     private sealed class CollectibleObserverLease : IDisposable
