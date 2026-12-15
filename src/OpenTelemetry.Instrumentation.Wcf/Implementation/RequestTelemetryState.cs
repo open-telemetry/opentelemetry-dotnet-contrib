@@ -37,6 +37,8 @@ internal sealed class RequestTelemetryState
 
     public bool IsCompleted => Volatile.Read(ref this.completed) != 0;
 
+    public object? RequestToken => this.requestToken;
+
     public bool SuppressDownstreamInstrumentation { get; }
 
     public bool WasSuppressedAtStart { get; set; }

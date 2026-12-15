@@ -18,6 +18,7 @@ internal static class ClientChannelInstrumentation
             var filteredState = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true);
             if (filteredState.SuppressDownstreamInstrumentation)
             {
+                filteredState.WasSuppressedAtStart = Sdk.SuppressInstrumentation;
                 filteredState.EnterContext();
             }
 

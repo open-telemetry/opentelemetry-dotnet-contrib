@@ -7,8 +7,8 @@ namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
 
 internal sealed class AsyncResultWithTelemetryState : IAsyncResult
 {
-    // Flow only an identity so a task started by a callback cannot retain its result's telemetry.
-    private static readonly AsyncLocal<object?> ActiveCallbackToken = new();
+    // Flow only identities. The result, activity, and baggage stay in the thread-local callback context.
+    private static readonly AsyncLocal<CallbackIdentity?> ActiveCallbackIdentity = new();
 
     [ThreadStatic]
     private static CallbackContext? activeCallbackContext;
@@ -32,7 +32,17 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
     bool IAsyncResult.IsCompleted => this.Inner.IsCompleted;
 
     public static bool IsInApplicationCallback(RequestTelemetryState telemetryState)
-        => ReferenceEquals(GetActiveCallbackContext()?.Result.TelemetryState, telemetryState);
+    {
+        var activeContext = GetActiveCallbackContext();
+        if (ReferenceEquals(activeContext?.Result.TelemetryState, telemetryState))
+        {
+            return true;
+        }
+
+        return telemetryState.RequestToken is { } requestToken
+            && ReferenceEquals(ActiveCallbackIdentity.Value?.SuppressedRequestToken, requestToken)
+            && (activeContext != null || ClientChannelExecutionContext.SuppressionFlows);
+    }
 
     public static AsyncCallback? GetAsyncCallback(
         AsyncCallback? innerCallback,
@@ -59,22 +69,40 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                 // Only replace the dispatcher's context when it carries WCF state for this request.
                 var innerActivity = Activity.Current;
                 var innerBaggage = Baggage.Current;
+
+                var dispatcherSuppressed = Sdk.SuppressInstrumentation;
+                var trackSuppressedRequest = dispatcherSuppressed
+                    && telemetryState.SuppressDownstreamInstrumentation
+                    && !telemetryState.WasSuppressedAtStart;
                 callerContext.Run(
                     () =>
                     {
                         telemetryState.LeaveContext();
                         var previousContext = activeCallbackContext;
-                        var previousToken = ActiveCallbackToken.Value;
-                        var callbackContext = new CallbackContext(result, Activity.Current, innerActivity, innerBaggage, previousContext);
+                        var previousIdentity = ActiveCallbackIdentity.Value;
+
+                        // A nested callback can carry its outer request's suppression. Only the
+                        // effective request identity flows, keeping long-lived callbacks bounded.
+                        var suppressedRequestToken = trackSuppressedRequest ? telemetryState.RequestToken : null;
+                        if (suppressedRequestToken == null
+                            && dispatcherSuppressed
+                            && previousIdentity?.SuppressedRequestToken is { } inheritedToken
+                            && (GetActiveCallbackContext() != null || ClientChannelExecutionContext.SuppressionFlows))
+                        {
+                            suppressedRequestToken = inheritedToken;
+                        }
+
+                        var identity = new CallbackIdentity(suppressedRequestToken);
+                        var callbackContext = new CallbackContext(result, Activity.Current, innerActivity, innerBaggage, identity, previousContext);
                         try
                         {
                             activeCallbackContext = callbackContext;
-                            ActiveCallbackToken.Value = callbackContext.Token;
+                            ActiveCallbackIdentity.Value = identity;
                             innerCallback(result);
                         }
                         finally
                         {
-                            ActiveCallbackToken.Value = previousToken;
+                            ActiveCallbackIdentity.Value = previousIdentity;
                             activeCallbackContext = previousContext;
                         }
                     },
@@ -134,9 +162,9 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
 
     private static CallbackContext? GetActiveCallbackContext()
     {
-        var token = ActiveCallbackToken.Value;
+        var identity = ActiveCallbackIdentity.Value;
         var context = activeCallbackContext;
-        while (context != null && !ReferenceEquals(token, context.Token))
+        while (context != null && !ReferenceEquals(identity, context.Identity))
         {
             context = context.Previous;
         }
@@ -144,14 +172,20 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
         return context;
     }
 
+    private sealed class CallbackIdentity(object? suppressedRequestToken)
+    {
+        public object? SuppressedRequestToken { get; } = suppressedRequestToken;
+    }
+
     private sealed class CallbackContext(
         AsyncResultWithTelemetryState result,
         Activity? applicationActivity,
         Activity? innerActivity,
         Baggage innerBaggage,
+        CallbackIdentity identity,
         CallbackContext? previous)
     {
-        public object Token { get; } = new();
+        public CallbackIdentity Identity { get; } = identity;
 
         public AsyncResultWithTelemetryState Result { get; } = result;
 

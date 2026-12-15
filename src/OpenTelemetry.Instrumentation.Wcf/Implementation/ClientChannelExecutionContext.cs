@@ -11,6 +11,9 @@ internal static class ClientChannelExecutionContext
     private const string BaggageSlotName = "otel.baggage";
 
     private static readonly Lazy<bool> BaggageFlow = new(DetectBaggageFlow);
+    private static readonly Lazy<bool> SuppressionFlow = new(DetectSuppressionFlow);
+
+    internal static bool SuppressionFlows => SuppressionFlow.Value;
 
     internal static void RestoreActivity(Activity? activity)
     {
@@ -120,6 +123,21 @@ internal static class ClientChannelExecutionContext
         var flowed = false;
         ExecutionContext.Run(context, _ => flowed = ReferenceEquals(RuntimeContext.GetValue(BaggageSlotName), temporarySlot), null);
         return flowed;
+    }
+
+    private static bool DetectSuppressionFlow()
+    {
+        // Probe the carrier already in use by the SDK using a temporary public scope.
+        var suppressed = !Sdk.SuppressInstrumentation;
+        ExecutionContext capturedContext;
+        using (SuppressInstrumentationScope.Begin(suppressed))
+        {
+            capturedContext = CaptureWithFlow();
+        }
+
+        var observed = !suppressed;
+        ExecutionContext.Run(capturedContext, _ => observed = Sdk.SuppressInstrumentation, null);
+        return observed == suppressed;
     }
 
     private static ExecutionContext CaptureWithFlow()

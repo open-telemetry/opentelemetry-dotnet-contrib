@@ -3344,6 +3344,142 @@ public class InstrumentedChannelAsyncCallbackTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task End_FromDeferredOrNestedCallbackExportsOriginalSpan(bool duplex, bool nested, bool filterNested)
+    {
+        const string BaggageKey = "wcf-callback";
+        var originalBaggage = Baggage.Current;
+        var originalOptions = WcfInstrumentationActivitySource.Options;
+        var cancellationToken = TestContext.Current.CancellationToken;
+        try
+        {
+            var exported = new List<Activity>();
+            using var provider = Sdk.CreateTracerProviderBuilder()
+                .SetSampler(new AlwaysOnSampler())
+                .AddInMemoryExporter(exported)
+                .AddWcfInstrumentation()
+                .Build();
+            using var caller = new Activity("Caller").Start();
+            using var request = CreateOneWayRequest();
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions
+            {
+                SuppressDownstreamInstrumentation = true,
+                OutgoingRequestFilter = message => !filterNested || ReferenceEquals(message, request),
+            };
+            Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "caller");
+            Activity? requestActivity = null;
+            using var beginReturned = new ManualResetEventSlim();
+            Task? completionTask = null;
+            BeginInline(
+                request,
+                end =>
+                {
+                    if (nested)
+                    {
+                        using var innerRequest = CreateOneWayRequest();
+                        BeginInline(
+                            innerRequest,
+                            endInner =>
+                            {
+                                Complete(end);
+                                endInner();
+                            });
+                    }
+                    else
+                    {
+                        Assert.False(ExecutionContext.IsFlowSuppressed());
+                        completionTask = Task.Run(
+                            () =>
+                            {
+                                Assert.True(beginReturned.Wait(TimeSpan.FromSeconds(10), cancellationToken));
+                                Complete(end);
+                            },
+                            cancellationToken);
+                    }
+                },
+                () => requestActivity = Activity.Current);
+
+            if (!nested)
+            {
+                beginReturned.Set();
+                Assert.NotNull(completionTask);
+                var completed = await Task.WhenAny(completionTask, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken));
+                Assert.Same(completionTask, completed);
+                await completionTask;
+            }
+
+            Assert.NotNull(requestActivity);
+            Assert.NotSame(caller, requestActivity);
+            Assert.Same(requestActivity, Assert.Single(exported));
+            Assert.True(requestActivity.IsStopped);
+            Assert.Same(caller, Activity.Current);
+            Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
+            Assert.False(Sdk.SuppressInstrumentation);
+
+            void Complete(Action end)
+            {
+                Assert.Same(caller, Activity.Current);
+                Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
+                Assert.True(Sdk.SuppressInstrumentation);
+                end();
+                Assert.Same(caller, Activity.Current);
+                Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
+                Assert.True(Sdk.SuppressInstrumentation);
+            }
+        }
+        finally
+        {
+            Baggage.Current = originalBaggage;
+            WcfInstrumentationActivitySource.Options = originalOptions;
+        }
+
+        void BeginInline(Message message, Action<Action> callback, Action? observe = null)
+        {
+            if (duplex)
+            {
+                var channel = new InstrumentedDuplexChannel(new RecordingDuplexChannel { OnBeginSend = Dispatch }, TimeSpan.FromSeconds(30));
+                _ = channel.BeginSend(message, result => callback(() => channel.EndSend(result)), state: null);
+            }
+            else
+            {
+                var channel = (IRequestChannel)new InstrumentedRequestChannel(new RecordingRequestChannel { OnBeginRequest = Dispatch });
+                _ = channel.BeginRequest(
+                    message,
+                    result => callback(() =>
+                    {
+                        using var reply = channel.EndRequest(result);
+                    }),
+                    state: null);
+            }
+
+            void Dispatch(AsyncCallback? innerCallback, IAsyncResult result)
+            {
+                observe?.Invoke();
+                Assert.True(Sdk.SuppressInstrumentation);
+                innerCallback!(result);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task EndRequest_DeferredCallbackPreservesExplicitSuppressionOnThreadLocalCarrier()
+    {
+        if (!ConfigureRuntimeContextSlot())
+        {
+            await RunInRuntimeContextProbesAsync(nameof(this.EndRequest_DeferredCallbackPreservesExplicitSuppressionOnThreadLocalCarrier), ["ThreadLocal"]);
+            return;
+        }
+
+        await AssertDeferredCallbackPreservesExplicitSuppressionAsync(nested: false);
+        await AssertDeferredCallbackPreservesExplicitSuppressionAsync(nested: true);
+    }
+
     [Fact]
     public async Task EndRequest_ReservationReleaseBeforeStopStillExportsSpan()
     {
@@ -4021,7 +4157,7 @@ public class InstrumentedChannelAsyncCallbackTests
         return true;
     }
 
-    private static async Task RunInRuntimeContextProbesAsync(string methodName)
+    private static async Task RunInRuntimeContextProbesAsync(string methodName, string[]? slotTypes = null)
     {
         // A runtime context slot uses the carrier selected before its first access.
         var assemblyPath = typeof(InstrumentedChannelAsyncCallbackTests).Assembly.Location;
@@ -4034,7 +4170,7 @@ public class InstrumentedChannelAsyncCallbackTests
         var executable = string.IsNullOrEmpty(dotnetHostPath) ? "dotnet" : dotnetHostPath;
         var arguments = $"\"{assemblyPath}\" -method {testMethod} -noLogo -noColor";
 #endif
-        foreach (var requestedSlotType in new[] { "AsyncLocal", "ThreadLocal" })
+        foreach (var requestedSlotType in slotTypes ?? ["AsyncLocal", "ThreadLocal"])
         {
             var startInfo = new ProcessStartInfo(executable)
             {
@@ -4066,6 +4202,87 @@ public class InstrumentedChannelAsyncCallbackTests
                     process.Kill();
                 }
             }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task AssertDeferredCallbackPreservesExplicitSuppressionAsync(bool nested)
+    {
+        var originalOptions = WcfInstrumentationActivitySource.Options;
+        var cancellationToken = TestContext.Current.CancellationToken;
+        try
+        {
+            var exported = new List<Activity>();
+            using var provider = Sdk.CreateTracerProviderBuilder()
+                .SetSampler(new AlwaysOnSampler())
+                .AddInMemoryExporter(exported)
+                .AddWcfInstrumentation()
+                .Build();
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
+
+            Activity? requestActivity = null;
+            var inner = new RecordingRequestChannel
+            {
+                OnBeginRequest = (callback, result) =>
+                {
+                    requestActivity ??= Activity.Current;
+                    callback!(result);
+                },
+            };
+            var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
+            var beginReturned = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task? completionTask = null;
+            using var request = CreateOneWayRequest();
+            _ = channel.BeginRequest(
+                request,
+                result =>
+                {
+                    Assert.True(Sdk.SuppressInstrumentation);
+                    completionTask = Task.Run(
+                        async () =>
+                        {
+                            await beginReturned.Task;
+                            Assert.False(Sdk.SuppressInstrumentation);
+                            using (SuppressInstrumentationScope.Begin())
+                            {
+                                if (nested)
+                                {
+                                    using var nestedRequest = CreateOneWayRequest();
+                                    _ = channel.BeginRequest(
+                                        nestedRequest,
+                                        nestedResult =>
+                                        {
+                                            using var reply = channel.EndRequest(result);
+                                            using var nestedReply = channel.EndRequest(nestedResult);
+                                        },
+                                        state: null);
+                                }
+                                else
+                                {
+                                    using var reply = channel.EndRequest(result);
+                                }
+
+                                Assert.True(Sdk.SuppressInstrumentation);
+                            }
+
+                            Assert.False(Sdk.SuppressInstrumentation);
+                        },
+                        cancellationToken);
+                },
+                state: null);
+            beginReturned.SetResult(true);
+
+            Assert.NotNull(completionTask);
+            var completed = await Task.WhenAny(completionTask, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken));
+            Assert.Same(completionTask, completed);
+            await completionTask;
+            Assert.NotNull(requestActivity);
+            Assert.True(requestActivity.IsStopped);
+            Assert.Empty(exported);
+        }
+        finally
+        {
+            WcfInstrumentationActivitySource.Options = originalOptions;
         }
     }
 
