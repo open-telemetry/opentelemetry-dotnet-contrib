@@ -108,67 +108,110 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
     {
         // Messages keep a creation context supplied by the application; only the others can take the span's context.
         List<ActivityContext>? creationContexts = null;
-        var canInjectContext = false;
+        bool[]? canInjectMessages = null;
         Dictionary<string, string>? attributesToInject = null;
 
         switch (request)
         {
             case SQS.SendMessageRequest sendRequest:
-                AddSqsMessage(sendRequest.MessageAttributes);
+                canInjectMessages = [AddSqsMessage(sendRequest.MessageAttributes)];
                 break;
             case SQS.SendMessageBatchRequest { Entries: { } entries }:
-                foreach (var entry in entries)
+                canInjectMessages = new bool[entries.Count];
+                var sqsSizes = new long[entries.Count];
+                var sqsBatchSize = 0L;
+                for (var i = 0; i < entries.Count; i++)
                 {
-                    if (entry != null)
+                    sqsSizes[i] = entries[i] is { } entry ? SqsRequestContextHelper.GetSize(entry.MessageBody, entry.MessageAttributes) : 0;
+                    sqsBatchSize += sqsSizes[i];
+                }
+
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    if (entries[i] is { } entry && AddSqsMessage(entry.MessageAttributes))
                     {
-                        AddSqsMessage(entry.MessageAttributes);
+                        canInjectMessages[i] = FitsInBatch(sqsSizes[i], ref sqsBatchSize);
                     }
                 }
 
                 break;
             case SNS.PublishRequest publishRequest:
-                AddSnsMessage(publishRequest.MessageAttributes);
+                canInjectMessages = [AddSnsMessage(publishRequest.MessageAttributes)];
                 break;
             case SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries }:
-                foreach (var entry in entries)
+                canInjectMessages = new bool[entries.Count];
+                var snsSizes = new long[entries.Count];
+                var snsBatchSize = 0L;
+                for (var i = 0; i < entries.Count; i++)
                 {
-                    if (entry != null)
+                    snsSizes[i] = entries[i] is { } entry ? SnsRequestContextHelper.GetSize(entry.Message, entry.MessageAttributes) : 0;
+                    snsBatchSize += snsSizes[i];
+                }
+
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    // SNS only delivers the message attributes of messages with a string structure, so JSON
+                    // messages cannot take the span's context.
+                    // See https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html.
+                    if (entries[i] is { } entry
+                        && AddSnsMessage(entry.MessageAttributes)
+                        && !string.Equals(entry.MessageStructure, "json", StringComparison.OrdinalIgnoreCase))
                     {
-                        AddSnsMessage(entry.MessageAttributes);
+                        canInjectMessages[i] = FitsInBatch(snsSizes[i], ref snsBatchSize);
                     }
                 }
 
                 break;
         }
 
-        return new(creationContexts, canInjectContext);
-
-        void AddSqsMessage(Dictionary<string, SQS.MessageAttributeValue>? attributes)
+        if (attributesToInject is { Count: 0 })
         {
-            var creationContext = ExtractCreationContext(attributes);
-            if (creationContext != default)
-            {
-                AddCreationContext(creationContext);
-            }
-            else
-            {
-                attributesToInject ??= GetAttributesToInject();
-                canInjectContext |= SqsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
-            }
+            // The propagator does not inject the span's context, such as when it only injects baggage, so the span
+            // is not the creation context of any message, and what is injected is added wherever it fits.
+            canInjectMessages = null;
         }
 
-        void AddSnsMessage(Dictionary<string, SNS.MessageAttributeValue>? attributes)
+        return new(creationContexts, canInjectMessages);
+
+        // Adds the creation context supplied by the application, if any, and returns whether the message can take the span's context.
+        bool AddSqsMessage(Dictionary<string, SQS.MessageAttributeValue>? attributes)
         {
             var creationContext = ExtractCreationContext(attributes);
             if (creationContext != default)
             {
                 AddCreationContext(creationContext);
+                return false;
             }
-            else
+
+            attributesToInject ??= GetAttributesToInject();
+            return SqsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
+        }
+
+        bool AddSnsMessage(Dictionary<string, SNS.MessageAttributeValue>? attributes)
+        {
+            var creationContext = ExtractCreationContext(attributes);
+            if (creationContext != default)
             {
-                attributesToInject ??= GetAttributesToInject();
-                canInjectContext |= SnsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
+                AddCreationContext(creationContext);
+                return false;
             }
+
+            attributesToInject ??= GetAttributesToInject();
+            return SnsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
+        }
+
+        // Gets whether the message and the batch stay within their size limits with the attributes to inject,
+        // and if so adds their size to the batch. Entries take the context in order while the budget lasts.
+        bool FitsInBatch(long messageSize, ref long batchSize)
+        {
+            var added = AWSMessagingUtils.GetSize(attributesToInject!);
+            if (!AWSMessagingUtils.FitsWithinSizeLimit(messageSize, added) || !AWSMessagingUtils.FitsWithinSizeLimit(batchSize, added))
+            {
+                return false;
+            }
+
+            batchSize += added;
+            return true;
         }
 
         void AddCreationContext(ActivityContext creationContext)
@@ -249,17 +292,24 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         /// <param name="creationContexts">
         /// The distinct creation contexts supplied by the application, or <see langword="null"/> if none.
         /// </param>
-        /// <param name="canInjectContext">Whether at least one message will take the span's context.</param>
-        public MessageSendContext(IReadOnlyList<ActivityContext>? creationContexts, bool canInjectContext)
+        /// <param name="canInjectMessages">Whether each message of the request, by index, will take the span's context.</param>
+        public MessageSendContext(IReadOnlyList<ActivityContext>? creationContexts, IReadOnlyList<bool>? canInjectMessages)
         {
             this.creationContexts = creationContexts;
-            this.CanInjectContext = canInjectContext;
+            this.CanInjectMessages = canInjectMessages;
+            this.CanInjectContext = canInjectMessages?.Contains(true) ?? false;
         }
 
         /// <summary>
         /// Gets the distinct creation contexts supplied by the application, which the span links to.
         /// </summary>
         public IReadOnlyList<ActivityContext> CreationContexts => this.creationContexts ?? [];
+
+        /// <summary>
+        /// Gets whether each message of the request, by index, will take the span's context, or <see langword="null"/>
+        /// if the request does not send messages or the propagator does not inject the span's context.
+        /// </summary>
+        public IReadOnlyList<bool>? CanInjectMessages { get; }
 
         /// <summary>
         /// Gets a value indicating whether the span's context will be injected into at least one message

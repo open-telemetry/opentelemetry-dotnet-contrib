@@ -42,16 +42,34 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
     public override void InvokeSync(IExecutionContext executionContext)
     {
         using var scope = this.SuppressDownstreamInstrumentation();
-        var activity = this.ProcessBeginRequest(executionContext);
-        base.InvokeSync(executionContext);
+        var activity = this.ProcessBeginRequest(executionContext, out var restoreRequest);
+
+        try
+        {
+            base.InvokeSync(executionContext);
+        }
+        finally
+        {
+            restoreRequest?.Invoke();
+        }
+
         this.ProcessEndRequest(activity, executionContext);
     }
 
     public override async Task<T> InvokeAsync<T>(IExecutionContext executionContext)
     {
         using var scope = this.SuppressDownstreamInstrumentation();
-        var activity = this.ProcessBeginRequest(executionContext);
-        var ret = await base.InvokeAsync<T>(executionContext).ConfigureAwait(false);
+        var activity = this.ProcessBeginRequest(executionContext, out var restoreRequest);
+        T ret;
+
+        try
+        {
+            ret = await base.InvokeAsync<T>(executionContext).ConfigureAwait(false);
+        }
+        finally
+        {
+            restoreRequest?.Invoke();
+        }
 
         this.ProcessEndRequest(activity, executionContext);
 
@@ -67,24 +85,31 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
     internal static PropertyInfo? GetCachedProperty(Type type, string propertyName)
         => PropertyCache.GetOrAdd((type, propertyName), static key => key.Type.GetProperty(key.PropertyName));
 
-    private void AddPropagationDataToRequest(Activity? activity, IRequestContext requestContext)
+    // Returns the action that undoes the changes to the request that only apply to this call, if any.
+    private Action? AddPropagationDataToRequest(Activity? activity, IRequestContext requestContext)
     {
         var service = requestContext.ServiceMetaData.ServiceId;
         var isSqs = AWSServiceType.IsSqsService(service);
 
         if (!isSqs && !AWSServiceType.IsSnsService(service))
         {
-            return;
+            return null;
         }
 
-        // The SQS and SNS conventions cover batches in the send span only since v1.44.0,
-        // so older ones leave batches unchanged.
-        // See https://github.com/open-telemetry/semantic-conventions/blob/v1.44.0/docs/messaging/sqs.md#send-span-producer.
-        if (requestContext.OriginalRequest is Amazon.SQS.Model.SendMessageBatchRequest
-                or Amazon.SimpleNotificationService.Model.PublishBatchRequest
-            && !AWSServiceHelper.UsesProducerSpansForMessageSend(this.options.SemanticConventionVersion))
+        IReadOnlyList<bool>? canInjectMessages = null;
+        if (AWSServiceHelper.UsesProducerSpansForMessageSend(this.options.SemanticConventionVersion))
         {
-            return;
+            // Only the messages that made the span a producer span take its context, so the span kind
+            // matches what is injected.
+            canInjectMessages = AWSMessageContextPipelineHandler.SendContext.CanInjectMessages;
+        }
+        else if (requestContext.OriginalRequest is Amazon.SQS.Model.SendMessageBatchRequest
+                     or Amazon.SimpleNotificationService.Model.PublishBatchRequest)
+        {
+            // The SQS and SNS conventions cover batches in the send span only since v1.44.0,
+            // so older ones leave batches unchanged.
+            // See https://github.com/open-telemetry/semantic-conventions/blob/v1.44.0/docs/messaging/sqs.md#send-span-producer.
+            return null;
         }
 
         // Without a current activity there is nothing to propagate, but any context
@@ -93,14 +118,9 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
             ? NoPropagationData
             : AWSMessagingUtils.InjectIntoDictionary(new PropagationContext(activity.Context, Baggage.Current));
 
-        if (isSqs)
-        {
-            SqsRequestContextHelper.AddAttributes(requestContext, attributes);
-        }
-        else
-        {
-            SnsRequestContextHelper.AddAttributes(requestContext, attributes);
-        }
+        return isSqs
+            ? SqsRequestContextHelper.AddAttributes(requestContext, attributes, canInjectMessages)
+            : SnsRequestContextHelper.AddAttributes(requestContext, attributes, canInjectMessages);
     }
 
 #if NET
@@ -400,13 +420,13 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
         this.AddResponseSpecificInformation(activity, executionContext);
     }
 
-    private Activity? ProcessBeginRequest(IExecutionContext executionContext)
+    private Activity? ProcessBeginRequest(IExecutionContext executionContext, out Action? restoreRequest)
     {
         var currentActivity = Activity.Current;
 
         if (currentActivity == null)
         {
-            this.AddPropagationDataToRequest(null, executionContext.RequestContext);
+            restoreRequest = this.AddPropagationDataToRequest(null, executionContext.RequestContext);
             return null;
         }
 
@@ -418,7 +438,7 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
 
         // Context propagation should always happen regardless of sampling decision (which affects Activity.IsAllDataRequested and Activity.Source).
         // Otherwise, downstream services can make inconsistent sampling decisions and create incomplete traces.
-        this.AddPropagationDataToRequest(currentActivity, executionContext.RequestContext);
+        restoreRequest = this.AddPropagationDataToRequest(currentActivity, executionContext.RequestContext);
 
         return currentActivity;
     }

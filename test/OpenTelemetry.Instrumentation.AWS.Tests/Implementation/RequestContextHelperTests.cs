@@ -418,7 +418,8 @@ public class RequestContextHelperTests
         SqsRequestContextHelper.AddAttributes(new TestRequestContext(nullEntry, new TestRequest()), attributes);
 
         Assert.Null(noEntries.Entries);
-        Assert.Equal($"00-{TraceId}-{ParentId}-00", entry.MessageAttributes["traceparent"].StringValue);
+        Assert.Null(nullEntry.Entries[0]);
+        Assert.Equal($"00-{TraceId}-{ParentId}-00", nullEntry.Entries[1].MessageAttributes["traceparent"].StringValue);
     }
 
     [Fact]
@@ -433,7 +434,8 @@ public class RequestContextHelperTests
         SnsRequestContextHelper.AddAttributes(new TestRequestContext(nullEntry, new TestRequest()), attributes);
 
         Assert.Null(noEntries.PublishBatchRequestEntries);
-        Assert.Equal($"00-{TraceId}-{ParentId}-00", entry.MessageAttributes["traceparent"].StringValue);
+        Assert.Null(nullEntry.PublishBatchRequestEntries[0]);
+        Assert.Equal($"00-{TraceId}-{ParentId}-00", nullEntry.PublishBatchRequestEntries[1].MessageAttributes["traceparent"].StringValue);
     }
 
     private static PropagationContext CreatePropagationContext(string parentSpanId = ParentId)

@@ -58,8 +58,8 @@ internal sealed class AWSTracer : Tracer
 
             if (sendContext.CanInjectContext)
             {
-                // A producer span is the creation context of at least one message. If every message already has an
-                // application context or the maximum number of attributes, the span stays a client span.
+                // A producer span is the creation context of at least one message. If no message can take its
+                // context, the span stays a client span.
                 activityKind = ActivityKind.Producer;
             }
         }

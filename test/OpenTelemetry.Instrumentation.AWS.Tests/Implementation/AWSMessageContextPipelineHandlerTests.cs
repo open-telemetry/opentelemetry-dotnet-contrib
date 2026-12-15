@@ -5,6 +5,8 @@ using System.Diagnostics;
 using Amazon.Runtime;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.AWS.Implementation;
+using OpenTelemetry.Instrumentation.AWS.Tests.Tools;
+using OpenTelemetry.Trace;
 using SNS = Amazon.SimpleNotificationService.Model;
 using SQS = Amazon.SQS.Model;
 
@@ -293,6 +295,77 @@ public class AWSMessageContextPipelineHandlerTests
             Baggage.Current = previousBaggage;
             Sdk.SetDefaultTextMapPropagator(previousPropagator);
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Send_PropagatorInjectsOnlyBaggage_BaggageInjectedIntoClientSpanMessage(bool isSqs)
+    {
+        const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
+        var previousPropagator = Propagators.DefaultTextMapPropagator;
+        var previousBaggage = Baggage.Current;
+        var exportedItems = new List<Activity>();
+        ICollection<string> sentKeys;
+
+        try
+        {
+            using (Sdk.CreateTracerProviderBuilder()
+                       .SetSampler(new AlwaysOnSampler())
+                       .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                       .AddInMemoryExporter(exportedItems)
+                       .Build())
+            {
+                Sdk.SetDefaultTextMapPropagator(new BaggagePropagator());
+                Baggage.Current = Baggage.Create(new Dictionary<string, string> { ["key"] = "value" });
+
+                if (isSqs)
+                {
+                    using var sqs = new Amazon.SQS.AmazonSQSClient(new AnonymousAWSCredentials(), Amazon.RegionEndpoint.USEast1);
+                    CustomResponses.SetResponse(sqs, """{ "MessageId": "567910cd-659e-55d4-bc19-f29d9g3b2378" }""", RequestId, "extended-request-id", true);
+                    var request = new SQS.SendMessageRequest { QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue", MessageBody = "Hello" };
+#if NETFRAMEWORK
+                    sqs.SendMessage(request);
+#else
+                    await sqs.SendMessageAsync(request, TestContext.Current.CancellationToken);
+#endif
+                    sentKeys = request.MessageAttributes.Keys;
+                }
+                else
+                {
+                    using var sns = new Amazon.SimpleNotificationService.AmazonSimpleNotificationServiceClient(new AnonymousAWSCredentials(), Amazon.RegionEndpoint.USEast1);
+                    CustomResponses.SetResponse(
+                        sns,
+                        """
+                        <PublishResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                          <PublishResult><MessageId>567910cd-659e-55d4-bc19-f29d9g3b2378</MessageId></PublishResult>
+                          <ResponseMetadata><RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId></ResponseMetadata>
+                        </PublishResponse>
+                        """,
+                        RequestId,
+                        "extended-request-id",
+                        true);
+                    var request = new SNS.PublishRequest { TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic", Message = "Hello" };
+#if NETFRAMEWORK
+                    sns.Publish(request);
+#else
+                    await sns.PublishAsync(request, TestContext.Current.CancellationToken);
+#endif
+                    sentKeys = request.MessageAttributes.Keys;
+                }
+            }
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+            Sdk.SetDefaultTextMapPropagator(previousPropagator);
+            Amazon.Runtime.Internal.RuntimePipelineCustomizerRegistry.Instance.Deregister(AWSTracingPipelineCustomizer.UniqueName);
+        }
+
+        // The span is not the creation context of the message, but the baggage is still propagated.
+        var activity = Assert.Single(exportedItems, a => a.DisplayName == (isSqs ? "SQS.SendMessage" : "SNS.Publish"));
+        Assert.Equal(ActivityKind.Client, activity.Kind);
+        Assert.Equal("baggage", Assert.Single(sentKeys));
     }
 
     [Theory]
