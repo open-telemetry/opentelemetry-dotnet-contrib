@@ -51,4 +51,20 @@
     <ProjectReference Include="$(RepoRoot)\src\OpenTelemetry.Instrumentation.Http\OpenTelemetry.Instrumentation.Http.csproj" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(TargetFramework)' == '$(NetFrameworkVersionForTests)'">
+    <!-- The Framework test host can run the legacy DiagnosticSource span and metric paths. -->
+    <ProjectReference Include="$(RepoRoot)\src\OpenTelemetry.Instrumentation.Http\OpenTelemetry.Instrumentation.Http.csproj"
+                      ReferenceOutputAssembly="false"
+                      SkipGetTargetFrameworkProperties="true"
+                      SetTargetFramework="TargetFramework=$(NetStandardMinimumSupportedVersion)"
+                      OutputItemType="LegacyHttpAssembly" />
+  </ItemGroup>
+
+  <Target Name="IncludeLegacyHttpAssembly" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(TargetFramework)' == '$(NetFrameworkVersionForTests)'">
+    <ItemGroup>
+      <None Include="@(LegacyHttpAssembly)" Link="$(NetStandardMinimumSupportedVersion)\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
 </Project>
