@@ -25,6 +25,13 @@ public class DiagnosticSourceSubscriberTests
         DuringSourcePublication,
     }
 
+    public enum RestoreTarget
+    {
+        Caller,
+        UnrelatedActivity,
+        SiblingChild,
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -76,6 +83,61 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
+    [InlineData(false, RestoreTarget.Caller, CurrentInstrumentationResource)]
+    [InlineData(true, RestoreTarget.Caller, CurrentInstrumentationResource)]
+    [InlineData(false, RestoreTarget.UnrelatedActivity, CurrentInstrumentationResource)]
+    [InlineData(false, RestoreTarget.SiblingChild, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(false, RestoreTarget.Caller, NetStandardInstrumentationResource)]
+    [InlineData(true, RestoreTarget.Caller, NetStandardInstrumentationResource)]
+    [InlineData(false, RestoreTarget.UnrelatedActivity, NetStandardInstrumentationResource)]
+    [InlineData(false, RestoreTarget.SiblingChild, NetStandardInstrumentationResource)]
+#endif
+    public void DeferredCommandFinishesAfterCollectibleContextStartsUnloading(
+        bool unloadDuringCompletion,
+        RestoreTarget restoreTarget,
+        string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity, child, alternate) = UnloadWhileCommandIsDeferred(
+            source,
+            instrumentationResource,
+            finishChild: true,
+            unloadDuringCompletion: unloadDuringCompletion,
+            restoreTarget: restoreTarget);
+
+        AssertCollected(reference);
+        GC.KeepAlive(activity);
+        GC.KeepAlive(child);
+        GC.KeepAlive(alternate);
+        GC.KeepAlive(source);
+    }
+
+    [Theory]
+    [InlineData(CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(NetStandardInstrumentationResource)]
+#endif
+    public void AbandonedDeferredChildDoesNotRetainCollectibleContext(string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity, _, _) = UnloadWhileCommandIsDeferred(source, instrumentationResource, finishChild: false);
+        var caller = Activity.Current;
+
+        try
+        {
+            AssertCollected(reference);
+        }
+        finally
+        {
+            activity.Dispose();
+            Activity.Current = caller;
+        }
+
+        GC.KeepAlive(source);
+    }
+
+    [Theory]
     [InlineData(UnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscription, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSourcePublication, CurrentInstrumentationResource)]
@@ -122,6 +184,115 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command, Activity? Child, Activity? Alternate) UnloadWhileCommandIsDeferred(
+        DiagnosticListener source,
+        string instrumentationResource,
+        bool finishChild,
+        bool unloadDuringCompletion = false,
+        RestoreTarget restoreTarget = RestoreTarget.Caller)
+    {
+        var context = new AssemblyLoadContext("EFCore deferred command", isCollectible: true);
+        var unloaded = false;
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").Start();
+        using var alternate = restoreTarget switch
+        {
+            RestoreTarget.UnrelatedActivity => new Activity("alternate caller").Start(),
+            RestoreTarget.SiblingChild => new Activity("sibling child"),
+            _ => null,
+        };
+        if (restoreTarget == RestoreTarget.UnrelatedActivity)
+        {
+            Activity.Current = caller;
+        }
+
+        using var command = new SqliteCommand("select 1");
+        var payload = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+        var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.NotSame(caller, activity);
+        if (restoreTarget == RestoreTarget.SiblingChild)
+        {
+            alternate!.Start();
+            Activity.Current = activity;
+        }
+
+        var child = new Activity("interceptor child").Start();
+        if (alternate != null)
+        {
+            Activity.CurrentChanged += RedirectWhenChildStops;
+        }
+
+        try
+        {
+            if (unloadDuringCompletion)
+            {
+                // Unload from the error payload getter before completion can register its deferral.
+                source.Write(
+                    EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandError,
+                    new UnloadingCompletionPayload(command, payload.CommandId, UnloadOnce));
+                Assert.True(unloaded);
+                Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            }
+            else
+            {
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+            }
+
+            Assert.False(activity.IsStopped);
+            UnloadOnce();
+            Assert.Same(child, Activity.Current);
+
+            var reference = new WeakReference(context, trackResurrection: true);
+            if (!finishChild)
+            {
+                Activity.Current = caller;
+                return (reference, activity, null, null);
+            }
+
+            child.Stop();
+            if (restoreTarget == RestoreTarget.SiblingChild)
+            {
+                Assert.Same(alternate, Activity.Current);
+                Assert.False(activity.IsStopped);
+                alternate!.Stop();
+            }
+
+            Assert.True(activity.IsStopped);
+            Assert.Same(restoreTarget == RestoreTarget.UnrelatedActivity ? alternate : caller, Activity.Current);
+            return (reference, activity, child, alternate);
+        }
+        finally
+        {
+            if (alternate != null)
+            {
+                Activity.CurrentChanged -= RedirectWhenChildStops;
+            }
+
+            UnloadOnce();
+        }
+
+        void RedirectWhenChildStops(object? sender, ActivityChangedEventArgs args)
+        {
+            if (alternate is { IsStopped: false } && child.IsStopped && ReferenceEquals(args.Current, activity))
+            {
+                Activity.Current = alternate;
+            }
+        }
+
+        void UnloadOnce()
+        {
+            if (!unloaded)
+            {
+                unloaded = true;
+                provider.Dispose();
+                context.Unload();
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -483,6 +654,22 @@ public class DiagnosticSourceSubscriberTests
         public Guid CommandId { get; } = commandId;
 
         public Exception Exception { get; } = exception;
+    }
+
+    private sealed class UnloadingCompletionPayload(DbCommand command, Guid commandId, Action unload)
+    {
+        public DbCommand Command { get; } = command;
+
+        public Guid CommandId { get; } = commandId;
+
+        public Exception Exception
+        {
+            get
+            {
+                unload();
+                return new InvalidOperationException();
+            }
+        }
     }
 
     private sealed class TestListenerHandler(string name) : ListenerHandler(name);

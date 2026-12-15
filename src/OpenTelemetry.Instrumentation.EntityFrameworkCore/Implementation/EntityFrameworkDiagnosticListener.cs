@@ -273,7 +273,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         private static void ReleaseSubscriptions()
         {
-            DeferredCommandActivity.StopObserving();
+            DeferredCommandActivity.StopObservingWhenIdle();
 
             // A shared EF diagnostic source can outlive every tracer provider and this assembly.
             // The .NET runtime implements table enumeration for both assets.
@@ -512,10 +512,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
             finally
             {
-                if (!DeferredCommandActivity.TryDefer(activity))
-                {
-                    DeferredCommandActivity.Stop(activity);
-                }
+                DeferredCommandActivity.Complete(activity);
             }
         }
 

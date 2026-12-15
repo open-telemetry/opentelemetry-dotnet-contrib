@@ -8,32 +8,32 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 
 internal static class DeferredCommandActivity
 {
+    private static readonly object Gate = new();
     private static readonly ConditionalWeakTable<Activity, WeakReference<Activity>> Pending = new();
+    private static readonly bool IsCollectible = EntityFrameworkDiagnosticListener.CompletionLifetime.IsCollectible;
 
     static DeferredCommandActivity()
     {
-        if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
-        {
-            return;
-        }
-
         // A child can restore a completed command after its tracer provider is disposed.
-        Activity.CurrentChanged += OnCurrentChanged;
-
-        if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
+        if (IsCollectible)
         {
-            StopObserving();
+            CollectibleObserverLease.ObserveBeforeUnload();
+        }
+        else
+        {
+            Activity.CurrentChanged += OnCurrentChanged;
         }
     }
 
-    public static void StopObserving() => Activity.CurrentChanged -= OnCurrentChanged;
+    public static void StopObservingWhenIdle() => CollectibleObserverLease.ReleaseIfIdle();
 
-    public static bool TryDefer(Activity activity)
+    public static void Complete(Activity activity)
     {
         var current = Activity.Current;
         if (activity.IsStopped || ReferenceEquals(current, activity))
         {
-            return false;
+            Stop(activity);
+            return;
         }
 
         for (var child = current; child is { IsStopped: false, Parent: { } parent }; child = parent)
@@ -49,14 +49,28 @@ internal static class DeferredCommandActivity
                 activity.SetEndTime(DateTime.UtcNow);
             }
 
-            Pending.Add(activity, new(child));
+            if (IsCollectible)
+            {
+                CollectibleObserverLease.Retain(child);
+            }
+
+            var pendingEntry = new WeakReference<Activity>(child);
+            Pending.Add(activity, pendingEntry);
 
             // A stop on another thread might already have restored the command.
             // If the observer did not claim it, let the completion path stop it.
-            return !child.IsStopped || !Pending.Remove(activity);
+            if (child.IsStopped && TryTakePending(activity, pendingEntry, out var lease))
+            {
+                using (lease)
+                {
+                    Stop(activity);
+                }
+            }
+
+            return;
         }
 
-        return false;
+        Stop(activity);
     }
 
     public static void Stop(Activity activity)
@@ -81,6 +95,32 @@ internal static class DeferredCommandActivity
             {
                 RestoreParent(activity);
             }
+        }
+    }
+
+    private static bool TryTakePending(
+        Activity activity,
+        WeakReference<Activity>? expectedEntry,
+        out CollectibleObserverLease? lease)
+    {
+        lock (Gate)
+        {
+            lease = null;
+
+            // A different callback may already have deferred this command to a new child.
+            if (!Pending.TryGetValue(activity, out var entry)
+                || (expectedEntry != null && !ReferenceEquals(expectedEntry, entry)))
+            {
+                return false;
+            }
+
+            _ = Pending.Remove(activity);
+            if (IsCollectible && entry.TryGetTarget(out var child))
+            {
+                lease = CollectibleObserverLease.TakeUnderLock(child);
+            }
+
+            return true;
         }
     }
 
@@ -118,8 +158,7 @@ internal static class DeferredCommandActivity
     private static void OnCurrentChanged(object? sender, ActivityChangedEventArgs args)
     {
         if (args.Current is not { } activity
-            || !EntityFrameworkDiagnosticListener.IsCommandActivitySource(activity.Source)
-            || !ReferenceEquals(Activity.Current, activity))
+            || !EntityFrameworkDiagnosticListener.IsCommandActivitySource(activity.Source))
         {
             return;
         }
@@ -130,14 +169,24 @@ internal static class DeferredCommandActivity
             {
                 // Activity.Stop can restore its start-time ambient predecessor even
                 // if the child detached or selected a different trace parent.
-                _ = Pending.Remove(activity);
-                RestoreParent(activity);
+                _ = TryTakePending(activity, expectedEntry: null, out var restorationLease);
+                using (restorationLease)
+                {
+                    if (ReferenceEquals(Activity.Current, activity))
+                    {
+                        RestoreParent(activity);
+                    }
+                }
             }
             else if (Pending.TryGetValue(activity, out var childReference)
                 && (!childReference.TryGetTarget(out var child) || child.IsStopped)
-                && Pending.Remove(activity))
+                && TryTakePending(activity, childReference, out var completionLease))
             {
-                Stop(activity);
+                using (completionLease)
+                {
+                    // An earlier observer may have selected a different live child.
+                    Complete(activity);
+                }
             }
         }
         catch (Exception ex)
@@ -155,5 +204,99 @@ internal static class DeferredCommandActivity
 
         // Start calls MoveNext synchronously. This callback never registers a continuation.
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
+    }
+
+    private sealed class CollectibleObserverLease : IDisposable
+    {
+        private static readonly ConditionalWeakTable<Activity, CollectibleObserverLease> Leases = new();
+        private static readonly EventHandler<ActivityChangedEventArgs> Handler = OnCurrentChanged;
+        private static int leaseCount;
+        private static bool observing;
+
+        ~CollectibleObserverLease() => Release();
+
+        public void Dispose()
+        {
+            GC.SuppressFinalize(this);
+            Release();
+        }
+
+        internal static void ObserveBeforeUnload()
+        {
+            lock (Gate)
+            {
+                if (!EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
+                {
+                    ObserveUnderLock();
+                }
+            }
+        }
+
+        internal static void Retain(Activity child)
+        {
+            lock (Gate)
+            {
+                // An abandoned child can be collected without pinning its instrumentation.
+                CollectibleObserverLease? lease = new();
+                leaseCount++;
+                try
+                {
+                    Leases.Add(child, lease);
+                    lease = null;
+                }
+                finally
+                {
+                    lease?.Dispose();
+                }
+
+                // A completion already in progress can defer after the unload callback ran.
+                ObserveUnderLock();
+            }
+        }
+
+        internal static CollectibleObserverLease? TakeUnderLock(Activity child)
+        {
+            if (Leases.TryGetValue(child, out var lease))
+            {
+                _ = Leases.Remove(child);
+            }
+
+            return lease;
+        }
+
+        internal static void ReleaseIfIdle()
+        {
+            lock (Gate)
+            {
+                ReleaseIfIdleUnderLock();
+            }
+        }
+
+        private static void Release()
+        {
+            lock (Gate)
+            {
+                leaseCount--;
+                ReleaseIfIdleUnderLock();
+            }
+        }
+
+        private static void ObserveUnderLock()
+        {
+            if (!observing)
+            {
+                Activity.CurrentChanged += Handler;
+                observing = true;
+            }
+        }
+
+        private static void ReleaseIfIdleUnderLock()
+        {
+            if (observing && leaseCount == 0 && EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
+            {
+                Activity.CurrentChanged -= Handler;
+                observing = false;
+            }
+        }
     }
 }

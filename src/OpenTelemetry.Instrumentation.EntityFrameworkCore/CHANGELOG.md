@@ -8,9 +8,9 @@
 * Start command activities after the connection opens and complete the exact
   execution. Preserve the caller's context during nested commands, provider
   disposal, and interceptor-owned activities. Release subscriptions when a
-  collectible load context unloads, including for the `netstandard2.0` asset.
-  Cache completion payload types weakly and discard incomplete spans when a
-  start observer throws.
+  collectible load context unloads, including for the `netstandard2.0` asset,
+  and finish deferred commands after their children stop. Cache completion
+  payload types weakly and discard incomplete spans when a start observer throws.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Sanitize SQL for recognized providers when EF command diagnostics omit the
