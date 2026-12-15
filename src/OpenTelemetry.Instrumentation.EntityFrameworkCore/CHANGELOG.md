@@ -5,20 +5,11 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
-* Start command activities after the connection opens and complete the exact
-  execution. Preserve the caller's context during nested commands, provider
-  disposal, and interceptor-owned activities. Release subscriptions when a
-  collectible load context unloads, including for the `netstandard2.0` asset,
-  and finish deferred commands after their children stop. Cache completion
-  payload types weakly and discard incomplete spans when a start observer throws
-  or unload can unwind them on the starting thread. Keep outstanding commands
-  eligible for completion when unload begins on another thread. Restore the
-  ambient activity after explicitly parented interceptor activities stop and
-  when an interceptor child finishes in a detached async flow after unload.
+* Start command spans after the connection opens and preserve the caller's
+  trace context when commands finish or the instrumentation unloads.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
-* Sanitize SQL for recognized providers when EF command diagnostics omit the
-  `DbContext`.
+* Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 ## 1.21.0-beta.2

@@ -5,15 +5,11 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
-* Preserve command activities and duration metrics when an ambient activity has
-  already stopped, an activity observer fails, or a command is reused during
-  completion. Keep the duration and metric dimensions associated with the
-  execution that just finished.
+* Keep command spans and duration metrics tied to the correct execution.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
-* Keep application statements instrumented when their text matches the internal
-  propagation query. Share command markers across load contexts to prevent
-  recursive propagation.
+* Prevent recursive trace context propagation. Keep tracing application
+  queries that match the internal propagation query.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 ## 1.21.0
