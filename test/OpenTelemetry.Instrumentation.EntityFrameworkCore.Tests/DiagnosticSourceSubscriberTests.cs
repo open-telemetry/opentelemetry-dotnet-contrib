@@ -61,6 +61,21 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
+    [InlineData("System.Diagnostics.DiagnosticSource", CurrentInstrumentationResource)]
+    [InlineData("System.Threading", CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData("System.Diagnostics.DiagnosticSource", NetStandardInstrumentationResource)]
+#endif
+    public void CollectibleContextCanUnloadWhileProviderActivationFinishes(string dependency, string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var reference = UnloadDuringProviderActivation(source, dependency, instrumentationResource);
+
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+    }
+
+    [Theory]
     [InlineData(UnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscription, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSourcePublication, CurrentInstrumentationResource)]
@@ -107,6 +122,55 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference UnloadDuringProviderActivation(DiagnosticListener source, string dependency, string instrumentationResource)
+    {
+        using var bindingStarted = new ManualResetEventSlim();
+        using var continueBinding = new ManualResetEventSlim();
+        var context = new BlockingAssemblyLoadContext(dependency, bindingStarted, continueBinding);
+        Exception? activationFailure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                using var provider = CreateCollectibleProvider(context, instrumentationResource);
+                using var command = new SqliteCommand("select 1");
+                var payload = new { Command = command, CommandId = Guid.NewGuid() };
+                var caller = Activity.Current;
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+                source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+                Assert.Same(caller, Activity.Current);
+            }
+            catch (Exception ex)
+            {
+                activationFailure = ex;
+            }
+        })
+        {
+            IsBackground = true,
+        };
+
+        context.Unloading += _ =>
+        {
+            // A host can drain work in a callback that was registered before the instrumentation.
+            continueBinding.Set();
+            Assert.True(worker.Join(TimeSpan.FromSeconds(10)), "Provider activation failed to finish during unload.");
+        };
+        worker.Start();
+
+        try
+        {
+            Assert.True(bindingStarted.Wait(TimeSpan.FromSeconds(10)), $"Provider activation did not reach {dependency} binding.");
+        }
+        finally
+        {
+            context.Unload();
+        }
+
+        Assert.Null(activationFailure);
+        return new(context, trackResurrection: true);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -394,6 +458,21 @@ public class DiagnosticSourceSubscriberTests
             var subscription = base.Subscribe(observer, isEnabled);
             this.OnSubscribed?.Invoke();
             return subscription;
+        }
+    }
+
+    private sealed class BlockingAssemblyLoadContext(string dependency, ManualResetEventSlim bindingStarted, ManualResetEventSlim continueBinding)
+        : AssemblyLoadContext(isCollectible: true)
+    {
+        protected override Assembly? Load(AssemblyName assemblyName)
+        {
+            if (assemblyName.Name == dependency && !bindingStarted.IsSet)
+            {
+                bindingStarted.Set();
+                Assert.True(continueBinding.Wait(TimeSpan.FromSeconds(10)), $"Unload did not release {dependency} binding.");
+            }
+
+            return null;
         }
     }
 

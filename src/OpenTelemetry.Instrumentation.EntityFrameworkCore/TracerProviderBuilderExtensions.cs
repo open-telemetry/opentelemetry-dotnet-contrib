@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OpenTelemetry.Instrumentation.EntityFrameworkCore;
@@ -47,6 +48,22 @@ public static class TracerProviderBuilderExtensions
         Action<EntityFrameworkInstrumentationOptions>? configure)
     {
         Guard.ThrowIfNull(builder);
+
+        EntityFrameworkLoadContext.EnsureRegistered();
+        return ConfigureInstrumentation(builder, name, configure);
+    }
+
+    // Bind instrumentation dependencies after unload tracking is active.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static TracerProviderBuilder ConfigureInstrumentation(
+        TracerProviderBuilder builder,
+        string? name,
+        Action<EntityFrameworkInstrumentationOptions>? configure)
+    {
+        if (EntityFrameworkLoadContext.IsUnloading)
+        {
+            return builder;
+        }
 
         name ??= Options.DefaultName;
 

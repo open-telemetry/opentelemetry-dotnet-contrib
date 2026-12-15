@@ -4,13 +4,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
-#if !NET
-using System.Reflection;
-#endif
 using System.Runtime.CompilerServices;
-#if NET
-using System.Runtime.Loader;
-#endif
 using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 using ActivitySourceFactory = OpenTelemetry.Trace.ActivitySourceFactory;
@@ -247,24 +241,17 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     {
         private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
 
-        private static volatile bool isUnloading;
-
         static CompletionLifetime()
         {
-#if NET
-            if (AssemblyLoadContext.GetLoadContext(typeof(CompletionLifetime).Assembly) is { IsCollectible: true } loadContext)
+            if (EntityFrameworkLoadContext.IsCollectible)
             {
-                IsCollectible = true;
-                loadContext.Unloading += OnLoadContextUnloading;
+                EntityFrameworkLoadContext.RegisterCleanup(ReleaseSubscriptions);
             }
-#else
-            IsCollectible = TryRegisterUnloadCallback();
-#endif
         }
 
-        internal static bool IsCollectible { get; }
+        internal static bool IsCollectible => EntityFrameworkLoadContext.IsCollectible;
 
-        internal static bool IsUnloading => isUnloading;
+        internal static bool IsUnloading => EntityFrameworkLoadContext.IsUnloading;
 
         // Initialize this holder before ActivitySource calls external listeners. The unload
         // callback can then run independently of the EF listener's static initialization.
@@ -274,7 +261,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         internal static CompletionListener GetCompletionListener(DiagnosticListener source)
         {
             var listener = CompletionListeners.GetValue(source, static diagnosticListener => new(() => new(diagnosticListener))).Value;
-            if (isUnloading)
+            if (IsUnloading)
             {
                 // Unloading can start while Lazy is still publishing the subscription.
                 _ = CompletionListeners.Remove(source);
@@ -284,28 +271,8 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             return listener;
         }
 
-#if !NET
-        private static bool TryRegisterUnloadCallback()
+        private static void ReleaseSubscriptions()
         {
-            // The .NET Standard asset can run on a runtime with collectible load contexts.
-            if (typeof(object).Assembly.GetType("System.Runtime.Loader.AssemblyLoadContext") is not { } contextType
-                || contextType.GetMethod("GetLoadContext", [typeof(Assembly)])?.Invoke(null, [typeof(CompletionLifetime).Assembly]) is not { } loadContext
-                || contextType.GetProperty("IsCollectible")?.GetValue(loadContext) is not true
-                || contextType.GetEvent("Unloading") is not { } unloading
-                || unloading.EventHandlerType is not { } handlerType)
-            {
-                return false;
-            }
-
-            Action<object> onUnload = OnLoadContextUnloading;
-            unloading.AddEventHandler(loadContext, onUnload.Method.CreateDelegate(handlerType));
-            return true;
-        }
-#endif
-
-        private static void OnLoadContextUnloading(object loadContext)
-        {
-            isUnloading = true;
             DeferredCommandActivity.StopObserving();
 
             // A shared EF diagnostic source can outlive every tracer provider and this assembly.
