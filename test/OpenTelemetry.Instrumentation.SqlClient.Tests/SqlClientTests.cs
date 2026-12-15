@@ -333,8 +333,10 @@ public class SqlClientTests
         Assert.Single(metrics, metric => metric.Name == "db.client.operation.duration");
     }
 
-    [Fact]
-    public void TracedCommandCompletionKeepsMetricsForEachExecutionOfReusedCommand()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TracedCommandCompletionKeepsMetricsForEachExecutionOfReusedCommand(bool reuseWhenRecordingException)
     {
         const string FirstProcedure = "SP_GetOrders";
         const string NextProcedure = "SP_UpdateOrders";
@@ -346,7 +348,7 @@ public class SqlClientTests
             .Build();
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
             .SetSampler(new AlwaysOnSampler())
-            .AddSqlClientInstrumentation()
+            .AddSqlClientInstrumentation(options => options.RecordException = reuseWhenRecordingException)
             .Build();
         using var source = new DiagnosticListener(SqlClientInstrumentation.SqlClientDiagnosticListenerName);
         using var command = new FakeDbCommand
@@ -364,18 +366,37 @@ public class SqlClientTests
             ShouldListenTo = activitySourceName => activitySourceName == activitySource,
             ActivityStopped = activity =>
             {
-                // Start a later execution after the provider has completed the first one,
-                // but before its stop callback returns. The new execution collects only metrics.
                 completedActivity = activity;
-                tracerProvider.Dispose();
-                command.CommandText = NextProcedure;
-                WriteBegin(nextOperationId);
+                if (!reuseWhenRecordingException)
+                {
+                    StartNextExecution();
+                }
             },
+            ExceptionRecorder = reuseWhenRecordingException
+                ? (Activity _, Exception _, ref TagList _) => StartNextExecution()
+                : null,
         };
 
         ActivitySource.AddActivityListener(observer);
         WriteBegin(firstOperationId);
-        WriteEnd(firstOperationId);
+        if (reuseWhenRecordingException)
+        {
+            source.Write(
+                SqlClientDiagnosticListener.SqlMicrosoftWriteCommandError,
+                new
+                {
+                    OperationId = firstOperationId,
+                    Operation = "ExecuteNonQuery",
+                    Command = command,
+                    Exception = new InvalidOperationException("The first command failed."),
+                    Timestamp = 2000000L,
+                });
+        }
+        else
+        {
+            WriteEnd(firstOperationId);
+        }
+
         Assert.NotNull(completedActivity);
         WriteEnd(nextOperationId);
 
@@ -388,7 +409,7 @@ public class SqlClientTests
             {
                 if (tag.Key == SemanticConventions.AttributeDbStoredProcedureName && tag.Value is string procedure)
                 {
-                    pointsByProcedure.Add(procedure, point);
+                    Assert.True(pointsByProcedure.TryAdd(procedure, point), $"Multiple durations used procedure '{procedure}'.");
                 }
             }
         }
@@ -397,6 +418,15 @@ public class SqlClientTests
         Assert.Equal(1, pointsByProcedure[FirstProcedure].GetHistogramCount());
         Assert.Equal(completedActivity.Duration.TotalSeconds, pointsByProcedure[FirstProcedure].GetHistogramSum());
         Assert.Equal(1, pointsByProcedure[NextProcedure].GetHistogramCount());
+
+        void StartNextExecution()
+        {
+            // The provider has finished the first execution. The next one uses the same
+            // command object and collects only metrics.
+            tracerProvider.Dispose();
+            command.CommandText = NextProcedure;
+            WriteBegin(nextOperationId);
+        }
 
         void WriteBegin(Guid operationId) =>
             source.Write(

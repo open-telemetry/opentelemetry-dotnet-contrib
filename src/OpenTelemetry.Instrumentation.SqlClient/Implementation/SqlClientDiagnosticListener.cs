@@ -274,8 +274,21 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
                     var hasError = name is SqlDataWriteCommandError or SqlMicrosoftWriteCommandError;
                     var activity = pendingCommand.Activity;
+                    if (activity == null && SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
+                    {
+                        return;
+                    }
+
+                    var duration = activity == null ? SqlTelemetryHelper.CalculateDurationFromTimestamp(pendingCommand.BeginTimestamp) : 0d;
+                    CommandType? commandType = null;
+                    string? commandText = null;
                     try
                     {
+                        // Exception and stop observers can reuse the command before we record its duration.
+                        var type = command.CommandType;
+                        commandText = type is CommandType.StoredProcedure or CommandType.Text ? command.CommandText : null;
+                        commandType = type;
+
                         if (activity?.IsAllDataRequested == true)
                         {
                             if (hasError)
@@ -312,7 +325,16 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                     }
                     finally
                     {
-                        this.StopAndRecordDuration(pendingCommand, command, payload, hasError);
+                        if (activity != null)
+                        {
+                            SqlTelemetryHelper.StopActivity(activity);
+                            duration = activity.Duration.TotalSeconds;
+                        }
+
+                        if (commandType is { } recordedCommandType)
+                        {
+                            this.RecordDuration(pendingCommand, recordedCommandType, commandText, duration, payload, hasError);
+                        }
                     }
                 }
 
@@ -511,32 +533,14 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 #endif
     }
 
-    private void StopAndRecordDuration(PendingCommand pendingCommand, IDbCommand command, object? payload, bool hasError)
+    private void RecordDuration(
+        PendingCommand pendingCommand,
+        CommandType commandType,
+        string? commandText,
+        double duration,
+        object? payload,
+        bool hasError)
     {
-        var activity = pendingCommand.Activity;
-        if (activity == null && SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
-        {
-            return;
-        }
-
-        var duration = activity == null ? SqlTelemetryHelper.CalculateDurationFromTimestamp(pendingCommand.BeginTimestamp) : 0d;
-        CommandType commandType;
-        string? commandText;
-        try
-        {
-            // A stop observer can reuse the command or enable the first metric provider.
-            commandType = command.CommandType;
-            commandText = commandType is CommandType.StoredProcedure or CommandType.Text ? command.CommandText : null;
-        }
-        finally
-        {
-            if (activity != null)
-            {
-                SqlTelemetryHelper.StopActivity(activity);
-                duration = activity.Duration.TotalSeconds;
-            }
-        }
-
         if (SqlClientInstrumentation.Instance.HandleManager.MetricHandles == 0)
         {
             return;
