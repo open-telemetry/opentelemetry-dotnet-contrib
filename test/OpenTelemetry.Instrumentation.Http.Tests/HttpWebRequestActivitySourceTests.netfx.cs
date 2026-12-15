@@ -976,6 +976,98 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task TestUploadResetAfterBodyStartsWithoutRequestingResponse()
+    {
+        const byte FirstBodyByte = (byte)'x';
+        const int TimeoutMilliseconds = 10000;
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var request = (HttpWebRequest)WebRequest.Create(new Uri($"http://127.0.0.1:{port}/upload"));
+        request.Proxy = null;
+        request.Method = "POST";
+        request.ContentLength = 1 << 20;
+        request.AllowWriteStreamBuffering = false;
+        request.ServicePoint.Expect100Continue = false;
+        request.Timeout = TimeoutMilliseconds;
+        request.ReadWriteTimeout = TimeoutMilliseconds;
+
+        using var eventRecords = new ActivitySourceRecorder();
+        var measurements = new ConcurrentQueue<Dictionary<string, object?>>();
+        var duration = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meterListener = ListenForDuration((_, _, tags, _) =>
+        {
+            measurements.Enqueue(tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value));
+            duration.TrySetResult(true);
+        });
+
+        var peerClosed = Task.Run(
+            () =>
+            {
+                using var peer = listener.AcceptSocket();
+                peer.ReceiveTimeout = TimeoutMilliseconds;
+                using var stream = new NetworkStream(peer, ownsSocket: false);
+                using var reader = new StreamReader(stream, Encoding.ASCII);
+                Assert.Equal("POST /upload HTTP/1.1", reader.ReadLine());
+
+                string? header;
+                do
+                {
+                    header = reader.ReadLine();
+                    Assert.NotNull(header);
+                }
+                while (header.Length > 0);
+
+                Assert.Equal((int)FirstBodyByte, reader.Read());
+                peer.Close(0);
+            },
+            cancellationToken);
+
+        Stream? upload = null;
+        try
+        {
+            upload = request.GetRequestStream();
+            upload.WriteByte(FirstBodyByte);
+            Assert.Same(peerClosed, await Task.WhenAny(peerClosed, Task.Delay(TimeoutMilliseconds, cancellationToken)));
+            await peerClosed;
+
+            // The socket close can take effect after a write has already been accepted locally.
+            // Keep the declared body incomplete even if every write is accepted.
+            var buffer = new byte[64 * 1024];
+            Assert.Throws<IOException>(() =>
+            {
+                for (var i = 0; i < 8; i++)
+                {
+                    upload.Write(buffer, 0, buffer.Length);
+                }
+            });
+
+            // Wait for telemetry before disposing or aborting the request. The caller never asks for a response.
+            Assert.Same(duration.Task, await Task.WhenAny(duration.Task, Task.Delay(TimeoutMilliseconds, cancellationToken)));
+            var started = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+            var stopped = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
+            Assert.Same(started, stopped);
+            Assert.Equal(ActivityStatusCode.Error, stopped.Status);
+            Assert.Equal("send_failure", stopped.GetTagValue(SemanticConventions.AttributeErrorType));
+
+            var measurement = Assert.Single(measurements);
+            Assert.Equal("POST", measurement[SemanticConventions.AttributeHttpRequestMethod]);
+            Assert.Equal("send_failure", measurement[SemanticConventions.AttributeErrorType]);
+        }
+        finally
+        {
+            listener.Stop();
+            request.Abort();
+            upload?.Dispose();
+
+            // Observe a peer-side failure even if the client failed before awaiting it.
+            await Task.WhenAny(peerClosed, Task.Delay(TimeoutMilliseconds, cancellationToken));
+            _ = peerClosed.Exception;
+        }
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
