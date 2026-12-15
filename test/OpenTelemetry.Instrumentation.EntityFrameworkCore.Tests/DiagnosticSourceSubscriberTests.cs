@@ -159,6 +159,71 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
+    [InlineData(false, false, CurrentInstrumentationResource)]
+    [InlineData(true, false, CurrentInstrumentationResource)]
+    [InlineData(false, true, CurrentInstrumentationResource)]
+    [InlineData(true, true, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(false, false, NetStandardInstrumentationResource)]
+    [InlineData(true, false, NetStandardInstrumentationResource)]
+    [InlineData(false, true, NetStandardInstrumentationResource)]
+    [InlineData(true, true, NetStandardInstrumentationResource)]
+#endif
+    public void UnloadOnWorkerThreadLetsCommandFinishInItsOwnFlow(
+        bool startChild,
+        bool flowExecutionContext,
+        string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        using var command = new SqliteCommand("select 1");
+        var (reference, activity, child) = CompleteAfterUnloadOnWorkerThread(
+            source,
+            command,
+            startChild,
+            flowExecutionContext,
+            instrumentationResource);
+
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+        GC.KeepAlive(command);
+        GC.KeepAlive(activity);
+        GC.KeepAlive(child);
+    }
+
+    [Theory]
+    [InlineData(CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(NetStandardInstrumentationResource)]
+#endif
+    public void AbandonedCommandReleasesCompletionSubscriptionAfterUnrelatedUnload(string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, activity) = AbandonAfterUnloadOnUnrelatedThread(source, instrumentationResource);
+
+        AssertCollectedAfterAbandonment(reference);
+        Assert.False(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        GC.KeepAlive(source);
+        GC.KeepAlive(activity);
+    }
+
+    [Theory]
+    [InlineData(CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(NetStandardInstrumentationResource)]
+#endif
+    public void AbandonedActivityReleasesCompletionSubscriptionWhileCommandStaysAlive(string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        using var command = new SqliteCommand("select 1");
+        var reference = AbandonActivityAfterUnload(source, command, instrumentationResource);
+
+        AssertCollectedAfterAbandonment(reference);
+        Assert.False(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        GC.KeepAlive(source);
+        GC.KeepAlive(command);
+    }
+
+    [Theory]
     [InlineData(UnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscription, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscriptionOnUnrelatedThread, CurrentInstrumentationResource)]
@@ -210,6 +275,124 @@ public class DiagnosticSourceSubscriberTests
 
         Assert.False(reference.IsAlive);
     }
+
+    private static void AssertCollectedAfterAbandonment(WeakReference reference)
+    {
+        Assert.True(SpinWait.SpinUntil(
+            () =>
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                return !reference.IsAlive;
+            },
+            TimeSpan.FromSeconds(5)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command, Activity? Child) CompleteAfterUnloadOnWorkerThread(
+        DiagnosticListener source,
+        SqliteCommand command,
+        bool startChild,
+        bool flowExecutionContext,
+        string instrumentationResource)
+    {
+        var context = new AssemblyLoadContext("EFCore outstanding command", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").Start();
+        var payload = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload);
+        using var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+        using var child = startChild ? new Activity("interceptor child").Start() : null;
+
+        provider.Dispose();
+        UnloadFromWorkerThread(context, flowExecutionContext);
+
+        Assert.False(activity.IsStopped);
+        Assert.Same(child ?? activity, Activity.Current);
+        Assert.True(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, payload);
+        if (child != null)
+        {
+            Assert.Same(child, Activity.Current);
+            Assert.False(activity.IsStopped);
+            child.Stop();
+        }
+
+        Assert.True(activity.IsStopped);
+        Assert.True(activity.Recorded);
+        Assert.Same(caller, Activity.Current);
+        Assert.False(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        using var subsequent = new Activity("subsequent work").Start();
+        Assert.Same(caller, subsequent.Parent);
+        return (new(context, trackResurrection: true), activity, child);
+    }
+
+    private static void UnloadFromWorkerThread(AssemblyLoadContext context, bool flowExecutionContext = false)
+    {
+        var expectedCurrent = flowExecutionContext ? Activity.Current : null;
+        Exception? unloadFailure = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                Assert.Same(expectedCurrent, Activity.Current);
+                context.Unload();
+            }
+            catch (Exception ex)
+            {
+                unloadFailure = ex;
+            }
+        })
+        {
+            IsBackground = true,
+        };
+
+        if (flowExecutionContext)
+        {
+            worker.Start();
+        }
+        else
+        {
+            using (ExecutionContext.SuppressFlow())
+            {
+                worker.Start();
+            }
+        }
+
+        Assert.True(worker.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(unloadFailure);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Command) AbandonAfterUnloadOnUnrelatedThread(
+        DiagnosticListener source,
+        string instrumentationResource,
+        SqliteCommand? commandToRetain = null)
+    {
+        var context = new AssemblyLoadContext("EFCore abandoned outstanding command", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").Start();
+        using var localCommand = commandToRetain == null ? new SqliteCommand("select 1") : null;
+        var command = commandToRetain ?? localCommand!;
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, new { Command = command, CommandId = Guid.NewGuid() });
+        var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+
+        provider.Dispose();
+        UnloadFromWorkerThread(context);
+
+        Assert.False(activity.IsStopped);
+        Assert.True(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        Activity.Current = caller;
+        return (new(context, trackResurrection: true), activity);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference AbandonActivityAfterUnload(DiagnosticListener source, SqliteCommand command, string instrumentationResource) =>
+        AbandonAfterUnloadOnUnrelatedThread(source, instrumentationResource, command).Context;
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (WeakReference Context, Activity Outer, Activity Inner, Activity? Child) UnloadBeforeCommandCompletion(

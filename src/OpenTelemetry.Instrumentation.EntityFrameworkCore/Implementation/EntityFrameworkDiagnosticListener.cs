@@ -354,9 +354,14 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             // all spans for this command in reverse order so a later span never reattaches a stopped one.
             for (var pending = this.TakeCommandActivities(command, commandId); pending != null; pending = pending.Previous)
             {
+                if (pending.Activity is not { } activity)
+                {
+                    continue;
+                }
+
                 try
                 {
-                    this.CompleteActivity(pending.Activity, name, payload);
+                    this.CompleteActivity(activity, name, payload);
                 }
                 catch (Exception ex)
                 {
@@ -415,23 +420,42 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         public void ReleaseOnUnload()
         {
+            var current = Activity.Current;
+            var threadId = Environment.CurrentManagedThreadId;
             List<PendingActivity>? unfinished = null;
             IDisposable? subscriptionToDispose;
             lock (this.gate)
             {
                 // Claim unfinished executions in reverse order so nested spans unwind first.
-                for (var entry = this.pendingCommands.Last; entry != null; entry = entry.Previous)
+                for (var entry = this.pendingCommands.Last; entry != null;)
                 {
-                    if (entry.Value.TryGetTarget(out var command) && command.TakeAll() is { } activities)
+                    var previous = entry.Previous;
+                    if (!entry.Value.TryGetTarget(out var command))
                     {
-                        (unfinished ??= []).Add(activities);
+                        this.pendingCommands.Remove(entry);
                     }
+                    else if (this.subscription != null && !command.ContainsInCurrentFlow(current, threadId))
+                    {
+                        // Another thread may have inherited the activity without owning its ambient state.
+                        if (!command.IsRetainedAfterUnload)
+                        {
+                            command.RetainAfterUnload(new AbandonedCommandCleanup(this, entry));
+                        }
+                    }
+                    else
+                    {
+                        if (command.TakeAll() is { } activities)
+                        {
+                            (unfinished ??= []).Add(activities);
+                        }
+
+                        this.pendingCommands.Remove(entry);
+                    }
+
+                    entry = previous;
                 }
 
-                this.pendingCommands.Clear();
-                this.hasPendingCommands = false;
-                subscriptionToDispose = this.subscription;
-                this.subscription = null;
+                subscriptionToDispose = this.DetachSubscriptionWhenIdle();
             }
 
             try
@@ -445,9 +469,14 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 {
                     for (var pending = activities; pending != null; pending = pending.Previous)
                     {
+                        if (pending.Activity is not { } activity)
+                        {
+                            continue;
+                        }
+
                         try
                         {
-                            DiscardCommandActivity(pending.Activity, deferUntilChildStops: true);
+                            DiscardCommandActivity(activity, deferUntilChildStops: true);
                         }
                         catch (Exception ex)
                         {
@@ -487,19 +516,68 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         private void UpdatePendingCommands()
         {
+            // A retained token also owns older observers. Release the collectible
+            // subscription when the last command completes, including after disposal.
+            this.DetachSubscriptionWhenIdle()?.Dispose();
+        }
+
+        private IDisposable? DetachSubscriptionWhenIdle()
+        {
             this.hasPendingCommands = this.pendingCommands.Count != 0;
-            if (!this.hasPendingCommands)
+            if (this.hasPendingCommands)
             {
-                // A retained token also owns older observers. Release the collectible
-                // subscription when the last command completes, including after disposal.
-                this.ReleaseSubscription();
+                return null;
+            }
+
+            var idleSubscription = this.subscription;
+            this.subscription = null;
+            return idleSubscription;
+        }
+
+        private bool MightStillOwnCommand(LinkedListNode<WeakReference<CommandActivities>> entry)
+        {
+            if (!Monitor.TryEnter(this.gate))
+            {
+                return true;
+            }
+
+            try
+            {
+                return entry.List == this.pendingCommands;
+            }
+            finally
+            {
+                Monitor.Exit(this.gate);
             }
         }
 
-        private void ReleaseSubscription()
+        private void ReleaseAbandonedCommand(LinkedListNode<WeakReference<CommandActivities>> entry)
         {
-            this.subscription?.Dispose();
-            this.subscription = null;
+            IDisposable? subscriptionToDispose;
+            lock (this.gate)
+            {
+                if (entry.List != this.pendingCommands)
+                {
+                    return;
+                }
+
+                if (entry.Value.TryGetTarget(out var command))
+                {
+                    _ = command.TakeAll();
+                }
+
+                this.pendingCommands.Remove(entry);
+                subscriptionToDispose = this.DetachSubscriptionWhenIdle();
+            }
+
+            try
+            {
+                subscriptionToDispose?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, nameof(this.ReleaseAbandonedCommand), ex);
+            }
         }
 
         private bool HasPendingCommands()
@@ -592,12 +670,28 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
             public PropertyFetcher<Exception> Exception { get; } = new(nameof(Exception));
         }
+
+        private sealed class AbandonedCommandCleanup(CompletionListener listener, LinkedListNode<WeakReference<CommandActivities>> entry)
+        {
+            ~AbandonedCommandCleanup()
+            {
+                // A custom subscription can run application code when disposed.
+                if (listener.MightStillOwnCommand(entry))
+                {
+                    _ = ThreadPool.UnsafeQueueUserWorkItem(static state => ((AbandonedCommandCleanup)state!).Release(), this);
+                }
+            }
+
+            private void Release() => listener.ReleaseAbandonedCommand(entry);
+        }
     }
 
     private sealed class CommandActivities
     {
         private Guid id;
         private PendingActivity? latest;
+        private ConditionalWeakTable<Activity, object>? retainedActivities;
+        private int trackingThreadId;
 
         public CommandActivities()
         {
@@ -605,6 +699,8 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         }
 
         public LinkedListNode<WeakReference<CommandActivities>> PendingNode { get; }
+
+        public bool IsRetainedAfterUnload => this.retainedActivities != null;
 
         public void Add(Guid commandId, Activity activity)
         {
@@ -615,23 +711,80 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 this.latest = null;
             }
 
+            if (this.latest == null && CompletionLifetime.IsCollectible)
+            {
+                this.trackingThreadId = Environment.CurrentManagedThreadId;
+            }
+
             this.latest = new PendingActivity(activity, this.latest);
         }
 
         public PendingActivity? Take(Guid commandId) => this.id == commandId ? this.TakeAll() : null;
 
+        public bool ContainsInCurrentFlow(Activity? current, int threadId)
+        {
+            if (this.trackingThreadId != threadId)
+            {
+                return false;
+            }
+
+            for (var activity = current; activity != null; activity = activity.Parent)
+            {
+                for (var pending = this.latest; pending != null; pending = pending.Previous)
+                {
+                    if (ReferenceEquals(pending.Activity, activity))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        public void RetainAfterUnload(object cleanup)
+        {
+            // Both the command owner and at least one of its activities must stay reachable.
+            this.retainedActivities = new();
+            for (var pending = this.latest; pending != null; pending = pending.Previous)
+            {
+                if (pending.Activity is { } activity)
+                {
+                    this.retainedActivities.Add(activity, cleanup);
+                    pending.Weaken(activity);
+                }
+            }
+        }
+
         public PendingActivity? TakeAll()
         {
             var pending = this.latest;
             this.latest = null;
+            this.retainedActivities = null;
             return pending;
         }
     }
 
     private sealed class PendingActivity(Activity activity, PendingActivity? previous)
     {
-        public Activity Activity { get; } = activity;
+        private object activityReference = activity;
+
+        public Activity? Activity
+        {
+            get
+            {
+                if (this.activityReference is Activity strongActivity)
+                {
+                    return strongActivity;
+                }
+
+                _ = ((WeakReference<Activity>)this.activityReference).TryGetTarget(out var target);
+                return target;
+            }
+        }
 
         public PendingActivity? Previous { get; } = previous;
+
+        public void Weaken(Activity target) => this.activityReference = new WeakReference<Activity>(target);
     }
 }
