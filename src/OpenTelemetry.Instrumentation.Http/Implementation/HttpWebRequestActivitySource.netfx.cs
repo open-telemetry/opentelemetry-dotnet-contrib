@@ -90,7 +90,7 @@ internal static class HttpWebRequestActivitySource
 
         if (reflection is null || asyncResult is null || !reflection.IsContextAwareResultChecker(asyncResult))
         {
-            ProcessRequest(request);
+            ProcessRequestWithAmbientContext(request);
             return;
         }
 
@@ -104,7 +104,7 @@ internal static class HttpWebRequestActivitySource
             var postingLock = reflection.PostingLockAccessor(asyncResult);
             if (postingLock is null || Monitor.IsEntered(postingLock))
             {
-                ProcessRequest(request);
+                ProcessRequestWithAmbientContext(request);
             }
             else
             {
@@ -397,26 +397,50 @@ internal static class HttpWebRequestActivitySource
         }
     }
 
+    private static void ProcessRequestWithAmbientContext(HttpWebRequest request)
+    {
+        if (Activity.Current != null)
+        {
+            // An activity can stop in another context while this request starts. The public
+            // Activity.Current setter cannot restore it if it stops before we finish.
+            RunInExecutionContext(ProcessRequest, request);
+        }
+        else
+        {
+            ProcessRequest(request);
+        }
+    }
+
     private static void ProcessRequestWithoutAmbientContext(HttpWebRequest request)
     {
         // The context of the caller is not available, but the one of this thread
         // belongs to somebody else. Treating the request as having no parent is
         // better than parenting it to, and propagating the baggage of, the wrong caller.
-        var activity = Activity.Current;
-        var baggage = Baggage.Current;
+        RunInExecutionContext(
+            static request =>
+            {
+                var baggage = Baggage.Current;
+                try
+                {
+                    Activity.Current = null;
+                    Baggage.Current = default;
 
-        try
-        {
-            Activity.Current = null;
-            Baggage.Current = default;
+                    ProcessRequest(request);
+                }
+                finally
+                {
+                    Baggage.Current = baggage;
+                }
+            },
+            request);
+    }
 
-            ProcessRequest(request);
-        }
-        finally
-        {
-            Activity.Current = activity;
-            Baggage.Current = baggage;
-        }
+    private static void RunInExecutionContext<TState>(Action<TState> callback, TState state)
+    {
+        // Starting an async state machine establishes a copy-on-write execution context
+        // even when flow is suppressed. MoveNext runs synchronously and never schedules work.
+        var scope = new ExecutionContextScope<TState>(callback, state);
+        AsyncTaskMethodBuilder.Create().Start(ref scope);
     }
 
     private static void HookOrProcessResult(
@@ -531,6 +555,32 @@ internal static class HttpWebRequestActivitySource
         (string Address, int Port) serverAuthority,
         (DateTime EndTimeUtc, long EndTimestamp, Exception? RawException)? completion = null)
     {
+        var state = new RequestCompletion(
+            reflection,
+            asyncResult,
+            asyncCallback,
+            activity,
+            result,
+            forceResponseCopy,
+            request,
+            startTimestamp,
+            serverAuthority,
+            completion);
+        if (activity != null && Activity.Current is { } ambientActivity && ambientActivity != activity)
+        {
+            RunInExecutionContext(ProcessResultCore, state);
+        }
+        else
+        {
+            ProcessResultCore(state);
+        }
+    }
+
+    private static void ProcessResultCore(RequestCompletion state)
+    {
+        var reflection = state.Reflection;
+        var activity = state.Activity;
+        var completion = state.Completion;
         HttpStatusCode? httpStatusCode = null;
         string? errorType = null;
         Version? protocolVersion = null;
@@ -552,7 +602,7 @@ internal static class HttpWebRequestActivitySource
         HttpWebResponse? response = null;
         try
         {
-            if (result is Exception ex)
+            if (state.Result is Exception ex)
             {
                 errorType = GetErrorType(ex);
                 if (ex is WebException { Response: HttpWebResponse hwr })
@@ -588,9 +638,10 @@ internal static class HttpWebRequestActivitySource
             }
             else
             {
-                response = (HttpWebResponse)result;
+                response = (HttpWebResponse)state.Result;
 
-                if (forceResponseCopy || (asyncCallback == null && reflection.IsContextAwareResultChecker(asyncResult)))
+                if (state.ForceResponseCopy ||
+                    (state.AsyncCallback == null && reflection.IsContextAwareResultChecker(state.AsyncResult)))
                 {
                     // For async calls (where asyncResult is ContextAwareResult)...
                     // If no callback was set assume the user is manually calling BeginGetResponse & EndGetResponse
@@ -694,22 +745,22 @@ internal static class HttpWebRequestActivitySource
             else
             {
                 var endTimestamp = completion?.EndTimestamp ?? Stopwatch.GetTimestamp();
-                durationS = (endTimestamp - startTimestamp) / (double)Stopwatch.Frequency;
+                durationS = (endTimestamp - state.StartTimestamp) / (double)Stopwatch.Frequency;
             }
 
             TagList tags = default;
 
-            var httpMethod = HttpTagHelper.RequestDataHelper.GetNormalizedHttpMethod(request.Method);
+            var httpMethod = HttpTagHelper.RequestDataHelper.GetNormalizedHttpMethod(state.Request.Method);
             tags.Add(new KeyValuePair<string, object?>(SemanticConventions.AttributeHttpRequestMethod, httpMethod));
 
-            tags.Add(SemanticConventions.AttributeServerAddress, serverAuthority.Address);
-            tags.Add(SemanticConventions.AttributeUrlScheme, request.RequestUri.Scheme);
+            tags.Add(SemanticConventions.AttributeServerAddress, state.ServerAuthority.Address);
+            tags.Add(SemanticConventions.AttributeUrlScheme, state.Request.RequestUri.Scheme);
             if (protocolVersion != null)
             {
                 tags.Add(SemanticConventions.AttributeNetworkProtocolVersion, RequestDataHelper.GetHttpProtocolVersion(protocolVersion));
             }
 
-            tags.Add(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(serverAuthority.Port, cacheValue: true));
+            tags.Add(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(state.ServerAuthority.Port, cacheValue: true));
 
             if (httpStatusCode is { } statusCode)
             {
@@ -963,6 +1014,46 @@ internal static class HttpWebRequestActivitySource
         generator.Emit(OpCodes.Ret);
 
         return (Func<object?[], T>)setterMethod.CreateDelegate(typeof(Func<object?[], T>));
+    }
+
+    private readonly struct RequestCompletion(
+        ReflectionHolder reflection,
+        IAsyncResult asyncResult,
+        AsyncCallback? asyncCallback,
+        Activity? activity,
+        object result,
+        bool forceResponseCopy,
+        HttpWebRequest request,
+        long startTimestamp,
+        (string Address, int Port) serverAuthority,
+        (DateTime EndTimeUtc, long EndTimestamp, Exception? RawException)? completion)
+    {
+        public ReflectionHolder Reflection { get; } = reflection;
+
+        public IAsyncResult AsyncResult { get; } = asyncResult;
+
+        public AsyncCallback? AsyncCallback { get; } = asyncCallback;
+
+        public Activity? Activity { get; } = activity;
+
+        public object Result { get; } = result;
+
+        public bool ForceResponseCopy { get; } = forceResponseCopy;
+
+        public HttpWebRequest Request { get; } = request;
+
+        public long StartTimestamp { get; } = startTimestamp;
+
+        public (string Address, int Port) ServerAuthority { get; } = serverAuthority;
+
+        public (DateTime EndTimeUtc, long EndTimestamp, Exception? RawException)? Completion { get; } = completion;
+    }
+
+    private readonly struct ExecutionContextScope<TState>(Action<TState> callback, TState state) : IAsyncStateMachine
+    {
+        public void MoveNext() => callback(state);
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 
     private class HashtableWrapper : Hashtable, IEnumerable

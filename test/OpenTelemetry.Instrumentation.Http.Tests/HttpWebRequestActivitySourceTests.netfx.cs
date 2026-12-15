@@ -1468,8 +1468,64 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task TestParentedRequestCompletionPreservesUnrelatedActivity()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TestSynchronousRequestPreservesInheritedStoppedActivity(bool suppressFlow)
+    {
+        var requestCompleted = new TaskCompletionSource<Activity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var eventRecords = new ActivitySourceRecorder(record =>
+        {
+            if (record.Key == "Stop")
+            {
+                requestCompleted.TrySetResult(record.Value);
+            }
+        });
+
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var startRequest = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var requestTask = Task.Run(
+            async () =>
+            {
+                await startRequest.Task.ConfigureAwait(false);
+                Assert.True(parent.IsStopped);
+                Assert.Same(parent, Activity.Current);
+
+                using var flowControl = suppressFlow ? (AsyncFlowControl?)ExecutionContext.SuppressFlow() : null;
+                var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl(queryString: "responseCode=204")));
+                request.Timeout = 10000;
+                request.Proxy = null;
+                using var response = (HttpWebResponse)request.GetResponse();
+
+                Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                Assert.Same(parent, Activity.Current);
+                Assert.Equal(suppressFlow, ExecutionContext.IsFlowSuppressed());
+                using var child = new Activity("after-request").SetIdFormat(ActivityIdFormat.W3C).Start();
+                Assert.Equal(parent.SpanId, child.ParentSpanId);
+                Assert.Equal(parent.TraceId, child.TraceId);
+            },
+            cancellationToken);
+
+        // Only this context stops the parent. The task has already captured it.
+        parent.Stop();
+        startRequest.SetResult(true);
+        await requestTask;
+
+        Assert.Same(requestCompleted.Task, await Task.WhenAny(requestCompleted.Task, Task.Delay(TimeSpan.FromSeconds(10), cancellationToken)));
+        var clientActivity = Assert.Single(eventRecords.Records, record => record.Key == "Start").Value;
+        Assert.Same(clientActivity, await requestCompleted.Task);
+        Assert.Equal(parent.SpanId, clientActivity.ParentSpanId);
+        Assert.Equal(parent.TraceId, clientActivity.TraceId);
+        Assert.Equal(204, clientActivity.GetTagValue(SemanticConventions.AttributeHttpResponseStatusCode));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    public async Task TestParentedRequestCompletionPreservesUnrelatedActivity(bool stopActivity, bool suppressFlow, bool stopDuringCompletion)
     {
         using var eventRecords = new ActivitySourceRecorder();
         var originalOptions = HttpWebRequestActivitySource.TracingOptions;
@@ -1479,11 +1535,13 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         {
             const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
             var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
-            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
             Activity? activityObservedByCallback = null;
-            AsyncCallback originalCallback = _ => activityObservedByCallback = Activity.Current;
-            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, originalCallback], null)!;
-            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            bool? flowSuppressedInCallback = null;
+            var result = CreateWriteResult(request, _ =>
+            {
+                activityObservedByCallback = Activity.Current;
+                flowSuppressedInCallback = ExecutionContext.IsFlowSuppressed();
+            });
 
             using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
             HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
@@ -1498,17 +1556,40 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             lazyAsyncResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, new WebException("failed"));
             var wrapper = (AsyncCallback)lazyAsyncResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result)!;
 
-            var unrelatedActivity = await Task.Run(
-                () =>
+            using var unrelated = new Activity("unrelated").SetIdFormat(ActivityIdFormat.W3C).Start();
+            if (stopDuringCompletion)
+            {
+                var unrelatedContext = ExecutionContext.Capture()!;
+                HttpWebRequestActivitySource.TracingOptions.EnrichWithException = (_, _) =>
+                    ExecutionContext.Run(unrelatedContext, static state => ((Activity)state!).Stop(), unrelated);
+            }
+
+            var startCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var completion = Task.Run(
+                async () =>
                 {
-                    using var unrelated = new Activity("unrelated").SetIdFormat(ActivityIdFormat.W3C).Start();
+                    await startCompletion.Task.ConfigureAwait(false);
+                    Assert.Equal(stopActivity, unrelated.IsStopped);
+                    Assert.Same(unrelated, Activity.Current);
+
+                    using var flowControl = suppressFlow ? (AsyncFlowControl?)ExecutionContext.SuppressFlow() : null;
                     wrapper((IAsyncResult)result);
                     Assert.Same(unrelated, Activity.Current);
-                    return unrelated;
+                    Assert.Equal(suppressFlow, ExecutionContext.IsFlowSuppressed());
                 },
                 TestContext.Current.CancellationToken);
 
-            Assert.Same(unrelatedActivity, activityObservedByCallback);
+            if (stopActivity)
+            {
+                unrelated.Stop();
+            }
+
+            startCompletion.SetResult(true);
+            await completion;
+
+            Assert.Same(unrelated, activityObservedByCallback);
+            Assert.Equal(stopActivity || stopDuringCompletion, unrelated.IsStopped);
+            Assert.Equal(suppressFlow, flowSuppressedInCallback);
             Assert.Single(eventRecords.Records, record => record.Key == "Stop");
         }
         finally
@@ -2097,8 +2178,10 @@ public class HttpWebRequestActivitySourceTests : IDisposable
     /// waiting for), and the ambient context of the thread must be left as it was found. When the request
     /// completes in the context of its caller, the original callback must still see the caller's activity.
     /// </summary>
-    [Fact]
-    public async Task TestRequestWithoutCapturedContextDoesNotUseContextOfCurrentThread()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TestRequestWithoutCapturedContextDoesNotUseContextOfCurrentThread(bool stopActivity)
     {
         var originalOptions = HttpWebRequestActivitySource.TracingOptions;
         try
@@ -2138,24 +2221,33 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             {
                 Assert.True(lockHeld.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
 
-                var scenario = Task.Run(() =>
+                using var unrelatedActivity = new Activity("unrelated").SetIdFormat(ActivityIdFormat.W3C).Start();
+                var startRequest = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var scenario = Task.Run(async () =>
                 {
-                    using var unrelated = new Activity("unrelated")
-                        .SetIdFormat(ActivityIdFormat.W3C)
-                        .Start();
-
+                    await startRequest.Task.ConfigureAwait(false);
+                    Assert.Equal(stopActivity, unrelatedActivity.IsStopped);
+                    Assert.Same(unrelatedActivity, Activity.Current);
                     Baggage.SetBaggage("k", "unrelated");
 
                     HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
-                    return (Unrelated: unrelated, Current: Activity.Current, Baggage: Baggage.Current.GetBaggage("k"));
+                    return (Current: Activity.Current, Baggage: Baggage.Current.GetBaggage("k"));
                 });
+
+                if (stopActivity)
+                {
+                    unrelatedActivity.Stop();
+                }
+
+                startRequest.SetResult(true);
 
                 // If the thread waited for the posting lock, the request would not be processed until it is released.
                 var completed = await Task.WhenAny(scenario, Task.Delay(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
                 Assert.Same(scenario, completed);
 
-                var (unrelatedActivity, currentActivity, currentBaggage) = await scenario;
+                var (currentActivity, currentBaggage) = await scenario;
+                unrelatedActivity.Stop();
 
                 // The ambient context of the thread is as it was found.
                 Assert.Same(unrelatedActivity, currentActivity);
