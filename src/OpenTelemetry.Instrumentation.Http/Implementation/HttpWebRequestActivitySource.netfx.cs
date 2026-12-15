@@ -439,7 +439,7 @@ internal static class HttpWebRequestActivitySource
 
                 var rawException = connectionFailure?.Cause;
                 var exception = GetConnectionFailure(rawException, connectionFailure?.Status);
-                var completion = (DateTime.UtcNow, Stopwatch.GetTimestamp(), IsIntentionalAbort(reflection, request, exception), rawException);
+                var completion = (DateTime.UtcNow, Stopwatch.GetTimestamp(), rawException);
 
                 // Do not flow the teardown thread's context, which may belong to another request.
                 ThreadPool.UnsafeQueueUserWorkItem(
@@ -497,16 +497,6 @@ internal static class HttpWebRequestActivitySource
         reflection.AsyncCallbackModifier(readAsyncContext, callback.AsyncCallback);
     }
 
-    private static bool IsIntentionalAbort(ReflectionHolder reflection, HttpWebRequest request, Exception exception)
-    {
-        // Both explicit abort and timeout use the same aborted state. A finite HttpWebRequest
-        // timeout yields Timeout, while HttpClient sets Timeout.Infinite and uses Abort for both.
-        // The framework can also wrap a transport failure in RequestCanceled.
-        return IsUnwrappedCancellation(exception) &&
-            reflection.AbortedAccessor?.Invoke(request) == 1 &&
-            request.Timeout != Timeout.Infinite;
-    }
-
     private static bool IsUnwrappedCancellation(Exception? exception)
         => exception is WebException { Status: WebExceptionStatus.RequestCanceled, Response: null, InnerException: null };
 
@@ -520,7 +510,7 @@ internal static class HttpWebRequestActivitySource
         HttpWebRequest request,
         long startTimestamp,
         (string Address, int Port) serverAuthority,
-        (DateTime EndTimeUtc, long EndTimestamp, bool IntentionalAbort, Exception? RawException)? completion = null)
+        (DateTime EndTimeUtc, long EndTimestamp, Exception? RawException)? completion = null)
     {
         HttpStatusCode? httpStatusCode = null;
         string? errorType = null;
@@ -545,9 +535,9 @@ internal static class HttpWebRequestActivitySource
         {
             if (result is Exception ex)
             {
+                errorType = GetErrorType(ex);
                 if (ex is WebException { Response: HttpWebResponse hwr })
                 {
-                    errorType = GetErrorType(ex);
                     response = hwr;
                     httpStatusCode = response.StatusCode;
                     protocolVersion = response.ProtocolVersion;
@@ -564,9 +554,8 @@ internal static class HttpWebRequestActivitySource
                         AddExceptionEvent(ex, activity, completion?.EndTimeUtc);
                     }
                 }
-                else if (!(completion?.IntentionalAbort ?? IsIntentionalAbort(reflection, request, ex)))
+                else
                 {
-                    errorType = GetErrorType(ex);
                     activityStatus = ActivityStatusCode.Error;
 
                     // The terminal path can derive an HTTP status without having the exception

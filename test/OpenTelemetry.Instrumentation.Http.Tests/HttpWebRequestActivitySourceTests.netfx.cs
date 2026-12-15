@@ -717,10 +717,10 @@ public class HttpWebRequestActivitySourceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(null, ActivityStatusCode.Unset)]
-    [InlineData(10000, ActivityStatusCode.Unset)]
-    [InlineData(Timeout.Infinite, ActivityStatusCode.Error)]
-    public async Task TestAbortedUploadDoesNotLeaveCurrentActivityOpen(int? requestTimeout, ActivityStatusCode expectedStatus)
+    [InlineData(null)]
+    [InlineData(10000)]
+    [InlineData(Timeout.Infinite)]
+    public async Task TestAbortedUploadDoesNotLeaveCurrentActivityOpen(int? requestTimeout)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -771,19 +771,10 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             Assert.Equal(1, eventRecords.Records.Count(rec => rec.Key == "Stop"));
 
             var stoppedActivity = Assert.Single(eventRecords.Records, rec => rec.Key == "Stop").Value;
-            Assert.Equal(expectedStatus, stoppedActivity.Status);
-            if (expectedStatus == ActivityStatusCode.Unset)
-            {
-                Assert.Null(stoppedActivity.GetTagValue(SemanticConventions.AttributeErrorType));
-                Assert.Empty(stoppedActivity.Events);
-                Assert.Equal(0, enrichedExceptions);
-            }
-            else
-            {
-                Assert.Equal("request_cancelled", stoppedActivity.GetTagValue(SemanticConventions.AttributeErrorType));
-                Assert.Single(stoppedActivity.Events);
-                Assert.Equal(1, enrichedExceptions);
-            }
+            Assert.Equal(ActivityStatusCode.Error, stoppedActivity.Status);
+            Assert.Equal("request_cancelled", stoppedActivity.GetTagValue(SemanticConventions.AttributeErrorType));
+            Assert.Single(stoppedActivity.Events);
+            Assert.Equal(1, enrichedExceptions);
 
             Assert.True(await WaitForAsync(() =>
             {
@@ -805,14 +796,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
                 attributes[tag.Key] = tag.Value;
             }
 
-            if (expectedStatus == ActivityStatusCode.Unset)
-            {
-                Assert.DoesNotContain(SemanticConventions.AttributeErrorType, attributes.Keys);
-            }
-            else
-            {
-                Assert.Equal("request_cancelled", attributes[SemanticConventions.AttributeErrorType]);
-            }
+            Assert.Equal("request_cancelled", attributes[SemanticConventions.AttributeErrorType]);
         }
         finally
         {
@@ -900,7 +884,7 @@ public class HttpWebRequestActivitySourceTests : IDisposable
                 request,
                 endTimestamp,
                 (request.RequestUri.Host, request.RequestUri.Port),
-                (endTime, endTimestamp, false, exception),
+                (endTime, endTimestamp, exception),
             ]);
 
             var exceptionEvent = Assert.Single(activity.Events);
@@ -1268,18 +1252,18 @@ public class HttpWebRequestActivitySourceTests : IDisposable
     [Theory]
     [InlineData(false, WebExceptionStatus.Timeout)]
     [InlineData(true, WebExceptionStatus.RequestCanceled)]
-    public async Task TestConnectionClearCompletesCallerAbort(bool pipelined, WebExceptionStatus connectionStatus)
+    public async Task TestConnectionClearCompletesAbortedUpload(bool pipelined, WebExceptionStatus connectionStatus)
     {
         const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var connectionType = typeof(ServicePoint).Assembly.GetType("System.Net.Connection", throwOnError: true)!;
         var connection = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(connectionType);
         connectionType.GetField("m_Error", NonPublicInstance)!.SetValue(connection, connectionStatus);
-        connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(
-            connection,
-            new WebException("aborted by caller", WebExceptionStatus.RequestCanceled));
+        var exception = new WebException("request canceled", WebExceptionStatus.RequestCanceled);
+        connectionType.GetField("m_InnerException", NonPublicInstance)!.SetValue(connection, exception);
 
-        var completion = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var meterListener = ListenForDuration((_, duration, _, _) => completion.TrySetResult(duration));
+        var completion = new TaskCompletionSource<(double Duration, Dictionary<string, object?> Tags)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meterListener = ListenForDuration((_, duration, tags, _) =>
+            completion.TrySetResult((duration, tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value))));
         using var eventRecords = new ActivitySourceRecorder();
         Exception? enrichedException = null;
         var originalOptions = HttpWebRequestActivitySource.TracingOptions;
@@ -1316,16 +1300,23 @@ public class HttpWebRequestActivitySourceTests : IDisposable
 
             Assert.Same(completion.Task, await Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
             var activity = Assert.Single(eventRecords.Records, record => record.Key == "Stop").Value;
-            Assert.Equal(ActivityStatusCode.Unset, activity.Status);
-            Assert.Null(activity.GetTagValue(SemanticConventions.AttributeErrorType));
-            Assert.Empty(activity.Events);
-            Assert.Null(enrichedException);
-            Assert.True(await completion.Task >= 0);
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.Equal("request_cancelled", activity.GetTagValue(SemanticConventions.AttributeErrorType));
+            var measurement = await completion.Task;
+            Assert.True(measurement.Duration >= 0);
+            Assert.Equal("request_cancelled", measurement.Tags[SemanticConventions.AttributeErrorType]);
             Assert.EndsWith("/abort", Assert.IsType<string>(activity.GetTagValue(SemanticConventions.AttributeUrlFull)), StringComparison.Ordinal);
 
-            if (otherActivity != null)
+            if (pipelined)
             {
-                Assert.False(otherActivity.IsStopped);
+                Assert.Empty(activity.Events);
+                Assert.Null(enrichedException);
+                Assert.False(otherActivity!.IsStopped);
+            }
+            else
+            {
+                Assert.Single(activity.Events);
+                Assert.Same(exception, enrichedException);
             }
 
             HttpWebRequest CreateRequest(string path, bool aborted)
@@ -1349,10 +1340,15 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         }
     }
 
-    [Fact]
-    public void TestWrappedCancellationRecordsFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TestResponseCancellationRecordsFailure(bool hasTransportFailure)
     {
         using var eventRecords = new ActivitySourceRecorder();
+        var measurements = new List<Dictionary<string, object?>>();
+        using var meterListener = ListenForDuration((_, _, tags, _) =>
+            measurements.Add(tags.ToArray().ToDictionary(tag => tag.Key, tag => tag.Value)));
         var originalOptions = HttpWebRequestActivitySource.TracingOptions;
         Exception? enrichedException = null;
         HttpWebRequestActivitySource.TracingOptions = new HttpClientTraceInstrumentationOptions
@@ -1367,12 +1363,15 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             var request = (HttpWebRequest)WebRequest.Create(new Uri(this.BuildRequestUrl()));
             request.Timeout = 10000;
             var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, null], null)!;
+            var callbackResults = new List<IAsyncResult>();
+            AsyncCallback originalCallback = callbackResults.Add;
+            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, originalCallback], null)!;
             typeof(HttpWebRequest).GetField("_ReadAResult", NonPublicInstance)!.SetValue(request, result);
 
             HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
-            var exception = new WebException("request canceled after a transport failure", new IOException("send failed"), WebExceptionStatus.RequestCanceled, null);
+            var innerException = hasTransportFailure ? new IOException("send failed") : null;
+            var exception = new WebException("request canceled", innerException, WebExceptionStatus.RequestCanceled, null);
             typeof(HttpWebRequest).GetField("m_Aborted", NonPublicInstance)!.SetValue(request, 1);
             var lazyResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
             lazyResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, exception);
@@ -1384,6 +1383,8 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             Assert.Equal("request_cancelled", activity.GetTagValue(SemanticConventions.AttributeErrorType));
             Assert.Single(activity.Events);
             Assert.Same(exception, enrichedException);
+            Assert.Equal("request_cancelled", Assert.Single(measurements)[SemanticConventions.AttributeErrorType]);
+            Assert.Same(result, Assert.Single(callbackResults));
         }
         finally
         {
