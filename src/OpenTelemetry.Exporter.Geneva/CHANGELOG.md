@@ -6,6 +6,9 @@
   attributes using the histogram attributes length.
   ([#6074](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6074))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 * Pool MessagePack log serialization buffers across export calls instead of
   retaining a 65,360-byte buffer for every thread that exports logs.
   ([#6180](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6180))

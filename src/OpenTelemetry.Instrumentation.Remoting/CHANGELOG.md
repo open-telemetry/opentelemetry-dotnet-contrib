@@ -18,6 +18,9 @@
   rejects a nested synchronous call.
   ([#6104](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6104))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 0.1.0-alpha.8
 
 Released 2026-Nov-11

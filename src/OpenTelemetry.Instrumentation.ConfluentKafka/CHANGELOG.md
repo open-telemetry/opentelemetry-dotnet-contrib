@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 0.6.0-alpha.2
 
 Released 2026-Dec-04
