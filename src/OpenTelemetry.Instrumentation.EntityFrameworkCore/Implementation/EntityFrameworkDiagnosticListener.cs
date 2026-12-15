@@ -329,9 +329,9 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private readonly object gate = new();
         private readonly DiagnosticListener source;
         private readonly LinkedList<WeakReference<CommandActivities>> pendingCommands = new();
-        private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
-        private readonly PropertyFetcher<Guid> commandIdFetcher = new("CommandId");
-        private readonly PropertyFetcher<Exception> exceptionFetcher = new("Exception");
+
+        // A shared completion listener can outlive the collectible types of its payloads.
+        private readonly ConditionalWeakTable<Type, CompletionPayloadFetchers> payloadFetchers = new();
 
 #if NET
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = [];
@@ -360,8 +360,13 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             // DiagnosticListener dispatches all written events to subscribed observers.
             if (!this.hasPendingCommands
                 || !IsCompletionEvent(name)
-                || !this.commandFetcher.TryFetch(payload, out var command)
-                || !this.commandIdFetcher.TryFetch(payload, out var commandId))
+                || payload == null)
+            {
+                return;
+            }
+
+            var fetchers = this.GetPayloadFetchers(payload);
+            if (!fetchers.Command.TryFetch(payload, out var command) || !fetchers.CommandId.TryFetch(payload, out var commandId))
             {
                 return;
             }
@@ -518,13 +523,16 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
         }
 
-        private void CompleteActivity(Activity activity, string name, object? payload)
+        private CompletionPayloadFetchers GetPayloadFetchers(object payload) =>
+            this.payloadFetchers.GetValue(payload.GetType(), static _ => new());
+
+        private void CompleteActivity(Activity activity, string name, object payload)
         {
             try
             {
                 if (name == EntityFrameworkCoreCommandError && activity.IsAllDataRequested)
                 {
-                    if (this.exceptionFetcher.TryFetch(payload, out var exception))
+                    if (this.GetPayloadFetchers(payload).Exception.TryFetch(payload, out var exception))
                     {
                         activity.SetStatus(ActivityStatusCode.Error);
                         activity.SetTag(SemanticConventions.AttributeErrorType, exception.GetType().FullName);
@@ -542,6 +550,15 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                     DeferredCommandActivity.Stop(activity);
                 }
             }
+        }
+
+        private sealed class CompletionPayloadFetchers
+        {
+            public PropertyFetcher<DbCommand> Command { get; } = new(nameof(Command));
+
+            public PropertyFetcher<Guid> CommandId { get; } = new(nameof(CommandId));
+
+            public PropertyFetcher<Exception> Exception { get; } = new(nameof(Exception));
         }
     }
 

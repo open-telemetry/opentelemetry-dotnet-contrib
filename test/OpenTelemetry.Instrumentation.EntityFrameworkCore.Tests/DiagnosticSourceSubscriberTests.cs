@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Data.Common;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -46,6 +47,16 @@ public class DiagnosticSourceSubscriberTests
 
         GC.Collect();
         Assert.False(reference.TryGetTarget(out _));
+        GC.KeepAlive(source);
+    }
+
+    [Fact]
+    public void CompletionObserverDoesNotRetainCollectiblePayloadType()
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var reference = CompleteCommandWithCollectiblePayload(source);
+
+        AssertCollected(reference);
         GC.KeepAlive(source);
     }
 
@@ -96,6 +107,43 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CompleteCommandWithCollectiblePayload(DiagnosticListener source)
+    {
+        var context = new AssemblyLoadContext("EFCore completion payload", isCollectible: true);
+        try
+        {
+            using var provider = Sdk.CreateTracerProviderBuilder()
+                .SetSampler(new AlwaysOnSampler())
+                .AddEntityFrameworkCoreInstrumentation()
+                .Build();
+            using var command = new SqliteCommand("select 1");
+            var commandId = Guid.NewGuid();
+            var caller = Activity.Current;
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, new { Command = command, CommandId = commandId });
+            var activity = Activity.Current;
+            Assert.NotNull(activity);
+            Assert.NotSame(caller, activity);
+            provider.Dispose();
+
+            using var assemblyStream = File.OpenRead(typeof(DiagnosticSourceSubscriberTests).Assembly.Location);
+            var assembly = context.LoadFromStream(assemblyStream);
+            var payloadType = assembly.GetType(typeof(CollectibleCompletionPayload).FullName!, throwOnError: true)!;
+            var payload = Activator.CreateInstance(payloadType, command, commandId, new InvalidOperationException());
+            source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandError, payload);
+
+            Assert.True(activity.IsStopped);
+            Assert.Equal(ActivityStatusCode.Error, activity.Status);
+            Assert.Same(caller, Activity.Current);
+        }
+        finally
+        {
+            context.Unload();
+        }
+
+        return new(context, trackResurrection: true);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -347,6 +395,15 @@ public class DiagnosticSourceSubscriberTests
             this.OnSubscribed?.Invoke();
             return subscription;
         }
+    }
+
+    private sealed class CollectibleCompletionPayload(DbCommand command, Guid commandId, Exception exception)
+    {
+        public DbCommand Command { get; } = command;
+
+        public Guid CommandId { get; } = commandId;
+
+        public Exception Exception { get; } = exception;
     }
 
     private sealed class TestListenerHandler(string name) : ListenerHandler(name);
