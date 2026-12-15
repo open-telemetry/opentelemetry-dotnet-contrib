@@ -44,4 +44,12 @@
     <EmbeddedResource Include="*.Dockerfile" LogicalName="%(FileName)%(Extension)" />
     <EmbeddedResource Include="$(RepoRoot)\test\OpenTelemetry.Instrumentation.SqlClient.Tests\sqlserver.Dockerfile" LogicalName="sqlserver.Dockerfile" />
   </ItemGroup>
+
+  <!-- Preserve the original assembly image for unload tests before coverage rewrites the test output. -->
+  <Target Name="EmbedCollectibleInstrumentation" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveReferences">
+    <ItemGroup>
+      <EmbeddedResource Include="@(ReferenceCopyLocalPaths->WithMetadataValue('Filename', 'OpenTelemetry.Instrumentation.EntityFrameworkCore')->WithMetadataValue('Extension', '.dll'))"
+                        LogicalName="CollectibleInstrumentation.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

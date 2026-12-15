@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Microsoft.Data.Sqlite;
@@ -142,12 +143,20 @@ public class DiagnosticSourceSubscriberTests
 
     private static TracerProvider CreateCollectibleProvider(AssemblyLoadContext context)
     {
-        var assembly = context.LoadFromAssemblyPath(typeof(EntityFrameworkDiagnosticListener).Assembly.Location);
+        var assembly = LoadCollectibleInstrumentation(context);
         var extensions = assembly.GetType("OpenTelemetry.Trace.TracerProviderBuilderExtensions", throwOnError: true)!;
         var addInstrumentation = extensions.GetMethod("AddEntityFrameworkCoreInstrumentation", [typeof(TracerProviderBuilder)])!;
         var builder = Sdk.CreateTracerProviderBuilder().SetSampler(new AlwaysOnSampler());
         addInstrumentation.Invoke(null, [builder]);
         return builder.Build();
+    }
+
+    private static Assembly LoadCollectibleInstrumentation(AssemblyLoadContext context)
+    {
+        using var assemblyStream = typeof(DiagnosticSourceSubscriberTests).Assembly
+            .GetManifestResourceStream("CollectibleInstrumentation.dll");
+        Assert.NotNull(assemblyStream);
+        return context.LoadFromStream(assemblyStream);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -173,7 +182,7 @@ public class DiagnosticSourceSubscriberTests
         var unloadedBeforePublicationReturned = false;
         try
         {
-            var assembly = loadContext.LoadFromAssemblyPath(typeof(EntityFrameworkDiagnosticListener).Assembly.Location);
+            var assembly = LoadCollectibleInstrumentation(loadContext);
             var sourceName = EntityFrameworkDiagnosticListener.ActivitySource.Name;
             var unloadWhenPublished = false;
             using var sampler = new ActivityListener
