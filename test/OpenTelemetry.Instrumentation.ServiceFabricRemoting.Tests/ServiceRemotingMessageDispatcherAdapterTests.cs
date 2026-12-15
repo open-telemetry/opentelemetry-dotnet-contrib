@@ -83,6 +83,42 @@ public class ServiceRemotingMessageDispatcherAdapterTests
         Assert.Equal(ActivityKind.Server, activity.Kind);
     }
 
+    [Fact]
+    public async Task HandleRequestResponseAsync_UsesMethodNameOfMaximumLengthAsActivityName()
+    {
+        var exportedActivities = new List<Activity>();
+        using var provider = CreateTracerProvider(exportedActivities, options => { });
+        var innerDispatcher = CreateInnerDispatcher();
+        var dispatcherAdapter = new ServiceRemotingMessageDispatcherAdapter(innerDispatcher);
+        var requestContext = new FabricTransportServiceRemotingRequestContextMock();
+        var methodName = new string('M', ServiceRemotingMessageDispatcherAdapter.MaxMethodNameLength);
+        var requestMessage = CreateRequestMessage(methodName);
+
+        await dispatcherAdapter.HandleRequestResponseAsync(requestContext, requestMessage);
+
+        var activity = Assert.Single(exportedActivities);
+        Assert.Equal(methodName, activity.DisplayName);
+    }
+
+    [Theory]
+    [InlineData(ServiceRemotingMessageDispatcherAdapter.MaxMethodNameLength + 1)]
+    [InlineData(4 * 1024 * 1024)]
+    public async Task HandleRequestResponseAsync_UsesDefaultActivityNameWhenMethodNameIsTooLong(int methodNameLength)
+    {
+        var exportedActivities = new List<Activity>();
+        using var provider = CreateTracerProvider(exportedActivities, options => { });
+        var innerDispatcher = CreateInnerDispatcher();
+        var dispatcherAdapter = new ServiceRemotingMessageDispatcherAdapter(innerDispatcher);
+        var requestContext = new FabricTransportServiceRemotingRequestContextMock();
+        var requestMessage = CreateRequestMessage(new string('M', methodNameLength));
+
+        await dispatcherAdapter.HandleRequestResponseAsync(requestContext, requestMessage);
+
+        var activity = Assert.Single(exportedActivities);
+        Assert.Equal(ServiceFabricRemotingActivitySource.IncomingRequestActivityName, activity.DisplayName);
+        Assert.Equal(ActivityKind.Server, activity.Kind);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

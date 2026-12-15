@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+* **Breaking Change** Exception messages are no longer exported as the span
+  status description, and `exception` events are no longer recorded by default,
+  as they can contain data from the function input. Set the new
+  `AWSLambdaInstrumentationOptions.RecordException` option to `true` to record
+  `exception` events. The exception type is now recorded in the `error.type`
+  attribute.
+  ([#5877](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5877))
+
+* Fixed baggage from one invocation being visible to other invocations that
+  the execution environment processes at the same time (Lambda Managed
+  Instances), and to later invocations. Baggage remains isolated while stopping
+  the span and flushing traces.
+  ([#6183](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6183))
+
+* Baggage from the last record of an `SQSEvent` batch is no longer applied to
+  the whole invocation when `SetParentFromBatch` is enabled and the records of
+  the batch carry different baggage. Baggage from an `SNSEvent` is only applied
+  when it holds a single record.
+  ([#6182](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6182))
+
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+  ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
 ## 1.21.0
 
 Released 2026-Nov-11

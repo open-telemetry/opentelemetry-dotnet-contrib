@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using Confluent.Kafka;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.ConfluentKafka.Tests;
@@ -254,6 +255,143 @@ public class InstrumentedProducerTests
         }
 
         Assert.Contains(activities, a => a.DisplayName == "send sync-topic");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_TopicNameAtMaximumLength_RecordsTopic()
+    {
+        var topic = new string('a', ConfluentKafkaCommon.MaxTopicNameLength);
+        var activities = new List<Activity>();
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build())
+        {
+            var fakeProducer = new FakeProducer<string, string>();
+            var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+            {
+                Traces = true,
+                Metrics = false,
+            };
+            var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+            await instrumentedProducer.ProduceAsync(
+                topic,
+                new Message<string, string> { Value = "hello" },
+                TestContext.Current.CancellationToken);
+
+            tracerProvider.ForceFlush();
+        }
+
+        var activity = activities.Single(a => a.DisplayName == "send " + topic);
+        Assert.Equal(topic, activity.GetTagValue(SemanticConventions.AttributeMessagingDestinationName));
+    }
+
+    [Fact]
+    public async Task Produce_TopicNameTooLong_OmitsTopicFromActivity()
+    {
+        const string messageKey = "too-long-topic-activity";
+        var topic = new string('a', ConfluentKafkaCommon.MaxTopicNameLength + 1);
+        var topicPartition = new TopicPartition(topic, new Partition(3));
+        var activities = new List<Activity>();
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build())
+        {
+            var fakeProducer = new FakeProducer<string, string>();
+            var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+            {
+                Traces = true,
+                Metrics = false,
+            };
+            var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+            await instrumentedProducer.ProduceAsync(topic, new Message<string, string> { Key = messageKey, Value = "hello" }, TestContext.Current.CancellationToken);
+            await instrumentedProducer.ProduceAsync(topicPartition, new Message<string, string> { Key = messageKey, Value = "hello" }, TestContext.Current.CancellationToken);
+            instrumentedProducer.Produce(topic, new Message<string, string> { Key = messageKey, Value = "hello" });
+            instrumentedProducer.Produce(topicPartition, new Message<string, string> { Key = messageKey, Value = "hello" });
+
+            tracerProvider.ForceFlush();
+        }
+
+        var produced = activities.Where(a => messageKey.Equals(a.GetTagValue(SemanticConventions.AttributeKafkaMessageKey))).ToList();
+
+        Assert.Equal(4, produced.Count);
+        Assert.All(produced, activity =>
+        {
+            Assert.Equal("send", activity.DisplayName);
+            Assert.Equal("send", activity.GetTagValue(SemanticConventions.AttributeMessagingOperationName));
+            Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeMessagingDestinationName);
+        });
+    }
+
+    [Fact]
+    public async Task Produce_TopicNameTooLong_OmitsTopicFromMetrics()
+    {
+        const string partitionId = "424242";
+        var topic = new string('a', ConfluentKafkaCommon.MaxTopicNameLength + 1);
+        var topicPartition = new TopicPartition(topic, new Partition(424242));
+        var metrics = new List<Metric>();
+
+        using (var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddMeter(ConfluentKafkaCommon.Meter.Name)
+            .AddInMemoryExporter(metrics)
+            .Build())
+        {
+            var fakeProducer = new FakeProducer<string, string>();
+            var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+            {
+                Traces = false,
+                Metrics = true,
+            };
+            var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+
+            await instrumentedProducer.ProduceAsync(topic, new Message<string, string> { Value = "hello" }, TestContext.Current.CancellationToken);
+            await instrumentedProducer.ProduceAsync(topicPartition, new Message<string, string> { Value = "hello" }, TestContext.Current.CancellationToken);
+            instrumentedProducer.Produce(topic, new Message<string, string> { Value = "hello" });
+            instrumentedProducer.Produce(topicPartition, new Message<string, string> { Value = "hello" });
+
+            meterProvider.EnsureMetricsAreFlushed();
+        }
+
+        var partitionPoints = 0;
+
+        foreach (var metric in metrics)
+        {
+            foreach (ref readonly var metricPoint in metric.GetMetricPoints())
+            {
+                string? destinationName = null;
+                var hasDestinationName = false;
+                var isPartitionPoint = false;
+
+                foreach (var tag in metricPoint.Tags)
+                {
+                    if (tag.Key == SemanticConventions.AttributeMessagingDestinationName)
+                    {
+                        hasDestinationName = true;
+                        destinationName = tag.Value?.ToString();
+                    }
+                    else if (tag.Key == SemanticConventions.AttributeMessagingDestinationPartitionId)
+                    {
+                        isPartitionPoint = partitionId.Equals(tag.Value);
+                    }
+                }
+
+                Assert.NotEqual(topic, destinationName);
+
+                if (isPartitionPoint)
+                {
+                    Assert.False(hasDestinationName);
+                    partitionPoints++;
+                }
+            }
+        }
+
+        // One point for each of the sent messages counter and the operation duration histogram.
+        Assert.True(partitionPoints >= 2, "Expected the metrics of the rejected topic to be recorded without the topic name.");
     }
 
     private sealed class FakeProducer<TKey, TValue> : IProducer<TKey, TValue>

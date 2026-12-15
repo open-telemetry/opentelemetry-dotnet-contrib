@@ -23,7 +23,7 @@ workflows:
         - 'aurornz/paths-filter@v5.1.0'
     '.github/workflows/codeql-analysis-steps.yml':
         - 'actions/checkout@v7.0.1'
-        - 'github/codeql-action@v4.39.5'
+        - 'github/codeql-action@v4.39.6'
     '.github/workflows/codeql-analysis.yml': []
     '.github/workflows/core-version-update.yml':
         - 'actions/checkout@v7.0.1'
@@ -69,7 +69,7 @@ workflows:
         - 'martincostello/lint-actions-powershell@v1.0.2'
     '.github/workflows/sanitycheck.yml':
         - 'actions/checkout@v7.0.1'
-        - 'crate-ci/typos@v1.52.2'
+        - 'crate-ci/typos@v1.53.0'
     '.github/workflows/stale.yml':
         - 'actions/stale@v11.0.0'
     '.github/workflows/sync-sql-tests.yml':
@@ -152,9 +152,9 @@ dependencies:
         repo_id: 200299178
         uses:
             - 'actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd'
-    'crate-ci/typos@v1.52.2':
-        ref: 'v1.52.2'
-        commit: 'sha1-276087d9a4f06398b3e04825487805e2d7375888'
+    'crate-ci/typos@v1.53.0':
+        ref: 'v1.53.0'
+        commit: 'sha1-530a344fe896d73d3051f14d9985d10463c95fba'
         owner_id: 36412122
         repo_id: 181782286
     'davidanson/markdownlint-cli2-action@v25.1.0':
@@ -167,9 +167,9 @@ dependencies:
         commit: 'sha1-7ff2b343629407c4dbe1c28ae66f55f723543d2b'
         owner_id: 1612643
         repo_id: 392763554
-    'github/codeql-action@v4.39.5':
-        ref: 'v4.39.5'
-        commit: 'sha1-915412ff23e8b7659517e607487dbeae018f2934'
+    'github/codeql-action@v4.39.6':
+        ref: 'v4.39.6'
+        commit: 'sha1-819595899d1cfe1cc8699600736abce75d59edb3'
         owner_id: 9919
         repo_id: 259445878
     'martincostello/lint-actions-powershell@v1.0.2':

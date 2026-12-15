@@ -12,19 +12,25 @@ namespace OpenTelemetry.Instrumentation.GrpcCore.Tests;
 internal sealed class TestServerCallContext : ServerCallContext
 {
     private readonly Metadata requestHeaders;
+    private readonly string? method;
+    private readonly string host;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TestServerCallContext"/> class.
     /// </summary>
     /// <param name="requestHeaders">The request headers.</param>
-    public TestServerCallContext(Metadata requestHeaders)
+    /// <param name="method">The method name.</param>
+    /// <param name="host">The host the client used to reach the server.</param>
+    public TestServerCallContext(Metadata requestHeaders, string? method = "/OpenTelemetry.Instrumentation.GrpcCore.Tests.Foobar/" + FoobarService.UnaryMethod, string host = "localhost")
     {
         this.requestHeaders = requestHeaders;
+        this.method = method;
+        this.host = host;
     }
 
-    protected override string MethodCore => "/OpenTelemetry.Instrumentation.GrpcCore.Tests.Foobar/" + FoobarService.UnaryMethod;
+    protected override string MethodCore => this.method!;
 
-    protected override string HostCore => "localhost";
+    protected override string HostCore => this.host;
 
     protected override string PeerCore => "ipv4:127.0.0.1:12345";
 
