@@ -317,7 +317,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, resourceAttributes);
 
                 Console.WriteLine(activity.OperationName);
@@ -477,7 +477,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, resourceAttributes);
             };
             ActivitySource.AddActivityListener(listener);
@@ -543,10 +543,7 @@ public class GenevaTraceExporterTests : IDisposable
             }
 
             var exportedData = (exporter.Exporter as MsgPackTraceExporter).Buffer.Value;
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exportedData,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exportedData);
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
@@ -612,10 +609,7 @@ public class GenevaTraceExporterTests : IDisposable
 
             var exportedData = (exporter.Exporter as MsgPackTraceExporter).Buffer.Value;
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                exportedData,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exportedData);
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
@@ -683,7 +677,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 var signal = (fluentdData as object[])[0] as string;
                 var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
                 var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;
@@ -766,7 +760,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, resourceAttributes);
             };
             ActivitySource.AddActivityListener(listener);
@@ -848,7 +842,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, resourceAttributes);
             };
             ActivitySource.AddActivityListener(listener);
@@ -934,7 +928,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, resourceAttributes);
             };
             ActivitySource.AddActivityListener(listener);
@@ -1001,7 +995,7 @@ public class GenevaTraceExporterTests : IDisposable
             listener.ActivityStopped = (activity) =>
             {
                 _ = exporter.SerializeActivity(activity);
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(m_buffer.Value);
                 this.CheckSpanForActivity(exporterOptions, fluentdData, activity, exporter.DedicatedFields, []);
                 invocationCount++;
             };

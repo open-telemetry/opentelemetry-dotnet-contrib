@@ -13,6 +13,9 @@
   `rpc.method_original` has the method name.
   ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 * **Breaking Change**: Fixed `server.address` and `server.port` for resolver
   targets. A `dns:` target now gives the target host and port. A target with no
   host, such as `static:///backend`, gives neither.

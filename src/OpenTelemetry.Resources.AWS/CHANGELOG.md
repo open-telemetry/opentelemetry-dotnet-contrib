@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+  ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
+* `AWSECSDetector` also reads the Amazon ECS on Fargate container id
+  (`<task id>-<number>`) from the cgroup file.
+  ([#6202](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6202))
+
+* Fall back to the ECS metadata v4 `DockerId` when the AWS ECS resource
+  detector cannot obtain `container.id` from the cgroup file.
+  ([#6141](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6141))
+
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 1.21.0
 
 Released 2026-Nov-11

@@ -81,12 +81,14 @@ public class AWSECSDetectorTests
         await using var metadataEndpoint = new MockEcsMetadataEndpoint(
             "ecs_metadata/metadatav4-response-container-ec2.json",
             "ecs_metadata/metadatav4-response-task-ec2.json");
+        using var cgroupFile = new TempFile("0::/");
 
         using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
         {
             var ecsResourceDetector = new AWSECSDetector(
                 new OpenTelemetry.AWS.AWSSemanticConventions(
-                    semanticConventionVersion));
+                    semanticConventionVersion),
+                cgroupFile.FilePath);
 
             var resource = ecsResourceDetector.Detect();
 
@@ -114,10 +116,9 @@ public class AWSECSDetectorTests
             Assert.NotStrictEqual(resourceAttributes[ExpectedSemanticConventions.AttributeLogStreamArns], new string[] { "arn:aws:logs:us-west-2:111122223333:log-group:/ecs/metadata:log-stream:ecs/curl/8f03e41243824aea923aca126495f665" });
 #pragma warning restore CA1861 // Avoid constant arrays as arguments
 
-            if (OperatingSystem.IsWindows())
-            {
-                Assert.Equal(resourceAttributes[ExpectedSemanticConventions.AttributeContainerId], "ea32192c8553fbff06c9340478a2ff089b2bb5646fb718b4ee206641c9086d66");
-            }
+            Assert.Equal(
+                "ea32192c8553fbff06c9340478a2ff089b2bb5646fb718b4ee206641c9086d66",
+                resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
         }
     }
 
@@ -131,12 +132,14 @@ public class AWSECSDetectorTests
         await using var metadataEndpoint = new MockEcsMetadataEndpoint(
             "ecs_metadata/metadatav4-response-container-fargate.json",
             "ecs_metadata/metadatav4-response-task-fargate.json");
+        using var cgroupFile = new TempFile("0::/");
 
         using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
         {
             var ecsResourceDetector = new AWSECSDetector(
                 new OpenTelemetry.AWS.AWSSemanticConventions(
-                    semanticConventionVersion));
+                    semanticConventionVersion),
+                cgroupFile.FilePath);
 
             var resource = ecsResourceDetector.Detect();
 
@@ -164,10 +167,9 @@ public class AWSECSDetectorTests
             Assert.NotStrictEqual(resourceAttributes[ExpectedSemanticConventions.AttributeLogStreamArns], new string[] { "arn:aws:logs:us-west-2:111122223333:log-group:/ecs/containerlogs:log-stream:ecs/curl/cd189a933e5849daa93386466019ab50" });
 #pragma warning restore CA1861 // Avoid constant arrays as arguments
 
-            if (OperatingSystem.IsWindows())
-            {
-                Assert.Equal(resourceAttributes[ExpectedSemanticConventions.AttributeContainerId], "cd189a933e5849daa93386466019ab50-2495160603");
-            }
+            Assert.Equal(
+                "cd189a933e5849daa93386466019ab50-2495160603",
+                resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
         }
     }
 
@@ -196,6 +198,76 @@ public class AWSECSDetectorTests
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeCloudResourceId, resourceAttributes.Keys);
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeEcsClusterArn, resourceAttributes.Keys);
             Assert.DoesNotContain(ExpectedSemanticConventions.AttributeEcsContainerArn, resourceAttributes.Keys);
+        }
+    }
+
+    [Fact]
+    public async Task TestEcsMetadataV4ContainerIdFromCgroupTakesPrecedence()
+    {
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-fargate.json",
+            "ecs_metadata/metadatav4-response-task-fargate.json");
+
+        using var cgroupFile = new TempFile("13:name=systemd:/docker/a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856");
+
+        using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resource = ecsResourceDetector.Detect();
+
+            var resourceAttributes = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.Equal("a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856", resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
+        }
+    }
+
+    [Fact]
+    public async Task TestEcsMetadataV4ContainerIdFallbackWithInvalidTaskResponse()
+    {
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-fargate.json",
+            "ecs_metadata/metadatav4-response-task-fargate.json");
+        metadataEndpoint.SetTaskJson("{");
+        using var cgroupFile = new TempFile("0::/");
+
+        using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resourceAttributes = ecsResourceDetector.Detect().Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.Equal(
+                "cd189a933e5849daa93386466019ab50-2495160603",
+                resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
+            Assert.DoesNotContain(ExpectedSemanticConventions.AttributeEcsTaskArn, resourceAttributes.Keys);
+        }
+    }
+
+    [Fact]
+    public async Task TestEcsMetadataV4IgnoresNonStringDockerId()
+    {
+        const string ContainerArn = "arn:aws:ecs:us-west-2:111122223333:container/05966557-f16c-49cb-9352-24b3a0dcd0e1";
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-fargate.json",
+            "ecs_metadata/metadatav4-response-task-fargate.json");
+        metadataEndpoint.SetContainerJson($$"""{"DockerId":123,"ContainerARN":"{{ContainerArn}}"}""");
+        using var cgroupFile = new TempFile("0::/");
+
+        using (EnvironmentVariableScope.Create(AWSECSMetadataURLV4Key, metadataEndpoint.Address.ToString()))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resourceAttributes = ecsResourceDetector.Detect().Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.DoesNotContain(ExpectedSemanticConventions.AttributeContainerId, resourceAttributes.Keys);
+            Assert.Equal(ContainerArn, resourceAttributes[ExpectedSemanticConventions.AttributeEcsContainerArn]);
         }
     }
 
@@ -310,6 +382,19 @@ public class AWSECSDetectorTests
         public const string AttributeLogGroupNames = "aws.log.group.names";
         public const string AttributeLogStreamArns = "aws.log.stream.arns";
         public const string AttributeLogStreamNames = "aws.log.stream.names";
+    }
+
+    private sealed class TempFile : IDisposable
+    {
+        public TempFile(string contents)
+        {
+            this.FilePath = Path.GetTempFileName();
+            File.WriteAllText(this.FilePath, contents);
+        }
+
+        public string FilePath { get; }
+
+        public void Dispose() => File.Delete(this.FilePath);
     }
 }
 #endif

@@ -5,6 +5,9 @@
 * Non-finite floating-point attribute values are serialized as JSON `null`.
   ([#6146](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6146))
 
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 1.21.0
 
 Released 2026-Nov-11

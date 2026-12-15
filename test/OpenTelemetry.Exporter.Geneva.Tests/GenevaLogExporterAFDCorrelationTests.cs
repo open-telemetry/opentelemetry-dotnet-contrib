@@ -67,7 +67,7 @@ public class GenevaLogExporterAFDCorrelationTests
             var foundWithoutCorrelationIds = 0;
             (exporter.Exporter as MsgPackLogExporter).DataTransportListener = (data) =>
             {
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
                 var signal = (fluentdData as object[])[0] as string;
                 var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
                 var mapping = (TimeStampAndMappings as object[])[1] as Dictionary<object, object>;
@@ -222,10 +222,7 @@ public class GenevaLogExporterAFDCorrelationTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];
@@ -314,10 +311,7 @@ public class GenevaLogExporterAFDCorrelationTests
 
             var data = Assert.Single(exportedData);
 
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(
-                data,
-                MessagePack.Resolvers.ContractlessStandardResolver.Options,
-                TestContext.Current.CancellationToken);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(data.AsSpan());
 
             var signal = (fluentdData as object[])[0] as string;
             var TimeStampAndMappings = ((fluentdData as object[])[1] as object[])[0];

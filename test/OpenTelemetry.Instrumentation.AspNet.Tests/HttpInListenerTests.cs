@@ -9,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.AspNet.Implementation;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
 
@@ -25,6 +26,56 @@ public class HttpInListenerTests
     }
 
     [Theory]
+    [InlineData(200, ActivityStatusCode.Unset, null)]
+    [InlineData(404, ActivityStatusCode.Unset, null)]
+    [InlineData(503, ActivityStatusCode.Error, "503")]
+    [InlineData(503, ActivityStatusCode.Ok, null)]
+    [InlineData(503, ActivityStatusCode.Ok, null, true)]
+    public void AspNetSpanUsesResponseStatusAsErrorTypeForServerFailures(
+        int statusCode,
+        ActivityStatusCode expectedStatus,
+        string? expectedErrorType,
+        bool overrideStatusOnResponse = false)
+    {
+        HttpContext.Current = RouteTestHelper.BuildHttpContext("http://localhost/", 0, null, "GET");
+        HttpContext.Current.Response.StatusCode = statusCode;
+
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddAspNetInstrumentation(options =>
+            {
+                if (expectedStatus == ActivityStatusCode.Ok)
+                {
+                    if (overrideStatusOnResponse)
+                    {
+                        options.EnrichWithHttpResponse = (activity, _) => activity.SetStatus(ActivityStatusCode.Ok);
+                    }
+                    else
+                    {
+                        options.EnrichWithHttpRequest = (activity, _) => activity.SetStatus(ActivityStatusCode.Ok);
+                    }
+                }
+            })
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var context = new HttpContextWrapper(HttpContext.Current);
+        var activity = ActivityHelper.StartAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            context,
+            TelemetryHttpModule.Options.OnRequestStartedCallback);
+        ActivityHelper.StopAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            activity,
+            context,
+            TelemetryHttpModule.Options.OnRequestStoppedCallback);
+
+        var span = Assert.Single(exportedItems);
+        Assert.Equal(expectedStatus, span.Status);
+        Assert.Equal(expectedErrorType, span.GetTagValue("error.type"));
+    }
+
+    [Theory]
     [InlineData("http://localhost/", "http", "/", null, null, "localhost", 80, "GET", "GET", null, 0, null, "GET", "GET")]
     [InlineData("http://localhost/?foo=bar&baz=test", "http", "/", "foo=bar&baz=test", QueryRedactionDisableBehavior.DisableViaEnvVar, "localhost", 80, "POST", "POST", null, 0, null, "POST", "POST", true)]
     [InlineData("http://localhost/?foo=bar&baz=test", "http", "/", "foo=bar&baz=test", QueryRedactionDisableBehavior.DisableViaIConfiguration, "localhost", 80, "POST", "POST", null, 0, null, "POST", "POST", true)]
@@ -36,12 +87,12 @@ public class HttpInListenerTests
     [InlineData("https://localhost:80/Home/Index.htm?q1=v1&q2=v2#FragmentName", "https", "/Home/Index.htm", "q1=v1&q2=v2", QueryRedactionDisableBehavior.DisableViaEnvVar, "localhost", 80, "GET", "GET", null, 0, null, "GET", "GET")] // Test complex URL
     [InlineData("https://localhost:80/Home/Index.htm?q1=v1&q2=v2#FragmentName", "https", "/Home/Index.htm", "q1=Redacted&q2=Redacted", null, "localhost", 80, "GET", "GET", null, 0, null, "GET", "GET")] // Test complex URL
     [InlineData("https://user:password@localhost:80/Home/Index.htm?q1=v1&q2=v2#FragmentName", "https", "/Home/Index.htm", "q1=v1&q2=v2", QueryRedactionDisableBehavior.DisableViaIConfiguration, "localhost", 80, "GET", "GET", null, 0, null, "GET", "GET")] // Test complex URL sanitization
-    [InlineData("http://localhost:80/", "http", "/", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET Home/Index")]
-    [InlineData("http://localhost:80/Home", "http", "/Home", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET Home/Index")]
-    [InlineData("http://localhost:80/Weather/Today/10", "http", "/Weather/Today/10", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET Weather/Today/{id}")]
+    [InlineData("http://localhost:80/", "http", "/", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET {controller}/{action}")]
+    [InlineData("http://localhost:80/Home", "http", "/Home", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET {controller}/{action}")]
+    [InlineData("http://localhost:80/Weather/Today/10", "http", "/Weather/Today/10", null, null, "localhost", 80, "GET", "GET", null, 1, "{controller}/{action}/{id}", "GET", "GET {controller}/{action}/{id}")]
     [InlineData("https://localhost:443/about_attr_route/10", "https", "/about_attr_route/10", null, null, "localhost", 443, "HEAD", "HEAD", null, 2, "about_attr_route/{customerId}", "HEAD", "HEAD about_attr_route/{customerId}")]
-    [InlineData("http://localhost:1880/api/WeatherForecast", "http", "/api/WeatherForecast", null, null, "localhost", 1880, "GET", "GET", null, 3, "api/{controller}/{id}", "GET", "GET api/WeatherForecast")]
-    [InlineData("http://localhost:1880/api/WeatherForecast/Details", "http", "/api/WeatherForecast/Details", null, null, "localhost", 1880, "GET", "GET", null, 3, "api/{controller}/{actionName}", "GET", "GET api/WeatherForecast/{actionName}")]
+    [InlineData("http://localhost:1880/api/WeatherForecast", "http", "/api/WeatherForecast", null, null, "localhost", 1880, "GET", "GET", null, 3, "api/{controller}/{id}", "GET", "GET api/{controller}")]
+    [InlineData("http://localhost:1880/api/WeatherForecast/Details", "http", "/api/WeatherForecast/Details", null, null, "localhost", 1880, "GET", "GET", null, 3, "api/{controller}/{actionName}", "GET", "GET api/{controller}/{actionName}")]
     [InlineData("https://localhost:1843/subroute/10", "https", "/subroute/10", null, null, "localhost", 1843, "GET", "GET", null, 4, "subroute/{customerId}", "GET", "GET subroute/{customerId}")]
     [InlineData("https://localhost:1843/subroute/10", "https", "/subroute/10", null, null, "localhost", 1843, "GET", "GET", null, 5, "subroute/{customerId}", "GET", "GET subroute/{customerId}")]
     [InlineData("http://localhost/api/value", "http", "/api/value", null, null, "localhost", 80, "GET", "GET", null, 0, null, "GET", "GET", false, "/api/value")] // Request will be filtered
@@ -291,6 +342,38 @@ public class HttpInListenerTests
 
         Assert.True(isFilterCalled);
         Assert.True(isPropagatorCalled);
+    }
+
+    [Theory]
+    [InlineData(SamplingDecision.Drop, true, false, false)]
+    [InlineData(SamplingDecision.RecordAndSample, false, false, false)]
+    [InlineData(SamplingDecision.RecordOnly, true, false, true)]
+    [InlineData(SamplingDecision.RecordAndSample, true, false, true)]
+    [InlineData(SamplingDecision.Drop, true, true, true)]
+    [InlineData(SamplingDecision.RecordAndSample, false, true, true)]
+    public void CapturesRoutesOnlyWhenTracingOrMetricsNeedThem(SamplingDecision decision, bool passesFilter, bool metricsEnabled, bool expected)
+    {
+        var context = new HttpContextWrapper(RouteTestHelper.BuildHttpContext(
+            "http://localhost/Orders/Details/42", 1, "{controller}/{action}/{id}", "GET"));
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new TestSampler(decision))
+            .AddAspNetInstrumentation(options => options.Filter = _ => passesFilter)
+            .Build();
+        using var meterProvider = metricsEnabled
+            ? Sdk.CreateMeterProviderBuilder().AddAspNetInstrumentation().Build()
+            : null;
+
+        var activity = ActivityHelper.StartAspNetActivity(
+            Propagators.DefaultTextMapPropagator, context, TelemetryHttpModule.Options.OnRequestStartedCallback);
+        try
+        {
+            Assert.Equal(expected, VerifiedRouteCapture.IsEnabled(context));
+        }
+        finally
+        {
+            ActivityHelper.StopAspNetActivity(
+                Propagators.DefaultTextMapPropagator, activity, context, TelemetryHttpModule.Options.OnRequestStoppedCallback);
+        }
     }
 
     private class TestSampler(SamplingDecision samplingDecision) : Sampler

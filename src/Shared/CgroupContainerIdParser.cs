@@ -11,6 +11,12 @@ internal static class CgroupContainerIdParser
     // The length of a full container id, as used by container runtimes such as Docker, containerd, CRI-O and Podman in cgroup paths.
     private const int ContainerIdLength = 64;
 
+    // ECS on Fargate does not run Docker. The cgroup path is /ecs/<task id>/<task id>-<number>, and the last section is
+    // the container id that the ECS metadata endpoint reports as "DockerId": 32 hexadecimal characters (the task id),
+    // a dash and a number.
+    private const string EcsPathMarker = "/ecs/";
+    private const int EcsTaskIdLength = 32;
+
     /// <summary>
     /// Gets the container id from a line of a cgroup v1 file, such as <c>14:name=systemd:/docker/&lt;id&gt;</c>.
     /// </summary>
@@ -57,7 +63,39 @@ internal static class CgroupContainerIdParser
 
         // Only accept full-length container ids so that the names of cgroups that do not belong to
         // a container, such as systemd units (e.g. session-2.scope), are not mistaken for one.
-        return containerId.Length == ContainerIdLength && IsHexString(containerId) ? containerId : null;
+        if (containerId.Length == ContainerIdLength && IsHexString(containerId))
+        {
+            return containerId;
+        }
+
+        // Otherwise, only a container id of an ECS Fargate task can be left.
+        return IsEcsFargateContainerId(lastSection) && ContainsOrdinal(line, EcsPathMarker) ? lastSection : null;
+    }
+
+    private static bool ContainsOrdinal(string value, string text)
+#if NET
+        => value.Contains(text, StringComparison.Ordinal);
+#else
+        => value.IndexOf(text, StringComparison.Ordinal) >= 0;
+#endif
+
+    private static bool IsEcsFargateContainerId(string value)
+    {
+        // <32 hexadecimal characters>-<one or more digits>
+        if (value.Length <= EcsTaskIdLength + 1 || value[EcsTaskIdLength] != '-' || !IsHexString(value.Substring(0, EcsTaskIdLength)))
+        {
+            return false;
+        }
+
+        for (var i = EcsTaskIdLength + 1; i < value.Length; i++)
+        {
+            if (!char.IsAsciiDigit(value[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsHexString(string value)
