@@ -22,6 +22,8 @@ public class DiagnosticSourceSubscriberTests
     {
         AfterCompletion,
         DuringSubscription,
+        DuringSubscriptionOnUnrelatedThread,
+        DuringFailingSubscriptionOnUnrelatedThread,
         DuringSourcePublication,
     }
 
@@ -138,13 +140,36 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
+    [InlineData(false, CurrentInstrumentationResource)]
+    [InlineData(true, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(false, NetStandardInstrumentationResource)]
+    [InlineData(true, NetStandardInstrumentationResource)]
+#endif
+    public void CollectibleUnloadDiscardsCommandsWithoutTerminalEvents(bool startChild, string instrumentationResource)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var (reference, outer, inner, child) = UnloadBeforeCommandCompletion(source, startChild, instrumentationResource);
+
+        AssertCollected(reference);
+        GC.KeepAlive(source);
+        GC.KeepAlive(outer);
+        GC.KeepAlive(inner);
+        GC.KeepAlive(child);
+    }
+
+    [Theory]
     [InlineData(UnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscription, CurrentInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSubscriptionOnUnrelatedThread, CurrentInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread, CurrentInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSourcePublication, CurrentInstrumentationResource)]
 #if NET11_0_OR_GREATER
     // The .NET Standard asset uses the Microsoft.Extensions 11 dependencies.
     [InlineData(UnloadTiming.AfterCompletion, NetStandardInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSubscription, NetStandardInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSubscriptionOnUnrelatedThread, NetStandardInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread, NetStandardInstrumentationResource)]
     [InlineData(UnloadTiming.DuringSourcePublication, NetStandardInstrumentationResource)]
 #endif
     public void ReleasesCompletionSubscriptionOnCollectibleContextUnload(UnloadTiming timing, string instrumentationResource)
@@ -184,6 +209,60 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Context, Activity Outer, Activity Inner, Activity? Child) UnloadBeforeCommandCompletion(
+        DiagnosticListener source,
+        bool startChild,
+        string instrumentationResource)
+    {
+        var context = new AssemblyLoadContext("EFCore unfinished commands", isCollectible: true);
+        using var provider = CreateCollectibleProvider(context, instrumentationResource);
+        using var caller = new Activity("caller").Start();
+        using var outerCommand = new SqliteCommand("select 1");
+        var outerPayload = new { Command = outerCommand, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, outerPayload);
+        using var outer = Activity.Current;
+        Assert.NotNull(outer);
+        Assert.Same(caller, outer.Parent);
+
+        using var innerCommand = new SqliteCommand("select 2");
+        var innerPayload = new { Command = innerCommand, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, innerPayload);
+        using var inner = Activity.Current;
+        Assert.NotNull(inner);
+        Assert.Same(outer, inner.Parent);
+        using var child = startChild ? new Activity("interceptor child").Start() : null;
+
+        provider.Dispose();
+        try
+        {
+            Assert.True(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        }
+        finally
+        {
+            context.Unload();
+        }
+
+        if (child != null)
+        {
+            Assert.Same(child, Activity.Current);
+            Assert.False(inner.IsStopped);
+            Assert.False(outer.IsStopped);
+            child.Stop();
+        }
+
+        Assert.True(inner.IsStopped);
+        Assert.True(outer.IsStopped);
+        Assert.Same(caller, Activity.Current);
+        Assert.False(inner.Recorded);
+        Assert.False(outer.Recorded);
+        Assert.False(source.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, innerPayload);
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, outerPayload);
+        Assert.Same(caller, Activity.Current);
+        return (new(context, trackResurrection: true), outer, inner, child);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -502,21 +581,7 @@ public class DiagnosticSourceSubscriberTests
                     if (unloadWhenPublished)
                     {
                         unloadWhenPublished = false;
-                        unloadWorker = new Thread(() =>
-                        {
-                            try
-                            {
-                                UnloadOnce();
-                            }
-                            catch (Exception ex)
-                            {
-                                unloadFailure = ex;
-                            }
-                        })
-                        {
-                            IsBackground = true,
-                        };
-                        unloadWorker.Start();
+                        unloadWorker = StartUnloadWorker();
                         unloadedBeforePublicationReturned = unloadWorker.Join(TimeSpan.FromSeconds(5));
                     }
 
@@ -533,6 +598,23 @@ public class DiagnosticSourceSubscriberTests
             if (timing == UnloadTiming.DuringSubscription)
             {
                 source.OnSubscribed = UnloadOnce;
+            }
+            else if (timing is UnloadTiming.DuringSubscriptionOnUnrelatedThread or UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread)
+            {
+                source.OnSubscribed = () =>
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        unloadWorker = StartUnloadWorker();
+                    }
+
+                    Assert.True(unloadWorker.Join(TimeSpan.FromSeconds(5)));
+                    Assert.Null(unloadFailure);
+                    if (timing == UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread)
+                    {
+                        throw new InvalidOperationException("Completion subscription failed.");
+                    }
+                };
             }
 
             var listener = assembly.GetType(typeof(EntityFrameworkDiagnosticListener).FullName!, throwOnError: true)!;
@@ -552,9 +634,20 @@ public class DiagnosticSourceSubscriberTests
                 var payload = new { Command = command, CommandId = Guid.NewGuid() };
                 var onEventWritten = listener.GetMethod(nameof(EntityFrameworkDiagnosticListener.OnEventWritten))!;
                 var caller = Activity.Current;
-                onEventWritten.Invoke(instance, [EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload]);
+                if (timing == UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread)
+                {
+                    var error = Assert.Throws<TargetInvocationException>(() =>
+                        onEventWritten.Invoke(instance, [EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload]));
+                    Assert.IsType<InvalidOperationException>(error.InnerException);
+                }
+                else
+                {
+                    onEventWritten.Invoke(instance, [EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, payload]);
+                }
 
-                if (timing == UnloadTiming.DuringSubscription)
+                if (timing is UnloadTiming.DuringSubscription
+                    or UnloadTiming.DuringSubscriptionOnUnrelatedThread
+                    or UnloadTiming.DuringFailingSubscriptionOnUnrelatedThread)
                 {
                     Assert.True(unloaded);
                     Assert.Same(caller, Activity.Current);
@@ -577,6 +670,26 @@ public class DiagnosticSourceSubscriberTests
         }
 
         return new(loadContext);
+
+        Thread StartUnloadWorker()
+        {
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    UnloadOnce();
+                }
+                catch (Exception ex)
+                {
+                    unloadFailure = ex;
+                }
+            })
+            {
+                IsBackground = true,
+            };
+            worker.Start();
+            return worker;
+        }
 
         void UnloadOnce()
         {
@@ -627,8 +740,16 @@ public class DiagnosticSourceSubscriberTests
             Func<string, object?, object?, bool>? isEnabled)
         {
             var subscription = base.Subscribe(observer, isEnabled);
-            this.OnSubscribed?.Invoke();
-            return subscription;
+            try
+            {
+                this.OnSubscribed?.Invoke();
+                return subscription;
+            }
+            catch
+            {
+                subscription.Dispose();
+                throw;
+            }
         }
     }
 

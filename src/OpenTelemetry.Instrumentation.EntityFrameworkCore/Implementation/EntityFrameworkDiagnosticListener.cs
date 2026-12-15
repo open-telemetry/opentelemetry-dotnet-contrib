@@ -63,13 +63,20 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         || ReferenceEquals(source, ActivitySourceNew)
         || ReferenceEquals(source, ActivitySourceBoth);
 
-    private static void DiscardCommandActivity(Activity activity)
+    private static void DiscardCommandActivity(Activity activity, bool deferUntilChildStops = false)
     {
         if (activity.Id != null && !activity.IsStopped)
         {
             activity.IsAllDataRequested = false;
             activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-            DeferredCommandActivity.Stop(activity);
+            if (deferUntilChildStops)
+            {
+                DeferredCommandActivity.Complete(activity);
+            }
+            else
+            {
+                DeferredCommandActivity.Stop(activity);
+            }
         }
     }
 
@@ -265,7 +272,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             {
                 // Unloading can start while Lazy is still publishing the subscription.
                 _ = CompletionListeners.Remove(source);
-                listener.Unsubscribe();
+                listener.ReleaseOnUnload();
             }
 
             return listener;
@@ -273,18 +280,23 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         private static void ReleaseSubscriptions()
         {
-            DeferredCommandActivity.StopObservingWhenIdle();
-
-            // A shared EF diagnostic source can outlive every tracer provider and this assembly.
-            // The .NET runtime implements table enumeration for both assets.
-            var registrations = (IEnumerable<KeyValuePair<DiagnosticListener, Lazy<CompletionListener>>>)(object)CompletionListeners;
-            foreach (var registration in registrations)
+            try
             {
-                _ = CompletionListeners.Remove(registration.Key);
-                if (registration.Value.IsValueCreated)
+                // A shared EF diagnostic source can outlive every tracer provider and this assembly.
+                // The .NET runtime implements table enumeration for both assets.
+                var registrations = (IEnumerable<KeyValuePair<DiagnosticListener, Lazy<CompletionListener>>>)(object)CompletionListeners;
+                foreach (var registration in registrations)
                 {
-                    registration.Value.Value.Unsubscribe();
+                    _ = CompletionListeners.Remove(registration.Key);
+                    if (registration.Value.IsValueCreated)
+                    {
+                        registration.Value.Value.ReleaseOnUnload();
+                    }
                 }
+            }
+            finally
+            {
+                DeferredCommandActivity.StopObservingWhenIdle();
             }
         }
     }
@@ -382,14 +394,71 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 subscribeWhilePending = CompletionLifetime.IsCollectible && this.subscription == null;
             }
 
-            return !subscribeWhilePending || this.SubscribeWhilePending();
+            if (subscribeWhilePending)
+            {
+                try
+                {
+                    this.SubscribeWhilePending();
+                }
+                finally
+                {
+                    // Unload can stop the tracked activity while the subscription is being published.
+                    if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
+                    {
+                        DeferredCommandActivity.Stop(activity);
+                    }
+                }
+            }
+
+            return true;
         }
 
-        public void Unsubscribe()
+        public void ReleaseOnUnload()
         {
+            List<PendingActivity>? unfinished = null;
+            IDisposable? subscriptionToDispose;
             lock (this.gate)
             {
-                this.ReleaseSubscription();
+                // Claim unfinished executions in reverse order so nested spans unwind first.
+                for (var entry = this.pendingCommands.Last; entry != null; entry = entry.Previous)
+                {
+                    if (entry.Value.TryGetTarget(out var command) && command.TakeAll() is { } activities)
+                    {
+                        (unfinished ??= []).Add(activities);
+                    }
+                }
+
+                this.pendingCommands.Clear();
+                this.hasPendingCommands = false;
+                subscriptionToDispose = this.subscription;
+                this.subscription = null;
+            }
+
+            try
+            {
+                if (unfinished == null)
+                {
+                    return;
+                }
+
+                foreach (var activities in unfinished)
+                {
+                    for (var pending = activities; pending != null; pending = pending.Previous)
+                    {
+                        try
+                        {
+                            DiscardCommandActivity(pending.Activity, deferUntilChildStops: true);
+                        }
+                        catch (Exception ex)
+                        {
+                            EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, nameof(this.ReleaseOnUnload), ex);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                subscriptionToDispose?.Dispose();
             }
         }
 
@@ -399,7 +468,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             return this.source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
         }
 
-        private bool SubscribeWhilePending()
+        private void SubscribeWhilePending()
         {
             // Subscribing can call external code. It may unload the context or complete a
             // command before Subscribe returns, so adopt the token only if still needed.
@@ -409,12 +478,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 if (!CompletionLifetime.IsUnloading && this.hasPendingCommands && this.subscription == null)
                 {
                     this.subscription = candidate;
-                    return true;
+                    return;
                 }
             }
 
             candidate.Dispose();
-            return !CompletionLifetime.IsUnloading;
         }
 
         private void UpdatePendingCommands()
@@ -550,13 +618,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             this.latest = new PendingActivity(activity, this.latest);
         }
 
-        public PendingActivity? Take(Guid commandId)
-        {
-            if (this.id != commandId)
-            {
-                return null;
-            }
+        public PendingActivity? Take(Guid commandId) => this.id == commandId ? this.TakeAll() : null;
 
+        public PendingActivity? TakeAll()
+        {
             var pending = this.latest;
             this.latest = null;
             return pending;
