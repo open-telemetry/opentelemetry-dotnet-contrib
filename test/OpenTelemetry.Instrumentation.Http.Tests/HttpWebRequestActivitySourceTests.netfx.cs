@@ -10,6 +10,7 @@ using System.Net.Http;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -920,20 +921,15 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             request.Method = "POST";
 
             var callbackCount = 0;
-            AsyncCallback originalCallback = _ => callbackCount++;
-            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
-            var result = Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, originalCallback], null)!;
-            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            var (result, originalCallback) = InstallWriteCallback(request, () => callbackCount++);
 
             HttpWebRequestActivitySource.ProcessRequestInCallerContext(request);
 
             // LazyAsyncResult publishes the stream before calling m_AsyncCallback. Complete the
             // terminal request while its original callback is still pending.
             using var stream = new MemoryStream();
-            var callbackField = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
-                .GetField("m_AsyncCallback", NonPublicInstance)!;
-            typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!
-                .GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
+            var lazyResultType = typeof(ServicePoint).Assembly.GetType("System.Net.LazyAsyncResult", throwOnError: true)!;
+            lazyResultType.GetField("m_Result", NonPublicInstance)!.SetValue(result, stream);
 
             var hook = typeof(HttpWebRequestActivitySource).GetMethod("HookOrProcessResult", BindingFlags.NonPublic | BindingFlags.Static)!;
             var monitor = new object();
@@ -941,14 +937,24 @@ public class HttpWebRequestActivitySourceTests : IDisposable
             {
                 hook.Invoke(null, [request, monitor, null]);
                 hook.Invoke(null, [request, monitor, null]);
-
-                var callback = Assert.IsType<AsyncCallback>(callbackField.GetValue(result));
-                callback((IAsyncResult)result);
-                Assert.Equal(1, callbackCount);
                 Assert.False(duration.Task.IsCompleted);
             }
 
             Assert.Same(duration.Task, await Task.WhenAny(duration.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)));
+            Assert.Equal(0, callbackCount);
+
+            var callback = Assert.IsType<AsyncCallback>(lazyResultType.GetField("m_AsyncCallback", NonPublicInstance)!.GetValue(result));
+            callback(result);
+            Assert.Equal(1, callbackCount);
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            Assert.False(originalCallback.TryGetTarget(out _));
+            callback(result);
+            Assert.Equal(1, callbackCount);
+
             Assert.Equal(1, eventRecords.Records.Count(record => record.Key == "Start"));
             Assert.Equal(1, eventRecords.Records.Count(record => record.Key == "Stop"));
             Assert.Equal(1, measurements);
@@ -956,6 +962,17 @@ public class HttpWebRequestActivitySourceTests : IDisposable
         finally
         {
             HttpWebRequestActivitySource.TracingOptions = originalOptions;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static (IAsyncResult Result, WeakReference<AsyncCallback> Callback) InstallWriteCallback(HttpWebRequest request, Action onCallback)
+        {
+            const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+            AsyncCallback callback = _ => onCallback();
+            var resultType = typeof(ServicePoint).Assembly.GetType("System.Net.ContextAwareResult", throwOnError: true)!;
+            var result = (IAsyncResult)Activator.CreateInstance(resultType, NonPublicInstance, null, [false, true, request, null, callback], null)!;
+            typeof(HttpWebRequest).GetField("_WriteAResult", NonPublicInstance)!.SetValue(request, result);
+            return (result, new WeakReference<AsyncCallback>(callback));
         }
     }
 

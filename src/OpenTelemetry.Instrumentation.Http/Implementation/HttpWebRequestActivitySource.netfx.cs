@@ -1296,13 +1296,14 @@ internal static class HttpWebRequestActivitySource
     private sealed class AsyncCallbackWrapper
     {
         private readonly AsyncCallbackWrapper completionOwner;
+        private AsyncCallback? originalCallback;
         private int completionState;
 
         public AsyncCallbackWrapper(HttpWebRequest request, Activity? activity, AsyncCallback? originalCallback, long startTimestamp, (string Address, int Port) serverAuthority, AsyncCallbackWrapper? completionOwner = null)
         {
             this.Request = request;
             this.Activity = activity;
-            this.OriginalCallback = originalCallback;
+            this.originalCallback = originalCallback;
             this.StartTimestamp = startTimestamp;
             this.ServerAuthority = serverAuthority;
             this.completionOwner = completionOwner ?? this;
@@ -1311,8 +1312,6 @@ internal static class HttpWebRequestActivitySource
         public HttpWebRequest Request { get; }
 
         public Activity? Activity { get; }
-
-        public AsyncCallback? OriginalCallback { get; }
 
         public long StartTimestamp { get; }
 
@@ -1326,6 +1325,10 @@ internal static class HttpWebRequestActivitySource
 
         public void AsyncCallback(IAsyncResult asyncResult)
         {
+            // The framework can queue this callback after publishing the result. Take
+            // the caller's callback only when the framework dispatches the wrapper.
+            var callback = Interlocked.Exchange(ref this.originalCallback, null);
+
             try
             {
                 var reflection = Reflection;
@@ -1337,7 +1340,7 @@ internal static class HttpWebRequestActivitySource
                         ProcessResult(
                             reflection,
                             asyncResult,
-                            this.OriginalCallback,
+                            callback,
                             this.Activity,
                             result,
                             forceResponseCopy: false,
@@ -1349,7 +1352,7 @@ internal static class HttpWebRequestActivitySource
             }
             finally
             {
-                this.OriginalCallback?.Invoke(asyncResult);
+                callback?.Invoke(asyncResult);
             }
         }
     }
