@@ -30,6 +30,31 @@ public class WebApiRouteSelectionTests
         => VerifySelection(earlyResponse: false, isBatchRequest: false, shareConfiguration: true);
 
     [Fact]
+    public Task IgnoresHostedRouteDataWithEqualValuesInADifferentDictionary()
+        => VerifySelection(
+            earlyResponse: false,
+            isBatchRequest: false,
+            shareConfiguration: false,
+            replaceWebApiRouteData: (hostedRouteData, hostRouteData) =>
+            {
+                var otherRouteData = new RouteData(hostRouteData.Route, hostRouteData.RouteHandler);
+                foreach (var value in hostRouteData.Values)
+                {
+                    otherRouteData.Values.Add(value.Key, value.Value);
+                }
+
+                return (IHttpRouteData)Activator.CreateInstance(hostedRouteData.GetType(), otherRouteData)!;
+            });
+
+    [Fact]
+    public Task IgnoresCustomRouteDataWithTheOuterRequestsValues()
+        => VerifySelection(
+            earlyResponse: false,
+            isBatchRequest: false,
+            shareConfiguration: false,
+            replaceWebApiRouteData: (hostedRouteData, hostRouteData) => new CustomRouteData(hostedRouteData.Route, hostRouteData.Values));
+
+    [Fact]
     public void RegistrationPreservesExistingFilterEnumerators()
     {
         _ = typeof(HttpControllerHandler).Assembly;
@@ -53,7 +78,11 @@ public class WebApiRouteSelectionTests
         Assert.Equal(2, filters.Count);
     }
 
-    private static async Task VerifySelection(bool earlyResponse, bool isBatchRequest, bool shareConfiguration)
+    private static async Task VerifySelection(
+        bool earlyResponse,
+        bool isBatchRequest,
+        bool shareConfiguration,
+        Func<IHttpRouteData, RouteData, IHttpRouteData>? replaceWebApiRouteData = null)
     {
         using var configuration = new HttpConfiguration();
         configuration.Services.Replace(typeof(IAssembliesResolver), new TestAssembliesResolver());
@@ -93,6 +122,11 @@ public class WebApiRouteSelectionTests
             hostRouteData.Values["action"] = "dETAILS";
             hostRouteData.Values["id"] = "42";
             var webApiRouteData = (IHttpRouteData)Activator.CreateInstance(hostedRouteDataType, hostRouteData)!;
+            if (replaceWebApiRouteData != null)
+            {
+                webApiRouteData = replaceWebApiRouteData(webApiRouteData, hostRouteData);
+            }
+
             var context = new TestContext(uri, hostRouteData);
             VerifiedRouteCapture.Enable(context);
             using var invoker = new HttpMessageInvoker(currentServer, disposeHandler: false);
@@ -108,7 +142,7 @@ public class WebApiRouteSelectionTests
             Assert.Equal(earlyResponse ? HttpStatusCode.NoContent : HttpStatusCode.OK, response.StatusCode);
 
             var selection = VerifiedRouteCapture.GetSelection(context, hostRouteData);
-            if (earlyResponse || isBatchRequest)
+            if (earlyResponse || isBatchRequest || replaceWebApiRouteData != null)
             {
                 Assert.Null(selection);
             }
@@ -119,6 +153,13 @@ public class WebApiRouteSelectionTests
                 Assert.Equal("Details", selection.Action);
             }
         }
+    }
+
+    private sealed class CustomRouteData(IHttpRoute route, RouteValueDictionary values) : IHttpRouteData
+    {
+        public IHttpRoute Route { get; } = route;
+
+        public IDictionary<string, object> Values { get; } = values;
     }
 
     private sealed class TestAssembliesResolver : IAssembliesResolver

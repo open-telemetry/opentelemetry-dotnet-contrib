@@ -5,7 +5,6 @@ using System.Collections;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Web;
-using System.Web.Routing;
 
 namespace OpenTelemetry.Instrumentation.AspNet.Implementation;
 
@@ -127,16 +126,17 @@ internal static class WebApiRouteSelection
         var descriptorType = webApi?.GetType("System.Web.Http.Controllers.ReflectedHttpActionDescriptor");
         var controllerDescriptorType = webApi?.GetType("System.Web.Http.Controllers.HttpControllerDescriptor");
         var hostedRouteType = VerifiedRouteCapture.FindType("System.Web.Http.WebHost", "System.Web.Http.WebHost.Routing.HostedHttpRouteData");
+        var routeDataContract = webApi?.GetType("System.Web.Http.Routing.IHttpRouteData");
+        var routeValues = routeDataContract?.GetProperty("Values");
         var actionName = descriptorType?.GetProperty("ActionName");
         var actionMethod = descriptorType?.GetProperty("MethodInfo");
         var controllerDescriptor = descriptorType?.GetProperty("ControllerDescriptor");
         var controllerType = controllerDescriptorType?.GetProperty("ControllerType");
-        var originalRoute = hostedRouteType?.GetProperty("OriginalRouteData", BindingFlags.NonPublic | BindingFlags.Instance);
 
         if (requestProperty == null || requestProperties == null || requestUri == null || requestMethod == null ||
             methodName == null || selectedAction == null || descriptorType == null || controllerDescriptorType == null ||
             hostedRouteType == null || actionName == null || actionMethod == null || controllerDescriptor == null ||
-            controllerType == null || originalRoute == null)
+            controllerType == null || routeValues == null || routeDataContract?.IsAssignableFrom(hostedRouteType) != true)
         {
             return null;
         }
@@ -153,7 +153,7 @@ internal static class WebApiRouteSelection
         var getActionMethod = CreateGetter(actionMethod);
         var getControllerDescriptor = CreateGetter(controllerDescriptor);
         var getControllerType = CreateGetter(controllerType);
-        var getOriginalRoute = CreateGetter(originalRoute);
+        var getRouteValues = CreateGetter(routeValues);
 
         return CreateFilterAdapter(actionFilter, execute, allowMultiple, parameters, invoke, ObserveSelection);
 
@@ -176,12 +176,14 @@ internal static class WebApiRouteSelection
 
                 // Only use the descriptor from this hosted request. Subrequests and replaced
                 // route data may share the same System.Web context.
+                // The exact hosted wrapper returns its System.Web route's Values dictionary.
+                // Each RouteData owns that dictionary, so reference equality identifies the route.
                 var hostRequest = context.Request;
                 var method = getRequestMethod(request);
                 if (!Equals(hostRequest.Url, getRequestUri(request)) || method == null ||
                     !string.Equals(hostRequest.HttpMethod, getMethodName(method) as string, StringComparison.OrdinalIgnoreCase) ||
-                    getOriginalRoute(route) is not RouteData routeData ||
-                    !ReferenceEquals(routeData, hostRequest.RequestContext?.RouteData))
+                    hostRequest.RequestContext?.RouteData is not { } routeData ||
+                    !ReferenceEquals(routeData.Values, getRouteValues(route)))
                 {
                     return;
                 }
@@ -216,16 +218,15 @@ internal static class WebApiRouteSelection
 
     private static Func<object, object?> CreateGetter(PropertyInfo property)
     {
-        if (property.GetMethod is not { IsStatic: false, ReturnType.IsValueType: false } getter)
+        if (property.GetMethod is not { IsPublic: true, IsStatic: false, ReturnType.IsValueType: false } getter)
         {
-            throw new InvalidOperationException("The Web API observer requires an instance getter that returns a reference.");
+            throw new InvalidOperationException("The Web API observer requires a public instance getter that returns a reference.");
         }
 
         // Adapt the reflected instance getter to Func<object, object?>. The dynamic method
         // has one explicit argument. Cast it to the declaring type so Callvirt can invoke
-        // the getter, then return its reference directly as object. Skipping visibility
-        // checks gives the delegate access to the non-public HostedHttpRouteData.OriginalRouteData getter.
-        var method = new DynamicMethod("Read" + property.Name, typeof(object), [typeof(object)], typeof(WebApiRouteSelection), skipVisibility: true);
+        // the getter, then return its reference directly as object.
+        var method = new DynamicMethod("Read" + property.Name, typeof(object), [typeof(object)]);
         var il = method.GetILGenerator();
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Castclass, getter.DeclaringType!);
