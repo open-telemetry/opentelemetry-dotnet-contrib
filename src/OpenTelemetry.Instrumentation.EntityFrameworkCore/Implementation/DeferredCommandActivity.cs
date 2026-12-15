@@ -12,27 +12,21 @@ internal static class DeferredCommandActivity
 
     static DeferredCommandActivity()
     {
-#if NET
         if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
         {
             return;
         }
-#endif
 
         // A child can restore a completed command after its tracer provider is disposed.
         Activity.CurrentChanged += OnCurrentChanged;
 
-#if NET
         if (EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
         {
             StopObserving();
         }
-#endif
     }
 
-#if NET
     public static void StopObserving() => Activity.CurrentChanged -= OnCurrentChanged;
-#endif
 
     public static bool TryDefer(Activity activity)
     {

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
+using System.Runtime.Versioning;
 using Microsoft.Data.Sqlite;
 using OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 using OpenTelemetry.Trace;
@@ -13,6 +14,9 @@ namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
 public class DiagnosticSourceSubscriberTests
 {
+    private const string CurrentInstrumentationResource = "CollectibleInstrumentation.dll";
+    private const string NetStandardInstrumentationResource = "CollectibleInstrumentation.NetStandard.dll";
+
     public enum UnloadTiming
     {
         AfterCompletion,
@@ -46,14 +50,20 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
-    [InlineData(UnloadTiming.AfterCompletion)]
-    [InlineData(UnloadTiming.DuringSubscription)]
-    [InlineData(UnloadTiming.DuringSourcePublication)]
-    public void ReleasesCompletionSubscriptionOnCollectibleContextUnload(UnloadTiming timing)
+    [InlineData(UnloadTiming.AfterCompletion, CurrentInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSubscription, CurrentInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSourcePublication, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    // The .NET Standard asset uses the Microsoft.Extensions 11 dependencies.
+    [InlineData(UnloadTiming.AfterCompletion, NetStandardInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSubscription, NetStandardInstrumentationResource)]
+    [InlineData(UnloadTiming.DuringSourcePublication, NetStandardInstrumentationResource)]
+#endif
+    public void ReleasesCompletionSubscriptionOnCollectibleContextUnload(UnloadTiming timing, string instrumentationResource)
     {
         using var source = new CallbackDiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
         using var command = new SqliteCommand("select 1");
-        var reference = SubscribeInCollectibleContext(source, command, timing);
+        var reference = SubscribeInCollectibleContext(source, command, timing, instrumentationResource);
 
         AssertCollected(reference);
         GC.KeepAlive(source);
@@ -61,12 +71,16 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void DisposedCollectibleProvidersDoNotRetainOtherLoadContexts(bool startCommand)
+    [InlineData(false, CurrentInstrumentationResource)]
+    [InlineData(true, CurrentInstrumentationResource)]
+#if NET11_0_OR_GREATER
+    [InlineData(false, NetStandardInstrumentationResource)]
+    [InlineData(true, NetStandardInstrumentationResource)]
+#endif
+    public void DisposedCollectibleProvidersDoNotRetainOtherLoadContexts(bool startCommand, string instrumentationResource)
     {
         using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
-        var remainingReference = UnloadProvidersInOrder(source, startCommand);
+        var remainingReference = UnloadProvidersInOrder(source, startCommand, instrumentationResource);
 
         // Wait for this copy so its EventSource cannot affect tests using the default context.
         AssertCollected(remainingReference);
@@ -85,12 +99,12 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static WeakReference UnloadProvidersInOrder(DiagnosticListener source, bool startCommand)
+    private static WeakReference UnloadProvidersInOrder(DiagnosticListener source, bool startCommand, string instrumentationResource)
     {
         var remainingContext = new AssemblyLoadContext("EFCore remaining instrumentation", isCollectible: true);
         try
         {
-            AssertCollected(UnloadEarlierProvider(source, remainingContext, startCommand));
+            AssertCollected(UnloadEarlierProvider(source, remainingContext, startCommand, instrumentationResource));
         }
         finally
         {
@@ -104,13 +118,14 @@ public class DiagnosticSourceSubscriberTests
     private static WeakReference UnloadEarlierProvider(
         DiagnosticListener source,
         AssemblyLoadContext remainingContext,
-        bool startCommand)
+        bool startCommand,
+        string instrumentationResource)
     {
         var earlierContext = new AssemblyLoadContext("EFCore earlier instrumentation", isCollectible: true);
         try
         {
-            using var earlier = CreateCollectibleProvider(earlierContext);
-            using var remaining = CreateCollectibleProvider(remainingContext);
+            using var earlier = CreateCollectibleProvider(earlierContext, instrumentationResource);
+            using var remaining = CreateCollectibleProvider(remainingContext, instrumentationResource);
             using var command = new SqliteCommand("select 1");
             var payload = new { Command = command, CommandId = Guid.NewGuid() };
             var caller = Activity.Current;
@@ -141,9 +156,9 @@ public class DiagnosticSourceSubscriberTests
         return new(earlierContext);
     }
 
-    private static TracerProvider CreateCollectibleProvider(AssemblyLoadContext context)
+    private static TracerProvider CreateCollectibleProvider(AssemblyLoadContext context, string instrumentationResource)
     {
-        var assembly = LoadCollectibleInstrumentation(context);
+        var assembly = LoadCollectibleInstrumentation(context, instrumentationResource);
         var extensions = assembly.GetType("OpenTelemetry.Trace.TracerProviderBuilderExtensions", throwOnError: true)!;
         var addInstrumentation = extensions.GetMethod("AddEntityFrameworkCoreInstrumentation", [typeof(TracerProviderBuilder)])!;
         var builder = Sdk.CreateTracerProviderBuilder().SetSampler(new AlwaysOnSampler());
@@ -151,12 +166,18 @@ public class DiagnosticSourceSubscriberTests
         return builder.Build();
     }
 
-    private static Assembly LoadCollectibleInstrumentation(AssemblyLoadContext context)
+    private static Assembly LoadCollectibleInstrumentation(AssemblyLoadContext context, string instrumentationResource)
     {
-        using var assemblyStream = typeof(DiagnosticSourceSubscriberTests).Assembly
-            .GetManifestResourceStream("CollectibleInstrumentation.dll");
+        using var assemblyStream = typeof(DiagnosticSourceSubscriberTests).Assembly.GetManifestResourceStream(instrumentationResource);
         Assert.NotNull(assemblyStream);
-        return context.LoadFromStream(assemblyStream);
+
+        var assembly = context.LoadFromStream(assemblyStream);
+        if (instrumentationResource == NetStandardInstrumentationResource)
+        {
+            Assert.Equal(".NETStandard,Version=v2.0", assembly.GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName);
+        }
+
+        return assembly;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -173,7 +194,8 @@ public class DiagnosticSourceSubscriberTests
     private static WeakReference SubscribeInCollectibleContext(
         CallbackDiagnosticListener source,
         SqliteCommand command,
-        UnloadTiming timing)
+        UnloadTiming timing,
+        string instrumentationResource)
     {
         var loadContext = new AssemblyLoadContext("EFCore completion subscription test", isCollectible: true);
         var unloaded = false;
@@ -182,7 +204,7 @@ public class DiagnosticSourceSubscriberTests
         var unloadedBeforePublicationReturned = false;
         try
         {
-            var assembly = LoadCollectibleInstrumentation(loadContext);
+            var assembly = LoadCollectibleInstrumentation(loadContext, instrumentationResource);
             var sourceName = EntityFrameworkDiagnosticListener.ActivitySource.Name;
             var unloadWhenPublished = false;
             using var sampler = new ActivityListener

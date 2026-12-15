@@ -47,9 +47,16 @@
 
   <!-- Preserve the original assembly image for unload tests before coverage rewrites the test output. -->
   <Target Name="EmbedCollectibleInstrumentation" BeforeTargets="AssignTargetPaths" DependsOnTargets="ResolveReferences">
+    <MSBuild Projects="@(ProjectReference->WithMetadataValue('Filename', 'OpenTelemetry.Instrumentation.EntityFrameworkCore'))"
+            Targets="Build"
+            Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net11.0'))"
+            Properties="TargetFramework=$(NetStandardMinimumSupportedVersion)">
+      <Output TaskParameter="TargetOutputs" ItemName="_CollectibleNetStandardInstrumentation" />
+    </MSBuild>
     <ItemGroup>
       <EmbeddedResource Include="@(ReferenceCopyLocalPaths->WithMetadataValue('Filename', 'OpenTelemetry.Instrumentation.EntityFrameworkCore')->WithMetadataValue('Extension', '.dll'))"
                         LogicalName="CollectibleInstrumentation.dll" />
+      <EmbeddedResource Include="@(_CollectibleNetStandardInstrumentation)" LogicalName="CollectibleInstrumentation.NetStandard.dll" />
     </ItemGroup>
   </Target>
 </Project>

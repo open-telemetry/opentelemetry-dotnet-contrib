@@ -4,6 +4,9 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
+#if !NET
+using System.Reflection;
+#endif
 using System.Runtime.CompilerServices;
 #if NET
 using System.Runtime.Loader;
@@ -242,30 +245,26 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
     internal static class CompletionLifetime
     {
-#if !NET
-        internal const bool IsCollectible = false;
-#endif
-
         private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
 
-#if NET
         private static volatile bool isUnloading;
 
         static CompletionLifetime()
         {
+#if NET
             if (AssemblyLoadContext.GetLoadContext(typeof(CompletionLifetime).Assembly) is { IsCollectible: true } loadContext)
             {
                 IsCollectible = true;
                 loadContext.Unloading += OnLoadContextUnloading;
             }
+#else
+            IsCollectible = TryRegisterUnloadCallback();
+#endif
         }
 
         internal static bool IsCollectible { get; }
 
         internal static bool IsUnloading => isUnloading;
-#else
-        internal static bool IsUnloading => false;
-#endif
 
         // Initialize this holder before ActivitySource calls external listeners. The unload
         // callback can then run independently of the EF listener's static initialization.
@@ -275,41 +274,52 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         internal static CompletionListener GetCompletionListener(DiagnosticListener source)
         {
             var listener = CompletionListeners.GetValue(source, static diagnosticListener => new(() => new(diagnosticListener))).Value;
-#if NET
             if (isUnloading)
             {
                 // Unloading can start while Lazy is still publishing the subscription.
                 _ = CompletionListeners.Remove(source);
                 listener.Unsubscribe();
             }
-#endif
 
             return listener;
         }
 
-#if NET
-        private static void OnLoadContextUnloading(AssemblyLoadContext loadContext)
+#if !NET
+        private static bool TryRegisterUnloadCallback()
+        {
+            // The .NET Standard asset can run on a runtime with collectible load contexts.
+            if (typeof(object).Assembly.GetType("System.Runtime.Loader.AssemblyLoadContext") is not { } contextType
+                || contextType.GetMethod("GetLoadContext", [typeof(Assembly)])?.Invoke(null, [typeof(CompletionLifetime).Assembly]) is not { } loadContext
+                || contextType.GetProperty("IsCollectible")?.GetValue(loadContext) is not true
+                || contextType.GetEvent("Unloading") is not { } unloading
+                || unloading.EventHandlerType is not { } handlerType)
+            {
+                return false;
+            }
+
+            Action<object> onUnload = OnLoadContextUnloading;
+            unloading.AddEventHandler(loadContext, onUnload.Method.CreateDelegate(handlerType));
+            return true;
+        }
+#endif
+
+        private static void OnLoadContextUnloading(object loadContext)
         {
             isUnloading = true;
             DeferredCommandActivity.StopObserving();
 
             // A shared EF diagnostic source can outlive every tracer provider and this assembly.
-            try
+            // The .NET runtime implements table enumeration for both assets.
+            var registrations = (IEnumerable<KeyValuePair<DiagnosticListener, Lazy<CompletionListener>>>)(object)CompletionListeners;
+            foreach (var registration in registrations)
             {
-                foreach (var registration in CompletionListeners)
+                _ = CompletionListeners.Remove(registration.Key);
+                if (registration.Value.IsValueCreated)
                 {
-                    if (registration.Value.IsValueCreated)
-                    {
-                        registration.Value.Value.Unsubscribe();
-                    }
+                    registration.Value.Value.Unsubscribe();
                 }
             }
-            finally
-            {
-                CompletionListeners.Clear();
-            }
         }
-#endif
     }
 
     internal sealed class CompletionListener : ListenerHandler
