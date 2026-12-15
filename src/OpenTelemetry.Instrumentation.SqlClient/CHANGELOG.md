@@ -12,7 +12,8 @@
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Keep application statements instrumented when their text matches the internal
-  propagation query.
+  propagation query. Share command markers across load contexts to prevent
+  recursive propagation.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 ## 1.21.0

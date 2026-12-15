@@ -33,13 +33,14 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 #if NET
     private const string ContextInfoParameterName = "@opentelemetry_traceparent";
     private const string SetContextSql = $"set context_info {ContextInfoParameterName}";
+    private const string InjectedCommandsKey = "OpenTelemetry.Instrumentation.SqlClient.InjectedCommands";
 
     private const string IL2026Justification = "Client application usage will ensure that core types from usage are preserved.";
 #endif
 
 #if NET
     private static readonly object InjectedCommandMarker = new();
-    private static ConditionalWeakTable<IDbCommand, object>? injectedCommands;
+    private static readonly Lazy<ConditionalWeakTable<IDbCommand, object>> InjectedCommands = GetSharedInjectedCommands();
 #endif
 
     private static ConcurrentDictionary<Type, Func<IDbConnection, IDictionary?>?>? retrieveStatisticsCache;
@@ -198,7 +199,7 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
                         parameter.Value = Encoding.UTF8.GetBytes(traceparent);
                         setContextCommand.Parameters.Add(parameter);
 
-                        var commands = LazyInitializer.EnsureInitialized(ref injectedCommands);
+                        var commands = InjectedCommands.Value;
                         commands.Add(setContextCommand, InjectedCommandMarker);
                         try
                         {
@@ -346,7 +347,24 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
 #if NET
     private static bool IsInjectedCommand(IDbCommand? command)
-        => command != null && Volatile.Read(ref injectedCommands)?.TryGetValue(command, out _) == true;
+        => command != null && InjectedCommands.IsValueCreated && InjectedCommands.Value.TryGetValue(command, out _);
+
+    private static Lazy<ConditionalWeakTable<IDbCommand, object>> GetSharedInjectedCommands()
+    {
+        // A named slot gives every load context the same lock for publishing the registry.
+        lock (Thread.GetNamedDataSlot(InjectedCommandsKey))
+        {
+            if (AppContext.GetData(InjectedCommandsKey) is Lazy<ConditionalWeakTable<IDbCommand, object>> commands)
+            {
+                return commands;
+            }
+
+            // Use framework types and the default factory so the registry can outlive this assembly.
+            var created = new Lazy<ConditionalWeakTable<IDbCommand, object>>();
+            AppContext.SetData(InjectedCommandsKey, created);
+            return created;
+        }
+    }
 #endif
 
     private static string FormatActivityTraceFlags(ActivityTraceFlags flags)
