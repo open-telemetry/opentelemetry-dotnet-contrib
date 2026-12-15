@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
 
@@ -73,6 +74,91 @@ internal static class ClientChannelExecutionContext
             if (Baggage.Current != previousBaggage)
             {
                 Baggage.Current = previousBaggage;
+            }
+        }
+    }
+
+    internal static void RunWithTelemetryRestoration(Action action, RequestTelemetryState? endingRequest = null, Action? enterCallbackActivity = null)
+    {
+        var callerActivity = Activity.Current;
+        var clearDisplacedStoppedActivity = callerActivity is { IsStopped: true };
+        ExceptionDispatchInfo? error = null;
+
+        void RunInCallbackActivity()
+        {
+            try
+            {
+                enterCallbackActivity!();
+            }
+            finally
+            {
+                // The setter can reject an activity that was stopped concurrently.
+                clearDisplacedStoppedActivity |= !ReferenceEquals(Activity.Current, callerActivity);
+            }
+
+            action();
+        }
+
+        try
+        {
+            // Application context changes should remain visible to the caller.
+            RunWithBaggageRestoration(enterCallbackActivity == null ? action : RunInCallbackActivity, isolateExecutionContext: false);
+        }
+        catch (Exception ex)
+        {
+            // Finish restoring telemetry before an application exception filter runs.
+            error = ExceptionDispatchInfo.Capture(ex);
+        }
+        finally
+        {
+            RestoreTransportCallerActivity(callerActivity, endingRequest, clearDisplacedStoppedActivity);
+        }
+
+        error?.Throw();
+    }
+
+    private static void RestoreTransportCallerActivity(Activity? activity, RequestTelemetryState? endingRequest, bool clearDisplacedStoppedActivity)
+    {
+        if (endingRequest == null)
+        {
+            RestoreActivity(activity);
+            return;
+        }
+
+        var currentActivity = Activity.Current;
+        if (activity == null || !ReferenceEquals(activity, endingRequest.Activity))
+        {
+            if (!ReferenceEquals(activity, currentActivity))
+            {
+                // Stop can restore a different ambient activity. Only replace it with a valid caller activity.
+                if (activity is not { IsStopped: true })
+                {
+                    Activity.Current = activity;
+                }
+
+                // The public setter rejects stopped activities. Clear a temporary activity that displaced one.
+                if (clearDisplacedStoppedActivity && activity is { IsStopped: true }
+                    && Activity.Current is { } displaced && !ReferenceEquals(activity, displaced))
+                {
+                    Activity.Current = null;
+                }
+            }
+
+            return;
+        }
+
+        if (!activity.IsStopped && !ReferenceEquals(activity, currentActivity))
+        {
+            Activity.Current = activity;
+        }
+
+        // A duplex reply can stop the request before End or race with restoring it above.
+        if (activity.IsStopped)
+        {
+            var parent = activity.Parent;
+            if (!ReferenceEquals(parent, Activity.Current) || parent is { IsStopped: true })
+            {
+                RestoreActivity(parent);
             }
         }
     }

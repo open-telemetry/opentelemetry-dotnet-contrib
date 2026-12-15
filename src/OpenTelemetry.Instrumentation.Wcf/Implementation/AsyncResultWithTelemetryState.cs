@@ -131,26 +131,30 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
             return;
         }
 
+        void EnterCallbackActivity()
+        {
+            var activity = context!.InnerActivity;
+            if (activity is not { IsStopped: true } && !ReferenceEquals(activity, Activity.Current))
+            {
+                Activity.Current = activity;
+            }
+        }
+
         void EndWithTelemetry()
         {
             if (ownsCallbackContext)
             {
-                var callback = context!;
-
-                // Restore only the activity displaced by this callback while it is still active.
-                if (callback.InnerActivity is not { IsStopped: true })
-                {
-                    Activity.Current = callback.InnerActivity;
-                }
-
-                Baggage.Current = callback.InnerBaggage;
+                Baggage.Current = context!.InnerBaggage;
             }
 
             using var suppression = this.TelemetryState.BeginDownstreamSuppression();
             end();
         }
 
-        ClientChannelExecutionContext.RunWithBaggageRestoration(EndWithTelemetry);
+        ClientChannelExecutionContext.RunWithTelemetryRestoration(
+            EndWithTelemetry,
+            this.TelemetryState,
+            ownsCallbackContext ? EnterCallbackActivity : null);
     }
 
     private static CallbackContext? GetActiveCallbackContext()

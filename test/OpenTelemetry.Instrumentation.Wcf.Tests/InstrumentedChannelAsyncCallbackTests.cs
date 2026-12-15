@@ -1656,9 +1656,12 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EndSend_TwoWayRestoresOwningContextOnlyAfterReply(bool replyBeforeEnd)
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void EndSend_TwoWayRestoresOwningContextOnlyAfterReply(bool replyBeforeEnd, bool replyDuringEnd, bool suppressDownstream)
     {
         try
         {
@@ -1668,11 +1671,12 @@ public class InstrumentedChannelAsyncCallbackTests
                 .AddInMemoryExporter(exported)
                 .AddWcfInstrumentation()
                 .Build();
-            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = false };
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = suppressDownstream };
 
             using var callerActivity = new Activity("Caller").Start();
             Activity? requestActivity = null;
             ExecutionContext? requestContext = null;
+            Action? onEndSend = null;
             var inner = new RecordingDuplexChannel
             {
                 OnBeginSend = (_, _) =>
@@ -1680,6 +1684,7 @@ public class InstrumentedChannelAsyncCallbackTests
                     requestActivity = Activity.Current;
                     requestContext = ExecutionContext.Capture();
                 },
+                OnEndSend = _ => onEndSend?.Invoke(),
             };
             var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
             using var request = CreateTwoWayRequest();
@@ -1699,6 +1704,10 @@ public class InstrumentedChannelAsyncCallbackTests
             {
                 ReceiveReply();
             }
+            else if (replyDuringEnd)
+            {
+                onEndSend = ReceiveReply;
+            }
 
             ExecutionContext.Run(
                 requestContext,
@@ -1706,13 +1715,32 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     Assert.Same(requestActivity, Activity.Current);
 
-                    channel.EndSend(result);
+                    var reassignedCurrentActivity = false;
+                    void ObserveCurrentChanged(object? sender, ActivityChangedEventArgs args)
+                    {
+                        if (ReferenceEquals(args.Previous, args.Current)
+                            && (ReferenceEquals(args.Current, requestActivity) || ReferenceEquals(args.Current, callerActivity)))
+                        {
+                            reassignedCurrentActivity = true;
+                        }
+                    }
 
-                    Assert.Same(replyBeforeEnd ? callerActivity : requestActivity, Activity.Current);
+                    Activity.CurrentChanged += ObserveCurrentChanged;
+                    try
+                    {
+                        channel.EndSend(result);
+                    }
+                    finally
+                    {
+                        Activity.CurrentChanged -= ObserveCurrentChanged;
+                    }
+
+                    Assert.False(reassignedCurrentActivity);
+                    Assert.Same(replyBeforeEnd || replyDuringEnd ? callerActivity : requestActivity, Activity.Current);
                 },
                 state: null);
 
-            if (!replyBeforeEnd)
+            if (!replyBeforeEnd && !replyDuringEnd)
             {
                 Assert.Empty(exported);
                 ReceiveReply();
@@ -2793,47 +2821,131 @@ public class InstrumentedChannelAsyncCallbackTests
         => AssertInheritedCallbackRestoresInnerTelemetry(duplex, sampled, startsActivity);
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void End_OutsideCallbackRestoresCallerBaggageWhenSuppressingDownstream(bool duplex)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void End_OutsideCallbackPreservesApplicationContextAndRestoresCallerTelemetry(bool duplex, bool throws)
     {
         const string BaggageKey = "wcf-end";
         var originalOptions = WcfInstrumentationActivitySource.Options;
         var originalBaggage = Baggage.Current;
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var transportException = throws ? new InvalidOperationException("End failed.") : null;
+        using var callerActivity = new Activity("Caller").Start();
+        using var transportActivity = new Activity("Transport");
         try
         {
-            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions();
             Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "caller");
             using var request = CreateOneWayRequest();
 
             void ObserveInnerEnd(IAsyncResult result)
             {
                 Assert.True(Sdk.SuppressInstrumentation);
+                Assert.Same(callerActivity, Activity.Current);
                 Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
+                Assert.Equal("caller", ambient.Value);
                 Baggage.SetBaggage(BaggageKey, "transport");
+                ambient.Value = "transport";
+                transportActivity.Start();
             }
 
+            Action end;
             if (duplex)
             {
-                var inner = new RecordingDuplexChannel { OnEndSend = ObserveInnerEnd };
+                var inner = new RecordingDuplexChannel { OnEndSend = ObserveInnerEnd, EndSendException = transportException };
                 var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
                 var result = channel.BeginSend(request, callback: null, state: null);
-                channel.EndSend(result);
+                end = () => channel.EndSend(result);
             }
             else
             {
-                var inner = new RecordingRequestChannel { OnEndRequest = ObserveInnerEnd };
+                var inner = new RecordingRequestChannel { OnEndRequest = ObserveInnerEnd, EndRequestException = transportException };
                 var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
                 var result = channel.BeginRequest(request, callback: null, state: null);
-                using var reply = channel.EndRequest(result);
+                end = () => channel.EndRequest(result).Close();
             }
 
+            if (throws)
+            {
+                Assert.Same(transportException, Assert.Throws<InvalidOperationException>(end));
+            }
+            else
+            {
+                end();
+            }
+
+            Assert.Equal("transport", ambient.Value);
+            Assert.Same(callerActivity, Activity.Current);
             Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
             Assert.False(Sdk.SuppressInstrumentation);
         }
         finally
         {
             Baggage.Current = originalBaggage;
+            WcfInstrumentationActivitySource.Options = originalOptions;
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    public void End_OutsideCallbackPreservesUnrelatedActivityContext(bool stoppedBeforeEnd, bool explicitParent, bool replaceStoppedActivity)
+    {
+        var originalOptions = WcfInstrumentationActivitySource.Options;
+        using var parent = new Activity("Parent").Start();
+        using var foreignActivity = new Activity("Foreign");
+        using var transportActivity = new Activity("Transport");
+        if (explicitParent)
+        {
+            foreignActivity.SetParentId(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.None);
+        }
+
+        foreignActivity.Start();
+        try
+        {
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions();
+            var inner = new RecordingRequestChannel
+            {
+                OnEndRequest = _ =>
+                {
+                    if (replaceStoppedActivity)
+                    {
+                        transportActivity.Start();
+                    }
+                    else if (!stoppedBeforeEnd)
+                    {
+                        foreignActivity.Stop();
+                    }
+                },
+            };
+            IRequestChannel channel = new InstrumentedRequestChannel(inner);
+            using var request = CreateOneWayRequest();
+            var result = channel.BeginRequest(request, callback: null, state: null);
+            var foreignContext = ExecutionContext.Capture();
+            Assert.NotNull(foreignContext);
+            if (stoppedBeforeEnd)
+            {
+                foreignActivity.Stop();
+            }
+
+            ExecutionContext.Run(
+                foreignContext,
+                _ =>
+                {
+                    Assert.Same(foreignActivity, Activity.Current);
+                    using var reply = channel.EndRequest(result);
+                    var expectedActivity = stoppedBeforeEnd ? foreignActivity : parent;
+                    Assert.Same(replaceStoppedActivity ? null : expectedActivity, Activity.Current);
+                },
+                state: null);
+        }
+        finally
+        {
+            Activity.Current = parent;
             WcfInstrumentationActivitySource.Options = originalOptions;
         }
     }
@@ -3794,6 +3906,7 @@ public class InstrumentedChannelAsyncCallbackTests
             var state = new object();
             var callerValue = new object();
             var dispatcherValue = new object();
+            var endValue = new object();
             var ambient = new AsyncLocal<object?> { Value = callerValue };
             var originalCulture = System.Globalization.CultureInfo.CurrentCulture;
             var dispatcherCulture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR");
@@ -3832,20 +3945,20 @@ public class InstrumentedChannelAsyncCallbackTests
                 }
             }
 
-            void AssertCallbackContext(Activity expectedActivity, string expectedBaggage)
+            void AssertCallbackContext(Activity expectedActivity, string expectedBaggage, object expectedAmbient)
             {
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Null(ExecutionContext.Capture());
                 Assert.Same(expectedActivity, Activity.Current);
                 Assert.True(Sdk.SuppressInstrumentation);
-                Assert.Same(dispatcherValue, ambient.Value);
+                Assert.Same(expectedAmbient, ambient.Value);
                 Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
                 Assert.Equal(expectedBaggage, Baggage.GetBaggage(baggageKey));
             }
 
             void CompleteInCallback(Action complete)
             {
-                AssertCallbackContext(parent, "caller");
+                AssertCallbackContext(parent, "caller", dispatcherValue);
                 using var callbackActivity = startsActivity ? new Activity("ApplicationCallback").Start() : null;
                 if (callbackActivity != null)
                 {
@@ -3853,7 +3966,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 }
 
                 complete();
-                AssertCallbackContext(callbackActivity ?? parent, callbackActivity != null ? "application-child" : "caller");
+                AssertCallbackContext(callbackActivity ?? parent, callbackActivity != null ? "application-child" : "caller", endValue);
                 Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
                 Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
             }
@@ -3867,6 +3980,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.True(Sdk.SuppressInstrumentation);
                 Assert.Same(expectedInnerActivity, Activity.Current);
                 Assert.Equal("dispatcher", Baggage.GetBaggage(baggageKey));
+                ambient.Value = endValue;
                 Baggage.Current = Baggage.SetBaggage(baggageKey, "inner-end");
             }
 

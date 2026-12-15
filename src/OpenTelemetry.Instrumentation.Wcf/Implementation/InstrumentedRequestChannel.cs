@@ -1,8 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Diagnostics;
-using System.Runtime.ExceptionServices;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
 using OpenTelemetry.Internal;
@@ -71,8 +69,6 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
     private Message RequestInternal(Message message, Func<Message> request)
     {
         Message? reply = null;
-        var callerActivity = Activity.Current;
-        ExceptionDispatchInfo? error = null;
 
         void ExecuteRequest()
         {
@@ -91,22 +87,7 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
             ClientChannelInstrumentation.AfterRequestCompleted(reply, telemetryState);
         }
 
-        try
-        {
-            // Preserve application context changes while restoring the caller's telemetry.
-            ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteRequest, isolateExecutionContext: false);
-        }
-        catch (Exception ex)
-        {
-            // Finish restoring telemetry before an application exception filter runs.
-            error = ExceptionDispatchInfo.Capture(ex);
-        }
-        finally
-        {
-            ClientChannelExecutionContext.RestoreActivity(callerActivity);
-        }
-
-        error?.Throw();
+        ClientChannelExecutionContext.RunWithTelemetryRestoration(ExecuteRequest);
         return reply!;
     }
 
