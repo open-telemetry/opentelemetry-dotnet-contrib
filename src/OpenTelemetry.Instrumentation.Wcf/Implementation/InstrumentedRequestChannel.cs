@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
 using OpenTelemetry.Internal;
@@ -69,8 +71,10 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
     private Message RequestInternal(Message message, Func<Message> request)
     {
         Message? reply = null;
+        var callerActivity = Activity.Current;
+        ExceptionDispatchInfo? error = null;
 
-        void ExecuteInChildContext()
+        void ExecuteRequest()
         {
             var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
             try
@@ -87,9 +91,22 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
             ClientChannelInstrumentation.AfterRequestCompleted(reply, telemetryState);
         }
 
-        // Enrichment or the inner channel can change Activity.Current while the request is in flight.
-        // Isolating the entire call restores the caller's context even if completion sees a different activity.
-        ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteInChildContext);
+        try
+        {
+            // Preserve application context changes while restoring the caller's telemetry.
+            ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteRequest, isolateExecutionContext: false);
+        }
+        catch (Exception ex)
+        {
+            // Finish restoring telemetry before an application exception filter runs.
+            error = ExceptionDispatchInfo.Capture(ex);
+        }
+        finally
+        {
+            ClientChannelExecutionContext.RestoreActivity(callerActivity);
+        }
+
+        error?.Throw();
         return reply!;
     }
 
