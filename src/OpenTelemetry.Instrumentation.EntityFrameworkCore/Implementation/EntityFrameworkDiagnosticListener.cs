@@ -108,6 +108,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         try
         {
+            if (CompletionLifetime.IsCollectible)
+            {
+                CollectibleActivityRestoration.Track(activity);
+            }
+
             activity.Start();
 
             var connection = command.Connection;
@@ -282,6 +287,9 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         {
             try
             {
+                // Discarding an unfinished command can resume a detached child from an ActivityStopped callback.
+                CollectibleActivityRestoration.EnableForUnload();
+
                 // A shared EF diagnostic source can outlive every tracer provider and this assembly.
                 // The .NET runtime implements table enumeration for both assets.
                 var registrations = (IEnumerable<KeyValuePair<DiagnosticListener, Lazy<CompletionListener>>>)(object)CompletionListeners;

@@ -13,7 +13,8 @@
   payload types weakly and discard incomplete spans when a start observer throws
   or unload can unwind them on the starting thread. Keep outstanding commands
   eligible for completion when unload begins on another thread. Restore the
-  ambient activity after explicitly parented interceptor activities stop.
+  ambient activity after explicitly parented interceptor activities stop and
+  when an interceptor child finishes in a detached async flow after unload.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Sanitize SQL for recognized providers when EF command diagnostics omit the
