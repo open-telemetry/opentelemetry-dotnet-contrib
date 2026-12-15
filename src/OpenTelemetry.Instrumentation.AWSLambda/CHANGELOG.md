@@ -27,8 +27,8 @@
   ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
 
 * Added the `aws.lambda.invoked_arn` span attribute for all
-  `SemanticConventionVersion` values. It holds the invoked ARN as provided on
-  the Lambda context, including any alias or version qualifier.
+  `SemanticConventionVersion` values. It holds
+  `ILambdaContext.InvokedFunctionArn`, including any alias or version qualifier.
   ([#6236](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6236))
 
 ## 1.21.0
