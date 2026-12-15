@@ -221,7 +221,10 @@ internal static class WebApiRouteSelection
             throw new InvalidOperationException("The Web API observer requires an instance getter that returns a reference.");
         }
 
-        // HostedHttpRouteData.OriginalRouteData is internal to the optional framework.
+        // Adapt the reflected instance getter to Func<object, object?>. The dynamic method
+        // has one explicit argument. Cast it to the declaring type so Callvirt can invoke
+        // the getter, then return its reference directly as object. Skipping visibility
+        // checks gives the delegate access to the non-public HostedHttpRouteData.OriginalRouteData getter.
         var method = new DynamicMethod("Read" + property.Name, typeof(object), [typeof(object)], typeof(WebApiRouteSelection), skipVisibility: true);
         var il = method.GetILGenerator();
         il.Emit(OpCodes.Ldarg_0);
@@ -239,8 +242,11 @@ internal static class WebApiRouteSelection
         MethodInfo invoke,
         Action<object> observe)
     {
-        // Implement the loaded Web API contract without a reference to its version or
-        // to System.Net.Http. Invoke the original continuation and return its task.
+        // Generate a filter using the application's loaded IActionFilter contract.
+        // Match the interface signatures and bind each implementation with DefineMethodOverride.
+        // This lets the adapter use Web API's exact argument and return types without a
+        // compile-time reference to Web API or System.Net.Http. After creating the type,
+        // store the observer delegate in its static field so the emitted method can call it.
         var assembly = AppDomain.CurrentDomain.DefineDynamicAssembly(
             new AssemblyName("OpenTelemetry.Instrumentation.AspNet.WebApiObserver"),
             AssemblyBuilderAccess.Run);
@@ -249,6 +255,7 @@ internal static class WebApiRouteSelection
         filter.AddInterfaceImplementation(contract);
         var callback = filter.DefineField("callback", observe.GetType(), FieldAttributes.Private | FieldAttributes.Static);
 
+        // The inherited IFilter.AllowMultiple getter pushes false and returns it.
         var allowMultipleImplementation = filter.DefineMethod(allowMultiple.Name, InterfaceMethod | MethodAttributes.SpecialName, typeof(bool), Type.EmptyTypes);
         var il = allowMultipleImplementation.GetILGenerator();
         il.Emit(OpCodes.Ldc_I4_0);
@@ -261,8 +268,16 @@ internal static class WebApiRouteSelection
             execute.ReturnType,
             [parameters[0].ParameterType, parameters[1].ParameterType, parameters[2].ParameterType]);
 
-        // Run the observer before dispatch, then invoke the continuation supplied
-        // by Web API. Returning its task directly preserves cancellation and exceptions.
+        // The generated ExecuteActionFilterAsync body is equivalent to these C# statements.
+        //
+        //     callback(actionContext);
+        //     return continuation();
+        //
+        // Argument 0 is the filter instance. Argument 1 is the action context for the
+        // observer, argument 2 is the cancellation token, and argument 3 is the continuation.
+        // The first Invoke consumes the observer and its context. The continuation takes
+        // no arguments and leaves its task on the stack for Ret. Returning that task
+        // directly preserves Web API's cancellation and exception behavior.
         il = executeImplementation.GetILGenerator();
         il.Emit(OpCodes.Ldsfld, callback);
         il.Emit(OpCodes.Ldarg_1);

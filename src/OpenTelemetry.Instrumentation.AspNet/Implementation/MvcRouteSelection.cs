@@ -165,8 +165,11 @@ internal static class MvcRouteSelection
 
     private static object CreateProvider(Type contract, MethodInfo contractMethod, Type filter, Action<object, object> observe)
     {
-        // Implement the loaded MVC interface at runtime so we can use the application's
-        // MVC version without adding a strong reference or a binding redirect.
+        // Emit a provider type in a separate in-memory assembly. It implements IFilterProvider
+        // from the application's MVC assembly. The emitted method copies the reflected
+        // signature, and DefineMethodOverride binds it to the interface slot.
+        // After creating the type, initialize the static fields with the observer delegate
+        // and an empty array of the application's Filter type. Each call reuses both.
         var assembly = AppDomain.CurrentDomain.DefineDynamicAssembly(
             new AssemblyName("OpenTelemetry.Instrumentation.AspNet.MvcObserver"),
             AssemblyBuilderAccess.Run);
@@ -183,9 +186,14 @@ internal static class MvcRouteSelection
             contractMethod.ReturnType,
             [parameters[0].ParameterType, parameters[1].ParameterType]);
 
-        // MVC calls through IFilterProvider.GetFilters with the framework-selected arguments.
-        // Forward those arguments to the observer and return a reusable empty filter array,
-        // so the observer does not add filters to the action pipeline.
+        // The generated GetFilters body is equivalent to these C# statements.
+        //
+        //     callback(controllerContext, actionDescriptor);
+        //     return emptyFilters;
+        //
+        // Argument 0 is the provider instance. Push the static delegate and arguments 1
+        // and 2 for Invoke. The call consumes all three stack entries and returns void.
+        // Push the empty array for Ret so MVC receives an empty sequence of filters.
         var il = getFilters.GetILGenerator();
         il.Emit(OpCodes.Ldsfld, callback);
         il.Emit(OpCodes.Ldarg_1);
