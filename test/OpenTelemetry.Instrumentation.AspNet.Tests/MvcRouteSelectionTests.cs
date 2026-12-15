@@ -58,6 +58,27 @@ public class MvcRouteSelectionTests
         Assert.Equal("Weather/Task-Weather/{id}", new HttpRequestRouteHelper().GetRouteTemplate(context.Request, context));
     }
 
+    [Theory]
+    [InlineData("forecast", "LegacyWeather/Forecast/{id}")]
+    [InlineData("weekly-weather-async", "LegacyWeather/Weekly-Weather-Async/{id}")]
+    public void UsesCanonicalNamesForLegacyAsyncActions(string requestedAction, string expectedRoute)
+    {
+        var context = CreateContext(requestedAction, "legacyweather");
+        using var controller = new LegacyWeatherController();
+        var controllerContext = new ControllerContext(context, context.Request.RequestContext.RouteData, controller);
+        controller.ControllerContext = controllerContext;
+
+        var controllerDescriptor = new ReflectedAsyncControllerDescriptor(typeof(LegacyWeatherController));
+        var actionDescriptor = Assert.IsType<ReflectedAsyncActionDescriptor>(controllerDescriptor.FindAction(controllerContext, requestedAction));
+        var providers = new FilterProviderCollection();
+        Assert.True(MvcRouteSelection.TryRegister(providers));
+        VerifiedRouteCapture.Enable(context);
+
+        _ = providers.GetFilters(controllerContext, actionDescriptor);
+
+        Assert.Equal(expectedRoute, new HttpRequestRouteHelper().GetRouteTemplate(context.Request, context));
+    }
+
     [Fact]
     public void RegistrationPreservesExistingProviderIteratorAndRefreshesMvcCache()
     {
@@ -91,9 +112,9 @@ public class MvcRouteSelectionTests
         Assert.Equal("Weather/Today/{id}", new HttpRequestRouteHelper().GetRouteTemplate(context.Request, context));
     }
 
-    private static HttpContextWrapper CreateContext(string requestedAction)
+    private static HttpContextWrapper CreateContext(string requestedAction, string requestedController = "weather")
         => new(RouteTestHelper.BuildHttpContext(
-            $"http://localhost/weather/{requestedAction}/10",
+            $"http://localhost/{requestedController}/{requestedAction}/10",
             1,
             "{controller}/{action}/{id}",
             "GET"));
@@ -110,5 +131,25 @@ public class MvcRouteSelectionTests
         [HttpGet]
         [ActionName("Task-Weather")]
         public Task<EmptyResult> GetForecast() => Task.FromResult(new EmptyResult());
+    }
+
+    private sealed class LegacyWeatherController : AsyncController
+    {
+        [HttpGet]
+        public void ForecastAsync()
+        {
+        }
+
+        [HttpGet]
+        public EmptyResult ForecastCompleted() => new();
+
+        [HttpGet]
+        [ActionName("Weekly-Weather-Async")]
+        public void WeeklyForecastAsync()
+        {
+        }
+
+        [HttpGet]
+        public EmptyResult WeeklyForecastCompleted() => new();
     }
 }

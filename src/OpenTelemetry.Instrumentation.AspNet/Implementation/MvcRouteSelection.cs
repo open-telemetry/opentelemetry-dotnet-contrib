@@ -21,6 +21,8 @@ internal static class MvcRouteSelection
     private static readonly PropertyFetcher<object> ControllerDescriptor = new("ControllerDescriptor");
     private static readonly PropertyFetcher<Type> ControllerType = new("ControllerType");
     private static readonly PropertyFetcher<MethodInfo> ActionMethod = new("MethodInfo");
+    private static readonly PropertyFetcher<MethodInfo> TaskActionMethod = new("TaskMethodInfo");
+    private static readonly PropertyFetcher<MethodInfo> LegacyAsyncActionMethod = new("AsyncMethodInfo");
 
     internal static bool TryRegister()
     {
@@ -75,17 +77,18 @@ internal static class MvcRouteSelection
                     return;
                 }
 
-                // Custom descriptors can compute names from request data. Only consume
-                // the reflected method and controller type of stock MVC descriptors.
+                // Only consume method metadata from exact stock MVC descriptors. Older MVC
+                // versions expose each async entry method through its specialized property.
                 var descriptorType = actionDescriptor.GetType();
-                if (descriptorType != reflectedDescriptor &&
-                    descriptorType != taskDescriptor &&
-                    descriptorType != legacyAsyncDescriptor)
+                var actionMethodFetcher = descriptorType switch
                 {
-                    return;
-                }
+                    _ when descriptorType == reflectedDescriptor => ActionMethod,
+                    _ when descriptorType == taskDescriptor => TaskActionMethod,
+                    _ when descriptorType == legacyAsyncDescriptor => LegacyAsyncActionMethod,
+                    _ => null,
+                };
 
-                if (!ActionMethod.TryFetch(actionDescriptor, out var method) ||
+                if (actionMethodFetcher == null || !actionMethodFetcher.TryFetch(actionDescriptor, out var method) ||
                     !ControllerDescriptor.TryFetch(actionDescriptor, out var descriptor) ||
                     (descriptor.GetType() != reflectedController && descriptor.GetType() != asyncController) ||
                     !ControllerType.TryFetch(descriptor, out var controllerType) ||
