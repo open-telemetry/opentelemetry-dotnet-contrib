@@ -4,7 +4,6 @@
 using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
-using OpenTelemetry.Context;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Wcf.Implementation;
 using OpenTelemetry.Instrumentation.Wcf.Tests.Tools;
@@ -315,10 +314,8 @@ public class ClientChannelInstrumentationTests
     [Fact]
     public void AfterRequestCompleted_IsolatesForeignReplyEnrichmentBaggage()
     {
-        const string BaggageSlot = "otel.baggage";
         const string BaggageKey = "wcf-receiver";
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(BaggageSlot);
+        var originalBaggage = Baggage.Current;
         var originalActivity = Activity.Current;
         using var scope = new ActivityScope(enrich: static (activity, eventName, _) =>
         {
@@ -334,7 +331,6 @@ public class ClientChannelInstrumentationTests
 
         try
         {
-            RuntimeContext.SetValue(BaggageSlot, null);
             Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "sender");
             state = ClientChannelInstrumentation.BeforeSendRequest(request, null);
             Assert.NotNull(state.Activity);
@@ -342,22 +338,19 @@ public class ClientChannelInstrumentationTests
 
             Activity.Current = originalActivity;
             using var receiver = new Activity("Receiver").Start();
-            RuntimeContext.SetValue(BaggageSlot, null);
             Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "receiver");
-            var receiverSlot = RuntimeContext.GetValue(BaggageSlot);
 
             ClientChannelInstrumentation.AfterRequestCompleted(reply, state);
 
             Assert.True(state.Activity.IsStopped);
             Assert.Equal("sender", state.Activity.GetTagItem(BaggageKey));
             Assert.Equal("receiver", Baggage.GetBaggage(BaggageKey));
-            Assert.Same(receiverSlot, RuntimeContext.GetValue(BaggageSlot));
             Assert.Same(receiver, Activity.Current);
         }
         finally
         {
             state?.Activity?.Stop();
-            RuntimeContext.SetValue(BaggageSlot, originalSlot);
+            Baggage.Current = originalBaggage;
             Activity.Current = originalActivity;
         }
     }
@@ -365,10 +358,8 @@ public class ClientChannelInstrumentationTests
     [Fact]
     public void Request_RestoresCallerBaggageAfterEnrichment()
     {
-        const string BaggageSlot = "otel.baggage";
         const string BaggageKey = "wcf-caller";
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(BaggageSlot);
+        var originalBaggage = Baggage.Current;
         using var scope = new ActivityScope(enrich: static (_, eventName, _) =>
         {
             if (eventName == WcfEnrichEventNames.BeforeSendRequest)
@@ -379,9 +370,7 @@ public class ClientChannelInstrumentationTests
 
         try
         {
-            RuntimeContext.SetValue(BaggageSlot, null);
             Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "caller");
-            var callerSlot = RuntimeContext.GetValue(BaggageSlot);
             var callerActivity = Activity.Current;
             string? transportBaggage = null;
 
@@ -397,12 +386,11 @@ public class ClientChannelInstrumentationTests
 
             Assert.Equal("enrichment", transportBaggage);
             Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
-            Assert.Same(callerSlot, RuntimeContext.GetValue(BaggageSlot));
             Assert.Same(callerActivity, Activity.Current);
         }
         finally
         {
-            RuntimeContext.SetValue(BaggageSlot, originalSlot);
+            Baggage.Current = originalBaggage;
         }
     }
 

@@ -2,14 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
-using OpenTelemetry.Context;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
 
 internal static class ClientChannelExecutionContext
 {
-    private const string BaggageSlotName = "otel.baggage";
-
     private static readonly Lazy<bool> BaggageFlow = new(DetectBaggageFlow);
     private static readonly Lazy<bool> SuppressionFlow = new(DetectSuppressionFlow);
 
@@ -22,14 +19,7 @@ internal static class ClientChannelExecutionContext
     }
 
     internal static Snapshot Capture()
-    {
-        // Reading Current registers the SDK's runtime context slot before the callback runs.
-        var callerBaggage = Baggage.Current;
-        return new Snapshot(
-            Activity.Current,
-            callerBaggage,
-            ExecutionContext.IsFlowSuppressed());
-    }
+        => new(Activity.Current, Baggage.Current, ExecutionContext.IsFlowSuppressed());
 
     internal static void RunIsolated(Action action)
     {
@@ -62,21 +52,10 @@ internal static class ClientChannelExecutionContext
         }
     }
 
-    internal static void RunWithDetachedBaggage(Action action)
-    {
-        var baggage = Baggage.Current;
-        RunWithBaggageRestoration(() =>
-        {
-            SetDetachedBaggage(baggage);
-            action();
-        });
-    }
-
     internal static void RunWithBaggageRestoration(Action action, bool isolateExecutionContext = true)
     {
-        // Reading Current registers the slot even when the SDK has not yet used baggage.
-        _ = Baggage.Current;
-        var previousBaggageSlot = RuntimeContext.GetValue(BaggageSlotName);
+        // Scoped assignments rely on the SDK's default safe baggage flow.
+        var previousBaggage = Baggage.Current;
         try
         {
             if (isolateExecutionContext)
@@ -90,38 +69,35 @@ internal static class ClientChannelExecutionContext
         }
         finally
         {
-            // Restore the exact previous holder, including when the slot is thread-local.
-            RuntimeContext.SetValue(BaggageSlotName, previousBaggageSlot);
+            // Inline completion and thread-local baggage can change the caller's value.
+            if (Baggage.Current != previousBaggage)
+            {
+                Baggage.Current = previousBaggage;
+            }
         }
-    }
-
-    internal static void SetDetachedBaggage(Baggage baggage)
-    {
-        // Copied contexts can share a mutable SDK holder. Give the action its own holder.
-        RuntimeContext.SetValue(BaggageSlotName, null);
-        Baggage.Current = baggage;
     }
 
     private static bool DetectBaggageFlow()
     {
-        // The global carrier selection can change after the slot is registered. Check whether
-        // a temporary holder survives after the original holder has been restored.
-        var originalSlot = RuntimeContext.GetValue(BaggageSlotName);
-        object? temporarySlot;
-        ExecutionContext context;
+        // The global selector can change after the baggage carrier registers. Capture a
+        // different value and check whether it flows once the original value is restored.
+        var previousBaggage = Baggage.Current;
+        var probeBaggage = previousBaggage.Count == 0
+            ? default(Baggage).SetBaggage("wcf-carrier-probe", "true")
+            : default;
+        ExecutionContext capturedContext;
         try
         {
-            SetDetachedBaggage(default(Baggage).SetBaggage("wcf-carrier-probe", "true"));
-            temporarySlot = RuntimeContext.GetValue(BaggageSlotName);
-            context = CaptureWithFlow();
+            Baggage.Current = probeBaggage;
+            capturedContext = CaptureWithFlow();
         }
         finally
         {
-            RuntimeContext.SetValue(BaggageSlotName, originalSlot);
+            Baggage.Current = previousBaggage;
         }
 
         var flowed = false;
-        ExecutionContext.Run(context, _ => flowed = ReferenceEquals(RuntimeContext.GetValue(BaggageSlotName), temporarySlot), null);
+        ExecutionContext.Run(capturedContext, _ => flowed = Baggage.Current == probeBaggage, null);
         return flowed;
     }
 
@@ -214,7 +190,11 @@ internal static class ClientChannelExecutionContext
                 // the caller's telemetry context.
                 RestoreActivity(restoreCallerContext ? preRequestActivity : null);
 
-                SetDetachedBaggage(restoreCallerBaggage ? preRequestBaggage : Baggage.Current);
+                if (restoreCallerBaggage)
+                {
+                    Baggage.Current = preRequestBaggage;
+                }
+
                 action();
             });
         }

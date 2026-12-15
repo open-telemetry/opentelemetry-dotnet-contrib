@@ -2787,17 +2787,13 @@ public class InstrumentedChannelAsyncCallbackTests
     [InlineData(true)]
     public void End_OutsideCallbackRestoresCallerBaggageWhenSuppressingDownstream(bool duplex)
     {
-        const string BaggageSlot = "otel.baggage";
         const string BaggageKey = "wcf-end";
         var originalOptions = WcfInstrumentationActivitySource.Options;
-        _ = Baggage.Current;
-        var originalBaggageSlot = RuntimeContext.GetValue(BaggageSlot);
+        var originalBaggage = Baggage.Current;
         try
         {
             WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
-            RuntimeContext.SetValue(BaggageSlot, null);
-            Baggage.SetBaggage(BaggageKey, "caller");
-            var callerSlot = RuntimeContext.GetValue(BaggageSlot);
+            Baggage.Current = default(Baggage).SetBaggage(BaggageKey, "caller");
             using var request = CreateOneWayRequest();
 
             void ObserveInnerEnd(IAsyncResult result)
@@ -2822,13 +2818,12 @@ public class InstrumentedChannelAsyncCallbackTests
                 using var reply = channel.EndRequest(result);
             }
 
-            Assert.Same(callerSlot, RuntimeContext.GetValue(BaggageSlot));
             Assert.Equal("caller", Baggage.GetBaggage(BaggageKey));
             Assert.False(Sdk.SuppressInstrumentation);
         }
         finally
         {
-            RuntimeContext.SetValue(BaggageSlot, originalBaggageSlot);
+            Baggage.Current = originalBaggage;
             WcfInstrumentationActivitySource.Options = originalOptions;
         }
     }
@@ -2838,11 +2833,9 @@ public class InstrumentedChannelAsyncCallbackTests
     [InlineData(true)]
     public void End_DeferredCallbackUsesInnerContextWithBeginResult(bool duplex)
     {
-        const string baggageSlotName = "otel.baggage";
         const string baggageKey = "wcf-callback";
         var originalOptions = WcfInstrumentationActivitySource.Options;
-        _ = Baggage.Current;
-        var originalBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
+        var originalBaggage = Baggage.Current;
         try
         {
             var stoppedActivities = new List<Activity>();
@@ -2854,7 +2847,6 @@ public class InstrumentedChannelAsyncCallbackTests
             WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
             using var callerActivity = new Activity("Caller").Start();
             using var request = CreateOneWayRequest();
-            RuntimeContext.SetValue(baggageSlotName, null);
             Baggage.Current = default(Baggage).SetBaggage(baggageKey, "caller");
             ExecutionContext? requestContext = null;
             AsyncCallback? wrappedCallback = null;
@@ -2920,7 +2912,6 @@ public class InstrumentedChannelAsyncCallbackTests
                 requestContext,
                 _ =>
                 {
-                    RuntimeContext.SetValue(baggageSlotName, null);
                     Baggage.Current = default(Baggage).SetBaggage(baggageKey, "dispatcher");
                     wrappedCallback(innerResult);
                 },
@@ -2935,17 +2926,17 @@ public class InstrumentedChannelAsyncCallbackTests
         }
         finally
         {
-            RuntimeContext.SetValue(baggageSlotName, originalBaggageSlot);
+            Baggage.Current = originalBaggage;
             WcfInstrumentationActivitySource.Options = originalOptions;
         }
     }
 
     [Fact]
-    public async Task End_InheritedCallbackRestoresBaggageSlotInRuntimeContextProbes()
+    public async Task End_InheritedCallbackRestoresBaggageInRuntimeContextProbes()
     {
         if (!ConfigureRuntimeContextSlot())
         {
-            await RunInRuntimeContextProbesAsync(nameof(this.End_InheritedCallbackRestoresBaggageSlotInRuntimeContextProbes));
+            await RunInRuntimeContextProbesAsync(nameof(this.End_InheritedCallbackRestoresBaggageInRuntimeContextProbes));
             return;
         }
 
@@ -3003,32 +2994,28 @@ public class InstrumentedChannelAsyncCallbackTests
     }
 
     [Fact]
-    public async Task Snapshot_RestoresDispatcherBaggageSlot()
+    public async Task Snapshot_RestoresDispatcherBaggage()
     {
-        const string baggageSlotName = "otel.baggage";
         if (!ConfigureRuntimeContextSlot())
         {
-            await RunInRuntimeContextProbesAsync(nameof(this.Snapshot_RestoresDispatcherBaggageSlot));
+            await RunInRuntimeContextProbesAsync(nameof(this.Snapshot_RestoresDispatcherBaggage));
             return;
         }
 
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(baggageSlotName);
+        var originalBaggage = Baggage.Current;
         try
         {
-            RuntimeContext.SetValue(baggageSlotName, null);
-            Baggage.Current = Baggage.SetBaggage("wcf-callback", "caller");
-            var callerSlot = RuntimeContext.GetValue(baggageSlotName);
+            Baggage.Current = default(Baggage).SetBaggage("wcf-callback", "caller");
             var snapshot = ClientChannelExecutionContext.Capture();
+            var callerContext = RuntimeContext.ContextSlotType == typeof(AsyncLocalRuntimeContextSlot<>)
+                ? ExecutionContext.Capture()
+                : null;
 
             foreach (var suppressFlow in new[] { false, true })
             {
                 foreach (var throwInCallback in new[] { false, true })
                 {
-                    RuntimeContext.SetValue(baggageSlotName, null);
-                    Baggage.Current = Baggage.SetBaggage("wcf-callback", "dispatcher");
-                    var dispatcherSlot = RuntimeContext.GetValue(baggageSlotName);
-                    Assert.NotSame(callerSlot, dispatcherSlot);
+                    Baggage.Current = default(Baggage).SetBaggage("wcf-callback", "dispatcher");
 
                     void InvokeCallback()
                     {
@@ -3066,16 +3053,18 @@ public class InstrumentedChannelAsyncCallbackTests
                         InvokeCallback();
                     }
 
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(baggageSlotName));
                     Assert.Equal("dispatcher", Baggage.GetBaggage("wcf-callback"));
-                    RuntimeContext.SetValue(baggageSlotName, callerSlot);
-                    Assert.Equal("caller", Baggage.GetBaggage("wcf-callback"));
                 }
+            }
+
+            if (callerContext != null)
+            {
+                ExecutionContext.Run(callerContext, static _ => Assert.Equal("caller", Baggage.GetBaggage("wcf-callback")), null);
             }
         }
         finally
         {
-            RuntimeContext.SetValue(baggageSlotName, originalSlot);
+            Baggage.Current = originalBaggage;
         }
     }
 
@@ -3674,10 +3663,8 @@ public class InstrumentedChannelAsyncCallbackTests
     [Fact]
     public void EndInInnerContext_NestedCallbackKeepsItsOwnBaggage()
     {
-        const string baggageSlotName = "otel.baggage";
         const string baggageKey = "wcf-callback";
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(baggageSlotName);
+        var originalBaggage = Baggage.Current;
         try
         {
             SetBaggage("caller");
@@ -3688,13 +3675,12 @@ public class InstrumentedChannelAsyncCallbackTests
         }
         finally
         {
-            RuntimeContext.SetValue(baggageSlotName, originalSlot);
+            Baggage.Current = originalBaggage;
         }
 
         static void SetBaggage(string value)
         {
-            RuntimeContext.SetValue(baggageSlotName, null);
-            Baggage.Current = Baggage.SetBaggage(baggageKey, value);
+            Baggage.Current = default(Baggage).SetBaggage(baggageKey, value);
         }
 
         static void Dispatch(string dispatcherBaggage, AsyncCallback callback)
@@ -3719,10 +3705,8 @@ public class InstrumentedChannelAsyncCallbackTests
     [Fact]
     public void EndRequest_OnAnotherWorkerKeepsItsOwnActivity()
     {
-        const string baggageSlotName = "otel.baggage";
         const string baggageKey = "wcf-callback";
-        _ = Baggage.Current;
-        var originalBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
+        var originalBaggage = Baggage.Current;
         try
         {
             var stoppedActivities = new List<Activity>();
@@ -3737,8 +3721,7 @@ public class InstrumentedChannelAsyncCallbackTests
             {
                 OnBeginRequest = (callback, result) =>
                 {
-                    RuntimeContext.SetValue(baggageSlotName, null);
-                    Baggage.Current = Baggage.SetBaggage(baggageKey, "dispatcher");
+                    Baggage.Current = default(Baggage).SetBaggage(baggageKey, "dispatcher");
                     using var flowControl = ExecutionContext.SuppressFlow();
                     callback!(result);
                 },
@@ -3761,7 +3744,7 @@ public class InstrumentedChannelAsyncCallbackTests
                         {
                             Assert.NotEqual(callbackThreadId, Environment.CurrentManagedThreadId);
                             Assert.Null(Activity.Current);
-                            Baggage.Current = Baggage.SetBaggage(baggageKey, "worker");
+                            Baggage.Current = default(Baggage).SetBaggage(baggageKey, "worker");
                             using var reply = channel.EndRequest(result);
                             Assert.Equal("worker", Baggage.GetBaggage(baggageKey));
                         },
@@ -3777,17 +3760,15 @@ public class InstrumentedChannelAsyncCallbackTests
         }
         finally
         {
-            RuntimeContext.SetValue(baggageSlotName, originalBaggageSlot);
+            Baggage.Current = originalBaggage;
             WcfInstrumentationActivitySource.Options = null;
         }
     }
 
     private static void AssertInheritedCallbackRestoresInnerTelemetry(bool duplex, bool sampled)
     {
-        const string baggageSlotName = "otel.baggage";
         const string baggageKey = "wcf-callback";
-        _ = Baggage.Current;
-        var originalBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
+        var originalBaggage = Baggage.Current;
         try
         {
             var stoppedActivities = new List<Activity>();
@@ -3806,10 +3787,7 @@ public class InstrumentedChannelAsyncCallbackTests
             var ambient = new AsyncLocal<object?> { Value = callerValue };
             var originalCulture = System.Globalization.CultureInfo.CurrentCulture;
             var dispatcherCulture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR");
-            RuntimeContext.SetValue(baggageSlotName, null);
-            Baggage.Current = Baggage.SetBaggage(baggageKey, "caller");
-            var callerBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
-            object? dispatcherBaggageSlot = null;
+            Baggage.Current = default(Baggage).SetBaggage(baggageKey, "caller");
             IAsyncResult? expectedInnerResult = null;
             Activity? expectedInnerActivity = null;
             var completionCount = 0;
@@ -3822,12 +3800,10 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.Equal(!sampled, ReferenceEquals(parent, expectedInnerActivity));
                 ambient.Value = dispatcherValue;
                 System.Globalization.CultureInfo.CurrentCulture = dispatcherCulture;
-                var previousSlot = RuntimeContext.GetValue(baggageSlotName);
+                var previousBaggage = Baggage.Current;
                 try
                 {
-                    RuntimeContext.SetValue(baggageSlotName, null);
-                    Baggage.Current = Baggage.SetBaggage(baggageKey, "dispatcher");
-                    dispatcherBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
+                    Baggage.Current = default(Baggage).SetBaggage(baggageKey, "dispatcher");
                     using (ExecutionContext.SuppressFlow())
                     {
                         callback!(result);
@@ -3838,16 +3814,15 @@ public class InstrumentedChannelAsyncCallbackTests
                     Assert.True(Sdk.SuppressInstrumentation);
                     Assert.Same(dispatcherValue, ambient.Value);
                     Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
-                    Assert.Same(dispatcherBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
                     Assert.Equal("dispatcher", Baggage.GetBaggage(baggageKey));
                 }
                 finally
                 {
-                    RuntimeContext.SetValue(baggageSlotName, previousSlot);
+                    Baggage.Current = previousBaggage;
                 }
             }
 
-            void AssertCallbackContext(object? callbackBaggageSlot)
+            void AssertCallbackContext()
             {
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Null(ExecutionContext.Capture());
@@ -3855,7 +3830,6 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.True(Sdk.SuppressInstrumentation);
                 Assert.Same(dispatcherValue, ambient.Value);
                 Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
-                Assert.Same(callbackBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
                 Assert.Equal("caller", Baggage.GetBaggage(baggageKey));
             }
 
@@ -3868,7 +3842,6 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.True(Sdk.SuppressInstrumentation);
                 Assert.Same(expectedInnerActivity, Activity.Current);
                 Assert.Equal("dispatcher", Baggage.GetBaggage(baggageKey));
-                Assert.NotSame(dispatcherBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
                 Baggage.Current = Baggage.SetBaggage(baggageKey, "inner-end");
             }
 
@@ -3880,10 +3853,9 @@ public class InstrumentedChannelAsyncCallbackTests
                     request,
                     result =>
                     {
-                        var callbackBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
-                        AssertCallbackContext(callbackBaggageSlot);
+                        AssertCallbackContext();
                         channel.EndSend(result);
-                        AssertCallbackContext(callbackBaggageSlot);
+                        AssertCallbackContext();
                         Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
                         Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
                     },
@@ -3897,10 +3869,9 @@ public class InstrumentedChannelAsyncCallbackTests
                     request,
                     result =>
                     {
-                        var callbackBaggageSlot = RuntimeContext.GetValue(baggageSlotName);
-                        AssertCallbackContext(callbackBaggageSlot);
+                        AssertCallbackContext();
                         using var reply = channel.EndRequest(result);
-                        AssertCallbackContext(callbackBaggageSlot);
+                        AssertCallbackContext();
                         Baggage.Current = Baggage.SetBaggage(baggageKey, "callback");
                         Assert.Equal("callback", Baggage.GetBaggage(baggageKey));
                     },
@@ -3914,25 +3885,22 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.False(ExecutionContext.IsFlowSuppressed());
             Assert.Same(callerValue, ambient.Value);
             Assert.Equal(originalCulture, System.Globalization.CultureInfo.CurrentCulture);
-            Assert.Same(callerBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
             Assert.Equal("caller", Baggage.GetBaggage(baggageKey));
         }
         finally
         {
             WcfInstrumentationActivitySource.Options = null;
-            RuntimeContext.SetValue(baggageSlotName, originalBaggageSlot);
+            Baggage.Current = originalBaggage;
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void VerifyReplyBaggageWithFlowedActivity()
     {
-        const string slotName = "otel.baggage";
         const string key = "wcf-reply";
         var threadLocal = RuntimeContext.ContextSlotType == typeof(ThreadLocalRuntimeContextSlot<>);
 
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(slotName);
+        var originalBaggage = Baggage.Current;
         var originalOptions = WcfInstrumentationActivitySource.Options;
         using var provider = Sdk.CreateTracerProviderBuilder()
             .SetSampler(new AlwaysOnSampler())
@@ -3965,7 +3933,6 @@ public class InstrumentedChannelAsyncCallbackTests
                 },
             };
 
-            RuntimeContext.SetValue(slotName, null);
             Baggage.Current = default(Baggage).SetBaggage(key, "sender");
             using var caller = new Activity("Caller").Start();
             using var request = CreateTwoWayRequest();
@@ -3975,35 +3942,30 @@ public class InstrumentedChannelAsyncCallbackTests
 
             using var reply = CreateReply(request.Headers.MessageId!);
             transport.ReceiveMessage = reply;
-            RuntimeContext.SetValue(slotName, null);
             Baggage.Current = default(Baggage).SetBaggage(key, "dispatcher");
-            var dispatcherSlot = RuntimeContext.GetValue(slotName);
             ExecutionContext.Run(
                 requestContext,
                 _ =>
                 {
                     Assert.Same(requestActivity, Activity.Current);
-                    var priorSlot = RuntimeContext.GetValue(slotName);
                     var priorBaggage = threadLocal ? "dispatcher" : "sender";
                     Assert.Equal(priorBaggage, Baggage.GetBaggage(key));
 
                     Assert.Same(reply, channel.Receive());
                     Assert.Same(caller, Activity.Current);
                     Assert.Equal("sender", replyBaggage);
-                    Assert.Same(priorSlot, RuntimeContext.GetValue(slotName));
                     Assert.Equal(priorBaggage, Baggage.GetBaggage(key));
                 },
                 state: null);
 
             Assert.True(requestActivity.IsStopped);
-            Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
             Assert.Equal("dispatcher", Baggage.GetBaggage(key));
         }
         finally
         {
             transport.RaiseClosed();
             WcfInstrumentationActivitySource.Options = originalOptions;
-            RuntimeContext.SetValue(slotName, originalSlot);
+            Baggage.Current = originalBaggage;
         }
     }
 
@@ -4011,24 +3973,22 @@ public class InstrumentedChannelAsyncCallbackTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void VerifyInheritedCallbackBaggage()
     {
-        const string slotName = "otel.baggage";
         const string key = "wcf-callback";
         var threadLocal = RuntimeContext.ContextSlotType == typeof(ThreadLocalRuntimeContextSlot<>);
 
-        _ = Baggage.Current;
-        var originalSlot = RuntimeContext.GetValue(slotName);
+        var originalBaggage = Baggage.Current;
         using var provider = Sdk.CreateTracerProviderBuilder().AddWcfInstrumentation().Build();
         WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions();
         try
         {
             SetBaggage("caller");
-            var callerSlot = RuntimeContext.GetValue(slotName);
+            var callerBaggage = Baggage.Current;
             var callerContext = ExecutionContext.Capture()!;
-            RuntimeContext.SetValue(slotName, null);
-            object? flowedSlot = null;
-            ExecutionContext.Run(callerContext, _ => flowedSlot = RuntimeContext.GetValue(slotName), state: null);
-            Assert.Equal(!threadLocal, ReferenceEquals(callerSlot, flowedSlot));
-            RuntimeContext.SetValue(slotName, callerSlot);
+            Baggage.Current = default;
+            string? flowedBaggage = null;
+            ExecutionContext.Run(callerContext, _ => flowedBaggage = Baggage.GetBaggage(key), state: null);
+            Assert.Equal(threadLocal ? null : "caller", flowedBaggage);
+            Baggage.Current = callerBaggage;
 
             // The default no longer matches the carrier of the registered baggage slot.
             RuntimeContext.ContextSlotType = threadLocal
@@ -4069,18 +4029,16 @@ public class InstrumentedChannelAsyncCallbackTests
                     {
                         Assert.Equal(foreign, initiatingThreadId != Environment.CurrentManagedThreadId);
                         Assert.Same(requestActivity, Activity.Current);
-                        var previousSlot = RuntimeContext.GetValue(slotName);
+                        var previousBaggage = Baggage.Current;
                         try
                         {
                             SetBaggage("dispatcher");
-                            var dispatcherSlot = RuntimeContext.GetValue(slotName);
                             callback!(dispatcherResult);
-                            Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
                             Assert.Equal("dispatcher", Baggage.GetBaggage(key));
                         }
                         finally
                         {
-                            RuntimeContext.SetValue(slotName, previousSlot);
+                            Baggage.Current = previousBaggage;
                         }
                     }
                 }
@@ -4122,18 +4080,16 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.Equal(2, completedCallbacks);
             }
 
-            Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
             Assert.Equal("caller", Baggage.GetBaggage(key));
         }
         finally
         {
             WcfInstrumentationActivitySource.Options = null;
-            RuntimeContext.SetValue(slotName, originalSlot);
+            Baggage.Current = originalBaggage;
         }
 
         static void SetBaggage(string value)
         {
-            RuntimeContext.SetValue(slotName, null);
             Baggage.Current = default(Baggage).SetBaggage(key, value);
         }
     }

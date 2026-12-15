@@ -143,21 +143,14 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                     Activity.Current = callback.InnerActivity;
                 }
 
-                ClientChannelExecutionContext.SetDetachedBaggage(callback.InnerBaggage);
+                Baggage.Current = callback.InnerBaggage;
             }
 
             using var suppression = this.TelemetryState.BeginDownstreamSuppression();
             end();
         }
 
-        if (ownsCallbackContext)
-        {
-            ClientChannelExecutionContext.RunWithBaggageRestoration(EndWithTelemetry);
-        }
-        else
-        {
-            ClientChannelExecutionContext.RunWithDetachedBaggage(EndWithTelemetry);
-        }
+        ClientChannelExecutionContext.RunWithBaggageRestoration(EndWithTelemetry);
     }
 
     private static CallbackContext? GetActiveCallbackContext()

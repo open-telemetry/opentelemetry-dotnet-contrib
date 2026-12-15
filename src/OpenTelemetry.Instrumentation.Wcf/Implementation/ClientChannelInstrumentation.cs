@@ -131,12 +131,12 @@ internal static class ClientChannelInstrumentation
             return;
         }
 
-        // Activity can flow even when the SDK's baggage slot is thread-local. Always detach
-        // the request's baggage, while retaining inline activity completion for its owning context.
+        // Activity can flow even when baggage is thread-local. Scope the request baggage
+        // while retaining inline activity completion for its owning context.
         ClientChannelExecutionContext.RunWithBaggageRestoration(
             () =>
             {
-                ClientChannelExecutionContext.SetDetachedBaggage(requestBaggage);
+                Baggage.Current = requestBaggage;
                 CompleteRequest(reply, state, activity, exception, completedInRequestContext);
             },
             isolateExecutionContext: !canCompleteInCurrentContext);

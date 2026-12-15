@@ -89,7 +89,7 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
 
         // Enrichment or the inner channel can change Activity.Current while the request is in flight.
         // Isolating the entire call restores the caller's context even if completion sees a different activity.
-        ClientChannelExecutionContext.RunWithDetachedBaggage(ExecuteInChildContext);
+        ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteInChildContext);
         return reply!;
     }
 
@@ -120,7 +120,7 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
             }
         }
 
-        ClientChannelExecutionContext.RunWithDetachedBaggage(ExecuteInChildContext);
+        ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteInChildContext);
 
         return result!;
     }

@@ -283,7 +283,7 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
         try
         {
             // A reply may complete on another caller's thread, even when execution-context flow is suppressed.
-            ClientChannelExecutionContext.RunWithDetachedBaggage(ExecuteInChildContext);
+            ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteInChildContext);
         }
         catch (Exception ex)
         {
