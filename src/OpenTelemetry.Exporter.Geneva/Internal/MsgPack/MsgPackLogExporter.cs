@@ -12,11 +12,6 @@ using OpenTelemetry.Exporter.Geneva.Transports;
 using OpenTelemetry.Internal;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Resources;
-#if NET
-using ResourceFields = System.Collections.Frozen.FrozenDictionary<string, object>;
-#else
-using ResourceFields = System.Collections.Generic.Dictionary<string, object>;
-#endif
 
 namespace OpenTelemetry.Exporter.Geneva.MsgPack;
 
@@ -24,10 +19,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 {
     public const int BUFFER_SIZE = 65360; // the maximum ETW payload (inclusive)
 
-    // At most about 2 MiB of idle buffers above the primary slots.
-    internal const int MaxIdleOverflowBuffers = 32;
-
-    // Test listeners can retain the snapshot after Send returns.
+    // Tests may inspect the payload after the exporter has reused the buffer, so give the listener a copy.
     internal Action<ArraySegment<byte>>? DataTransportListener;
 
     private static readonly string[] LogLevels =
@@ -52,10 +44,9 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
     private readonly byte[] bufferEpilogue;
     private readonly IDataTransport dataTransport;
     private readonly int stringFieldSizeLimitCharCount; // the maximum string size limit for MsgPack strings
-    private readonly Lazy<ResourceFields> prepopulatedFields;
+    private readonly Lazy<KeyValuePair<string, object>[]> prepopulatedFields;
 
-    private SerializationBuffer?[]? availableBuffers = new SerializationBuffer?[GetBufferSlotCount()];
-    private Stack<SerializationBuffer>? overflowBuffers = new();
+    private SerializationBuffer?[]? availableBuffers = new SerializationBuffer?[(2 * Environment.ProcessorCount) + 32];
 
     public MsgPackLogExporter(GenevaExporterOptions options, Func<Resource> resourceProvider)
     {
@@ -128,7 +119,6 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             }
         }
 
-        // Resource callbacks can themselves export. Publish one complete map without locking around user code.
         this.prepopulatedFields = new(
             () => this.CreateResourceFields(resourceProvider(), configuredFields),
             LazyThreadSafetyMode.PublicationOnly);
@@ -195,8 +185,6 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             return;
         }
 
-        Interlocked.Exchange(ref this.overflowBuffers, null);
-
         try
         {
             (this.dataTransport as IDisposable)?.Dispose();
@@ -219,14 +207,41 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
 #endif
 
-        // Prefer a stable slot without retaining anything on the calling thread.
-        var slot = Environment.CurrentManagedThreadId & (buffers.Length - 1);
-        if (Volatile.Read(ref buffers[slot]) is { } preferred && preferred.TryRent())
+        // Search all slots before allocating so even callers on different threads can reuse a single buffer.
+        var slot = Environment.CurrentManagedThreadId % buffers.Length;
+        var empty = -1;
+        for (var i = 0; i < buffers.Length; i++)
         {
-            return preferred;
+            var buffer = Volatile.Read(ref buffers[slot]);
+            if (buffer == null)
+            {
+                if (empty < 0)
+                {
+                    empty = slot;
+                }
+            }
+            else if (buffer.TryRent())
+            {
+                return buffer;
+            }
+
+            slot = slot + 1 == buffers.Length ? 0 : slot + 1;
         }
 
-        return RentSlow(buffers, slot, Volatile.Read(ref this.overflowBuffers));
+        var created = new SerializationBuffer();
+
+        // Concurrent callers can pick the same empty slot. Try the others before giving up on caching.
+        for (var i = 0; empty >= 0 && i < buffers.Length; i++)
+        {
+            if (Interlocked.CompareExchange(ref buffers[empty], created, null) == null)
+            {
+                break;
+            }
+
+            empty = empty + 1 == buffers.Length ? 0 : empty + 1;
+        }
+
+        return created;
     }
 
     internal int SerializeLogRecord(LogRecord logRecord, SerializationBuffer dataForScopes)
@@ -504,59 +519,6 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         return cursor;
     }
 
-    private static int GetBufferSlotCount()
-    {
-        var slots = 2;
-        while (slots < 2 * Environment.ProcessorCount)
-        {
-            slots <<= 1;
-        }
-
-        return slots;
-    }
-
-    private static SerializationBuffer RentSlow(SerializationBuffer?[] buffers, int slot, Stack<SerializationBuffer>? overflow)
-    {
-        // Search all existing buffers before creating one: sequential callers on different
-        // threads should reuse a single buffer.
-        var empty = -1;
-        for (var i = 0; i < buffers.Length; ++i)
-        {
-            if (Volatile.Read(ref buffers[slot]) is { } buffer)
-            {
-                if (buffer.TryRent())
-                {
-                    return buffer;
-                }
-            }
-            else if (empty < 0)
-            {
-                empty = slot;
-            }
-
-            slot = slot + 1 == buffers.Length ? 0 : slot + 1;
-        }
-
-        if (empty < 0 && overflow != null)
-        {
-            lock (overflow)
-            {
-                if (overflow.Count != 0)
-                {
-                    return overflow.Pop();
-                }
-            }
-        }
-
-        var created = new SerializationBuffer();
-        if (empty < 0 || Interlocked.CompareExchange(ref buffers[empty], created, null) != null)
-        {
-            created.OverflowPool = overflow;
-        }
-
-        return created;
-    }
-
     // Maps the Ilogger LogLevel to OpenTelemetry logging level.
     // https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/logs/data-model.md#mapping-of-severitynumber
     // TODO: for improving perf simply do ((int)loglevel * 4) + 1
@@ -579,7 +541,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         _ => 1,
     };
 
-    private ResourceFields CreateResourceFields(Resource resource, Dictionary<string, object> configuredFields)
+    private KeyValuePair<string, object>[] CreateResourceFields(Resource resource, Dictionary<string, object> configuredFields)
     {
         var tempPrepopulatedFields = new Dictionary<string, object>(configuredFields, StringComparer.Ordinal);
         foreach (var resourceAttribute in resource.Attributes)
@@ -658,11 +620,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             }
         }
 
-#if NET
-        return tempPrepopulatedFields.ToFrozenDictionary(StringComparer.Ordinal);
-#else
-        return tempPrepopulatedFields;
-#endif
+        return tempPrepopulatedFields.ToArray();
     }
 
     private void OnProcessScopeForIndividualColumns(LogRecordScope scope, SerializationBuffer stateData)
@@ -728,25 +686,8 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         public ushort EnvPropertiesCount;
         private int inUse = 1;
 
-        public Stack<SerializationBuffer>? OverflowPool { private get; set; }
-
         public bool TryRent() => Interlocked.CompareExchange(ref this.inUse, 1, 0) == 0;
 
-        public void Return()
-        {
-            if (this.OverflowPool is not { } overflow)
-            {
-                Volatile.Write(ref this.inUse, 0);
-                return;
-            }
-
-            lock (overflow)
-            {
-                if (overflow.Count < MaxIdleOverflowBuffers)
-                {
-                    overflow.Push(this);
-                }
-            }
-        }
+        public void Return() => Volatile.Write(ref this.inUse, 0);
     }
 }

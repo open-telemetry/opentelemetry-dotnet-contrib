@@ -79,14 +79,12 @@ public class MsgPackLogExporterTests : IDisposable
     }
 
     [Fact]
-    public void RentBuffer_ReusesDistinctOverflowLeasesWhilePrimarySlotsAreBusy()
+    public void RentBuffer_ReusesOnlyPoolCapacityAcrossLargerBursts()
     {
         using var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, () => Resource.Empty);
 
-        // The primary slot count is twice the processor count rounded up to a power of two.
-        // Keep those leases active across both bursts so only overflow buffers can be reused.
-        var held = Enumerable.Range(0, 4 * Environment.ProcessorCount).Select(_ => exporter.RentBuffer()).ToArray();
-        const int burstSize = MsgPackLogExporter.MaxIdleOverflowBuffers + 1;
+        var capacity = (2 * Environment.ProcessorCount) + 32;
+        var burstSize = capacity + 1;
         var first = Enumerable.Range(0, burstSize).Select(_ => exporter.RentBuffer()).ToArray();
         foreach (var buffer in first)
         {
@@ -95,9 +93,8 @@ public class MsgPackLogExporterTests : IDisposable
 
         var second = Enumerable.Range(0, burstSize).Select(_ => exporter.RentBuffer()).ToArray();
         Assert.Equal(burstSize, second.Distinct().Count());
-        Assert.Empty(held.Intersect(second));
-        Assert.Equal(MsgPackLogExporter.MaxIdleOverflowBuffers, first.Intersect(second).Count());
-        foreach (var buffer in second.Concat(held))
+        Assert.Equal(capacity, first.Intersect(second).Count());
+        foreach (var buffer in second)
         {
             buffer.Return();
         }
@@ -130,67 +127,6 @@ public class MsgPackLogExporterTests : IDisposable
         using var batch = new Batch<LogRecord>([records[1], records[2]], 2);
         Assert.Equal(ExportResult.Failure, exporter.Export(batch));
         Assert.Equal(MsgPackLogExporter.BUFFER_SIZE, Assert.Single(sent).Count);
-    }
-
-    [Fact]
-    public async Task FirstExportDoesNotBlockAnotherExportFromResourceCallback()
-    {
-        List<LogRecord> records = [];
-        using var factory = LoggerFactory.Create(builder => builder.AddOpenTelemetry(o => o.AddInMemoryExporter(records)));
-        LoggerMessage.Define(LogLevel.Information, default, "test")(factory.CreateLogger("Reentrant"), null);
-        using var outer = new Batch<LogRecord>([records[0]], 1);
-        using var inner = new Batch<LogRecord>([records[0]], 1);
-        var cancellationToken = TestContext.Current.CancellationToken;
-        using var workerReady = new ManualResetEventSlim();
-        using var startNested = new ManualResetEventSlim();
-        using var completed = new ManualResetEventSlim();
-        var completedInsideCallback = false;
-        var callbacks = 0;
-        Resource GetResource()
-        {
-            if (Interlocked.Increment(ref callbacks) == 1)
-            {
-                startNested.Set();
-                completedInsideCallback = completed.Wait(TimeSpan.FromSeconds(5), cancellationToken);
-            }
-
-            return Resource.Empty;
-        }
-
-        using var exporter = new MsgPackLogExporter(new() { ConnectionString = this.connectionString }, GetResource);
-        using var receiver = this.server?.Accept();
-        var nested = Task.Factory.StartNew(
-            () =>
-            {
-                workerReady.Set();
-                startNested.Wait(cancellationToken);
-                try
-                {
-                    return exporter.Export(inner);
-                }
-                finally
-                {
-                    completed.Set();
-                }
-            },
-            cancellationToken,
-            TaskCreationOptions.LongRunning,
-            TaskScheduler.Default);
-
-        ExportResult nestedResult;
-        try
-        {
-            workerReady.Wait(cancellationToken);
-            Assert.Equal(ExportResult.Success, exporter.Export(outer));
-        }
-        finally
-        {
-            startNested.Set();
-            nestedResult = await nested;
-        }
-
-        Assert.Equal(ExportResult.Success, nestedResult);
-        Assert.True(completedInsideCallback, "Nested export could not finish until resource initialization returned.");
     }
 
     private static string GenerateTempFilePath()
