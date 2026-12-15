@@ -10,9 +10,6 @@ using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Tests;
 
-// Collectible copies publish the same EF EventSource GUID as the default assembly.
-[CollectionDefinition(nameof(DiagnosticSourceSubscriberTests), DisableParallelization = true)]
-[Collection(nameof(DiagnosticSourceSubscriberTests))]
 public class DiagnosticSourceSubscriberTests
 {
     public enum UnloadTiming
@@ -68,17 +65,11 @@ public class DiagnosticSourceSubscriberTests
     public void DisposedCollectibleProvidersDoNotRetainOtherLoadContexts(bool startCommand)
     {
         using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
-        var remainingContext = new AssemblyLoadContext("EFCore remaining instrumentation", isCollectible: true);
-        try
-        {
-            var reference = UnloadEarlierProvider(source, remainingContext, startCommand);
-            AssertCollected(reference);
-            GC.KeepAlive(source);
-        }
-        finally
-        {
-            remainingContext.Unload();
-        }
+        var remainingReference = UnloadProvidersInOrder(source, startCommand);
+
+        // Wait for this copy so its EventSource cannot affect tests using the default context.
+        AssertCollected(remainingReference);
+        GC.KeepAlive(source);
     }
 
     private static void AssertCollected(WeakReference reference)
@@ -90,6 +81,22 @@ public class DiagnosticSourceSubscriberTests
         }
 
         Assert.False(reference.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference UnloadProvidersInOrder(DiagnosticListener source, bool startCommand)
+    {
+        var remainingContext = new AssemblyLoadContext("EFCore remaining instrumentation", isCollectible: true);
+        try
+        {
+            AssertCollected(UnloadEarlierProvider(source, remainingContext, startCommand));
+        }
+        finally
+        {
+            remainingContext.Unload();
+        }
+
+        return new(remainingContext, trackResurrection: true);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
