@@ -61,8 +61,12 @@ public class InstrumentedChannelAsyncCallbackTests
     {
         var originalOptions = WcfInstrumentationActivitySource.Options;
         var originalPropagator = Propagators.DefaultTextMapPropagator;
+        var originalBaggage = Baggage.Current;
+        var callerBaggage = default(Baggage).SetBaggage("wcf-setup", "caller");
+        var requestBaggage = default(Baggage).SetBaggage("wcf-setup", "request");
+        var baggageAtStop = default(Baggage);
         var stoppedActivities = new List<Activity>();
-        using var listener = ListenToRecordedWcfStops(stoppedActivities);
+        using var listener = ListenToRecordedWcfStops(stoppedActivities, () => baggageAtStop = Baggage.Current);
         using var tracerProvider = Sdk.CreateTracerProviderBuilder()
             .SetSampler(new AlwaysOnSampler())
             .AddWcfInstrumentation()
@@ -72,7 +76,8 @@ public class InstrumentedChannelAsyncCallbackTests
         {
             WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
             var propagationException = new InvalidOperationException("Propagation failed.");
-            Sdk.SetDefaultTextMapPropagator(new ThrowingInjectPropagator(propagationException));
+            Sdk.SetDefaultTextMapPropagator(new ThrowingInjectPropagator(propagationException, requestBaggage));
+            Baggage.Current = callerBaggage;
 
             using var request = CreateTwoWayRequest();
             using var caller = new Activity("Caller").Start();
@@ -116,10 +121,13 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.False(Sdk.SuppressInstrumentation);
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
+                Assert.Equal(requestBaggage, baggageAtStop);
+                Assert.Equal(callerBaggage, Baggage.Current);
             }
         }
         finally
         {
+            Baggage.Current = originalBaggage;
             Sdk.SetDefaultTextMapPropagator(originalPropagator);
             WcfInstrumentationActivitySource.Options = originalOptions;
         }
@@ -4283,7 +4291,7 @@ public class InstrumentedChannelAsyncCallbackTests
         return (callbackContext!, activityReference!);
     }
 
-    private static ActivityListener ListenToRecordedWcfStops(List<Activity> stoppedActivities)
+    private static ActivityListener ListenToRecordedWcfStops(List<Activity> stoppedActivities, Action? onRecordedStop = null)
     {
         var listener = new ActivityListener
         {
@@ -4293,6 +4301,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 if (activity.Recorded)
                 {
                     stoppedActivities.Add(activity);
+                    onRecordedStop?.Invoke();
                 }
             },
         };
@@ -4369,7 +4378,7 @@ public class InstrumentedChannelAsyncCallbackTests
         return reply;
     }
 
-    private sealed class ThrowingInjectPropagator(Exception exception) : TextMapPropagator
+    private sealed class ThrowingInjectPropagator(Exception exception, Baggage requestBaggage) : TextMapPropagator
     {
         public override ISet<string>? Fields => null;
 
@@ -4377,7 +4386,10 @@ public class InstrumentedChannelAsyncCallbackTests
             => context;
 
         public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter)
-            => throw exception;
+        {
+            Baggage.Current = requestBaggage;
+            throw exception;
+        }
     }
 
     private sealed class FakeAsyncResult : IAsyncResult

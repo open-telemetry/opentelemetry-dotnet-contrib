@@ -101,6 +101,7 @@ internal static class ClientChannelInstrumentation
         catch (Exception ex)
         {
             // The channel cannot finish a request whose telemetry setup never returned.
+            state.RequestBaggage = Baggage.Current;
             AfterRequestCompleted(null, state, ex);
             throw;
         }
