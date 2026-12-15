@@ -75,6 +75,7 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
             var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
             try
             {
+                using var suppression = telemetryState.BeginDownstreamSuppression();
                 reply = request();
             }
             catch (Exception ex)
@@ -104,6 +105,7 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
             var asyncCallback = AsyncResultWithTelemetryState.GetAsyncCallback(callback, telemetryState, callerContext, beginInvocation);
             try
             {
+                using var suppression = telemetryState.BeginDownstreamSuppression();
                 result = new AsyncResultWithTelemetryState(beginRequestDelegate(asyncCallback, state), telemetryState);
             }
             catch (Exception ex)

@@ -16,7 +16,7 @@ internal static class ClientChannelInstrumentation
         if (!ShouldInstrumentRequest(request, out var options))
         {
             var filteredState = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true);
-            if (filteredState.SuppressionScope != null)
+            if (filteredState.SuppressDownstreamInstrumentation)
             {
                 filteredState.EnterContext();
             }
@@ -30,6 +30,7 @@ internal static class ClientChannelInstrumentation
 
         // Add RPC and network tags at span creation time so that they are available for sampling decisions.
         // See https://github.com/open-telemetry/semantic-conventions/blob/v1.42.0/docs/rpc/rpc-spans.md.
+        var wasSuppressedAtStart = Sdk.SuppressInstrumentation;
         var activitySource = WcfInstrumentationActivitySource.Get(options);
         var activity = activitySource.StartActivity(
             WcfInstrumentationActivitySource.OutgoingRequestActivityName,
@@ -41,9 +42,10 @@ internal static class ClientChannelInstrumentation
         {
             Activity = activity,
             IsOneWay = actionMetadata.IsOneWay,
+            WasSuppressedAtStart = wasSuppressedAtStart,
         };
 
-        if (activity != null || state.SuppressionScope != null)
+        if (activity != null || state.SuppressDownstreamInstrumentation)
         {
             state.EnterContext();
         }
@@ -55,6 +57,7 @@ internal static class ClientChannelInstrumentation
 
         try
         {
+            using var suppression = state.BeginDownstreamSuppression();
             if (!string.IsNullOrEmpty(action))
             {
                 activity.DisplayName = action;
@@ -119,13 +122,8 @@ internal static class ClientChannelInstrumentation
         state.RequestBaggage = default;
 
         var canCompleteInCurrentContext = state.CanCompleteInCurrentContext;
-        var ownsCurrentSuppression = state.OwnsCurrentSuppression;
+        var completedInRequestContext = state.IsCurrentRequestContext || AsyncResultWithTelemetryState.IsInApplicationCallback(state);
         state.LeaveContext();
-
-        if (ownsCurrentSuppression)
-        {
-            state.RestoreOwnedSuppression();
-        }
 
         if (state.Activity is not Activity activity)
         {
@@ -138,12 +136,17 @@ internal static class ClientChannelInstrumentation
             () =>
             {
                 ClientChannelExecutionContext.SetDetachedBaggage(requestBaggage);
-                CompleteRequest(reply, state, activity, exception);
+                CompleteRequest(reply, state, activity, exception, completedInRequestContext);
             },
             isolateExecutionContext: !canCompleteInCurrentContext);
     }
 
-    private static void CompleteRequest(Message? reply, RequestTelemetryState state, Activity activity, Exception? exception)
+    private static void CompleteRequest(
+        Message? reply,
+        RequestTelemetryState state,
+        Activity activity,
+        Exception? exception,
+        bool completedInRequestContext)
     {
         if (activity.IsStopped)
         {
@@ -213,7 +216,16 @@ internal static class ClientChannelInstrumentation
             }
         }
 
-        activity.Stop();
+        // A transport callback can inherit downstream suppression. Stop this span with the
+        // request's original suppression setting and restore the dispatcher's state afterward.
+        var restoreRequestSuppression = completedInRequestContext
+            && state.SuppressDownstreamInstrumentation
+            && Sdk.SuppressInstrumentation != state.WasSuppressedAtStart;
+        using (restoreRequestSuppression ? SuppressInstrumentationScope.Begin(state.WasSuppressedAtStart) : null)
+        {
+            activity.Stop();
+        }
+
         state.RestoreActivityAfterCompletion(restoreStoppedParent: true);
 
         static bool IsErrorResponse(Exception? exception, Message? reply, bool isOneWay)

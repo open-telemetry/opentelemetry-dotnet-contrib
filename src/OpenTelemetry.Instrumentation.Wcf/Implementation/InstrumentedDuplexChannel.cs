@@ -261,7 +261,10 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
                 telemetryState.IsOneWay = telemetryState.MessageId == null;
             }
 
-            executeSend(telemetryState);
+            using (telemetryState.BeginDownstreamSuppression())
+            {
+                executeSend(telemetryState);
+            }
 
             if (completeOneWay)
             {

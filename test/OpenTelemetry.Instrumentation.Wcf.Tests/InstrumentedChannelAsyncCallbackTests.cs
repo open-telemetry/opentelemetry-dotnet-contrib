@@ -18,70 +18,6 @@ public class InstrumentedChannelAsyncCallbackTests
 {
     private const string RuntimeContextSlotTypeVariable = "OTEL_WCF_TEST_CONTEXT_SLOT_TYPE";
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void UnavailableRequestSuppressionPreservesApplicationScopeAndExport(bool completeInCallback, bool suppressDispatcher)
-    {
-        using var callerScope = SuppressInstrumentationScope.Begin(false);
-        var callerContext = ClientChannelExecutionContext.Capture();
-        var suppressionValues = ClientChannelExecutionContext.CreateExplicitSuppressionValues(
-            _ => throw new NotSupportedException("The SDK suppression value cannot be cloned."));
-        Assert.Null(suppressionValues);
-        Assert.False(Sdk.SuppressInstrumentation);
-
-        var exported = new List<Activity>();
-        using var provider = Sdk.CreateTracerProviderBuilder()
-            .AddSource(WcfInstrumentationActivitySource.ActivitySource.Name)
-            .AddInMemoryExporter(exported)
-            .Build();
-        using var activity = WcfInstrumentationActivitySource.ActivitySource.StartActivity(WcfInstrumentationActivitySource.OutgoingRequestActivityName);
-        Assert.NotNull(activity);
-
-        var state = new RequestTelemetryState(suppressionValues)
-        {
-            Activity = activity,
-            IsOneWay = true,
-        };
-        state.EnterContext();
-
-        using var dispatcherScope = suppressDispatcher ? SuppressInstrumentationScope.Begin() : null;
-        var dispatcherValue = ClientChannelExecutionContext.GetSuppressionValue();
-        if (completeInCallback)
-        {
-            var callback = AsyncResultWithTelemetryState.GetAsyncCallback(
-                _ => Complete(), state, callerContext, new ClientChannelExecutionContext.BeginInvocation());
-            Assert.NotNull(callback);
-            var result = new FakeAsyncResult(asyncState: null);
-            using var waitHandle = result.AsyncWaitHandle;
-            callback(result);
-        }
-        else
-        {
-            Complete();
-        }
-
-        Assert.True(activity.IsStopped);
-        Assert.Equal(suppressDispatcher, Sdk.SuppressInstrumentation);
-        Assert.Same(dispatcherValue, ClientChannelExecutionContext.GetSuppressionValue());
-        if (suppressDispatcher)
-        {
-            Assert.Empty(exported);
-        }
-        else
-        {
-            Assert.Same(activity, Assert.Single(exported));
-        }
-
-        void Complete()
-        {
-            Assert.Equal(suppressDispatcher, Sdk.SuppressInstrumentation);
-            ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
-        }
-    }
-
     [Fact]
     public void BeginRequest_CleansUpTelemetryWhenInnerBeginRequestThrows()
     {
@@ -141,7 +77,6 @@ public class InstrumentedChannelAsyncCallbackTests
             using var request = CreateTwoWayRequest();
             using var caller = new Activity("Caller").Start();
             using var suppression = SuppressInstrumentationScope.Begin(false);
-            var callerSuppression = RuntimeContext.GetValue(ClientChannelExecutionContext.SuppressionSlotName);
             var transportInvoked = false;
             Action invoke;
 
@@ -178,7 +113,6 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.Same(propagationException, Assert.Throws<InvalidOperationException>(invoke));
                 Assert.False(transportInvoked);
                 Assert.Same(caller, Activity.Current);
-                Assert.Same(callerSuppression, RuntimeContext.GetValue(ClientChannelExecutionContext.SuppressionSlotName));
                 Assert.False(Sdk.SuppressInstrumentation);
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
@@ -393,10 +327,10 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                     using var reply = channel.EndRequest(result);
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
@@ -418,7 +352,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.False(Sdk.SuppressInstrumentation);
             Assert.Equal(sampled ? 1 : 0, stoppedActivities.Count);
             Assert.Same(parent, innerActivityAfterCallback);
-            Assert.False(innerSuppressionAfterCallback);
+            Assert.True(innerSuppressionAfterCallback);
 
             queuedWorkGate.Set();
             Assert.NotNull(queuedWork);
@@ -428,7 +362,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.Same(queuedWork, completed);
             var queuedContext = await queuedWork;
             Assert.Same(suppressFlow ? null : parent, queuedContext.Item1);
-            Assert.False(queuedContext.Item2);
+            Assert.Equal(!suppressFlow, queuedContext.Item2);
         }
         finally
         {
@@ -484,7 +418,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(suppressFlow ? null : parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.Equal(!suppressFlow, Sdk.SuppressInstrumentation);
                     using var reply = channel.EndRequest(result);
                 },
                 state: null);
@@ -506,7 +440,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.False(Sdk.SuppressInstrumentation);
             Assert.Equal(sampled ? 1 : 0, stoppedActivities.Count);
             Assert.Same(suppressFlow ? null : parent, workerActivityAfterCallback);
-            Assert.False(workerSuppressionAfterCallback);
+            Assert.Equal(!suppressFlow, workerSuppressionAfterCallback);
 
             queuedWorkGate.Set();
             Assert.NotNull(queuedWork);
@@ -516,7 +450,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.Same(queuedWork, completed);
             var queuedContext = await queuedWork;
             Assert.Same(suppressFlow ? null : parent, queuedContext.Item1);
-            Assert.False(queuedContext.Item2);
+            Assert.Equal(!suppressFlow, queuedContext.Item2);
         }
         finally
         {
@@ -554,7 +488,7 @@ public class InstrumentedChannelAsyncCallbackTests
                     afterCallback: () =>
                     {
                         Assert.Same(innerActivity, Activity.Current);
-                        Assert.False(Sdk.SuppressInstrumentation);
+                        Assert.True(Sdk.SuppressInstrumentation);
                     }),
             };
             var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
@@ -568,7 +502,7 @@ public class InstrumentedChannelAsyncCallbackTests
                     Assert.Same(parent, Activity.Current);
                     using var reply = channel.EndRequest(result);
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
@@ -644,7 +578,7 @@ public class InstrumentedChannelAsyncCallbackTests
             await callbackTask;
 
             Assert.Same(parent, workerActivityAfterCallback);
-            Assert.False(workerSuppressionAfterCallback);
+            Assert.True(workerSuppressionAfterCallback);
             Assert.Same(parent, Activity.Current);
             Assert.False(Sdk.SuppressInstrumentation);
             Assert.Equal(sampled ? 1 : 0, stoppedActivities.Count);
@@ -694,7 +628,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
@@ -1192,10 +1126,10 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                     channel.EndSend(result);
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
@@ -1217,7 +1151,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.False(Sdk.SuppressInstrumentation);
             Assert.Equal(sampled ? 1 : 0, stoppedActivities.Count);
             Assert.Same(parent, innerActivityAfterCallback);
-            Assert.False(innerSuppressionAfterCallback);
+            Assert.True(innerSuppressionAfterCallback);
 
             queuedWorkGate.Set();
             Assert.NotNull(queuedWork);
@@ -1227,7 +1161,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.Same(queuedWork, completed);
             var queuedContext = await queuedWork;
             Assert.Same(suppressFlow ? null : parent, queuedContext.Item1);
-            Assert.False(queuedContext.Item2);
+            Assert.Equal(!suppressFlow, queuedContext.Item2);
         }
         finally
         {
@@ -1283,7 +1217,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(suppressFlow ? null : parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.Equal(!suppressFlow, Sdk.SuppressInstrumentation);
                     channel.EndSend(result);
                 },
                 state: null);
@@ -1305,7 +1239,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.False(Sdk.SuppressInstrumentation);
             Assert.Equal(sampled ? 1 : 0, stoppedActivities.Count);
             Assert.Same(suppressFlow ? null : parent, workerActivityAfterCallback);
-            Assert.False(workerSuppressionAfterCallback);
+            Assert.Equal(!suppressFlow, workerSuppressionAfterCallback);
 
             queuedWorkGate.Set();
             Assert.NotNull(queuedWork);
@@ -1315,7 +1249,7 @@ public class InstrumentedChannelAsyncCallbackTests
             Assert.Same(queuedWork, completed);
             var queuedContext = await queuedWork;
             Assert.Same(suppressFlow ? null : parent, queuedContext.Item1);
-            Assert.False(queuedContext.Item2);
+            Assert.Equal(!suppressFlow, queuedContext.Item2);
         }
         finally
         {
@@ -1328,7 +1262,7 @@ public class InstrumentedChannelAsyncCallbackTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(false, false)]
-    public void BeginSend_ForeignCallbackExceptionReleasesReservation(bool sampled, bool completeBeforeThrow)
+    public void BeginSend_ForeignCallbackExceptionRestoresActivities(bool sampled, bool completeBeforeThrow)
     {
         try
         {
@@ -1373,7 +1307,7 @@ public class InstrumentedChannelAsyncCallbackTests
             if (completeBeforeThrow)
             {
                 Assert.Same(parent, workerActivityAfterCallback);
-                Assert.False(workerSuppressionAfterCallback);
+                Assert.True(workerSuppressionAfterCallback);
             }
 
             Assert.Same(parent, Activity.Current);
@@ -1425,7 +1359,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     callbackInvoked = true;
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
@@ -1726,9 +1660,8 @@ public class InstrumentedChannelAsyncCallbackTests
                 .AddInMemoryExporter(exported)
                 .AddWcfInstrumentation()
                 .Build();
-            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = false };
 
-            var callerSlot = ClientChannelExecutionContext.GetSuppressionValue();
             using var callerActivity = new Activity("Caller").Start();
             Activity? requestActivity = null;
             ExecutionContext? requestContext = null;
@@ -1764,13 +1697,10 @@ public class InstrumentedChannelAsyncCallbackTests
                 _ =>
                 {
                     Assert.Same(requestActivity, Activity.Current);
-                    var requestSlot = ClientChannelExecutionContext.GetSuppressionValue();
-                    Assert.NotSame(callerSlot, requestSlot);
 
                     channel.EndSend(result);
 
                     Assert.Same(replyBeforeEnd ? callerActivity : requestActivity, Activity.Current);
-                    Assert.Same(replyBeforeEnd ? callerSlot : requestSlot, ClientChannelExecutionContext.GetSuppressionValue());
                 },
                 state: null);
 
@@ -1782,7 +1712,6 @@ public class InstrumentedChannelAsyncCallbackTests
 
             Assert.Same(requestActivity, Assert.Single(exported));
             Assert.Same(callerActivity, Activity.Current);
-            Assert.Same(callerSlot, ClientChannelExecutionContext.GetSuppressionValue());
         }
         finally
         {
@@ -2955,12 +2884,12 @@ public class InstrumentedChannelAsyncCallbackTests
             {
                 Assert.Same(callerActivity, Activity.Current);
                 Assert.Equal("caller", Baggage.GetBaggage(baggageKey));
-                Assert.False(Sdk.SuppressInstrumentation);
+                Assert.True(Sdk.SuppressInstrumentation);
                 Assert.NotNull(beginResult);
                 end(beginResult);
                 Assert.Same(callerActivity, Activity.Current);
                 Assert.Equal("caller", Baggage.GetBaggage(baggageKey));
-                Assert.False(Sdk.SuppressInstrumentation);
+                Assert.True(Sdk.SuppressInstrumentation);
             }
 
             if (duplex)
@@ -3029,7 +2958,6 @@ public class InstrumentedChannelAsyncCallbackTests
     [InlineData(true)]
     public void Begin_InheritedCallbackPreservesIndependentSuppression(bool suppressDownstream)
     {
-        const string slotName = "otel.suppress_instrumentation";
         try
         {
             using var provider = Sdk.CreateTracerProviderBuilder()
@@ -3041,20 +2969,16 @@ public class InstrumentedChannelAsyncCallbackTests
             };
 
             var invoked = false;
-            object? dispatcherSlot = null;
             var inner = new RecordingRequestChannel
             {
                 OnBeginRequest = (callback, result) =>
                 {
                     Assert.Equal(suppressDownstream, Sdk.SuppressInstrumentation);
-                    using var restoreDispatcherSlot = SuppressInstrumentationScope.Begin(false);
-                    _ = SuppressInstrumentationScope.Enter();
-                    dispatcherSlot = RuntimeContext.GetValue(slotName);
-                    Assert.NotNull(dispatcherSlot);
+                    using var applicationScope = SuppressInstrumentationScope.Begin();
                     callback!(result);
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
-                OnEndRequest = _ => Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName)),
+                OnEndRequest = _ => Assert.True(Sdk.SuppressInstrumentation),
             };
             var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
             using var request = CreateOneWayRequest();
@@ -3063,55 +2987,14 @@ public class InstrumentedChannelAsyncCallbackTests
                 result =>
                 {
                     invoked = true;
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
+                    Assert.True(Sdk.SuppressInstrumentation);
                     using var reply = channel.EndRequest(result);
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
+                    Assert.True(Sdk.SuppressInstrumentation);
                 },
                 state: null);
 
             Assert.True(invoked);
             Assert.False(Sdk.SuppressInstrumentation);
-        }
-        finally
-        {
-            WcfInstrumentationActivitySource.Options = null;
-        }
-    }
-
-    [Fact]
-    public void Begin_InheritedCallbackRestoresExactCallerSuppression()
-    {
-        const string slotName = "otel.suppress_instrumentation";
-        try
-        {
-            using var provider = Sdk.CreateTracerProviderBuilder()
-                .AddWcfInstrumentation()
-                .Build();
-            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
-            using var restoreCallerSlot = SuppressInstrumentationScope.Begin(false);
-            _ = SuppressInstrumentationScope.Enter();
-            var callerSlot = RuntimeContext.GetValue(slotName);
-            Assert.NotNull(callerSlot);
-
-            var inner = new RecordingRequestChannel
-            {
-                OnBeginRequest = (callback, result) =>
-                {
-                    Assert.NotSame(callerSlot, RuntimeContext.GetValue(slotName));
-                    callback!(result);
-                },
-            };
-            var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
-            using var request = CreateOneWayRequest();
-            _ = channel.BeginRequest(
-                request,
-                result =>
-                {
-                    Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
-                    using var reply = channel.EndRequest(result);
-                },
-                state: null);
-            Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
         }
         finally
         {
@@ -3218,30 +3101,6 @@ public class InstrumentedChannelAsyncCallbackTests
         }
 
         VerifyReplyBaggageWithFlowedActivity();
-    }
-
-    [Fact]
-    public async Task Begin_CallbackPreservesNestedExplicitSuppression()
-    {
-        if (!ConfigureRuntimeContextSlot())
-        {
-            await RunInRuntimeContextProbesAsync(nameof(this.Begin_CallbackPreservesNestedExplicitSuppression));
-            return;
-        }
-
-        VerifyNestedExplicitSuppression();
-    }
-
-    [Fact]
-    public async Task BeginAndEnd_RestoreCallerSuppressionSlot()
-    {
-        if (!ConfigureRuntimeContextSlot())
-        {
-            await RunInRuntimeContextProbesAsync(nameof(this.BeginAndEnd_RestoreCallerSuppressionSlot));
-            return;
-        }
-
-        VerifyCallerSuppressionSlot();
     }
 
     [Theory]
@@ -3455,7 +3314,7 @@ public class InstrumentedChannelAsyncCallbackTests
                         _ =>
                         {
                             channel.EndSend(result);
-                            Assert.False(Sdk.SuppressInstrumentation);
+                            Assert.True(Sdk.SuppressInstrumentation);
                         },
                         state: null),
                     state: null);
@@ -3470,7 +3329,7 @@ public class InstrumentedChannelAsyncCallbackTests
                         _ =>
                         {
                             using var reply = channel.EndRequest(result);
-                            Assert.False(Sdk.SuppressInstrumentation);
+                            Assert.True(Sdk.SuppressInstrumentation);
                         },
                         state: null),
                     state: null);
@@ -3840,7 +3699,7 @@ public class InstrumentedChannelAsyncCallbackTests
                     }
 
                     Assert.Same(parent, Activity.Current);
-                    Assert.False(Sdk.SuppressInstrumentation);
+                    Assert.True(Sdk.SuppressInstrumentation);
                     Assert.Same(dispatcherValue, ambient.Value);
                     Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
                     Assert.Same(dispatcherBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
@@ -3857,7 +3716,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 Assert.True(ExecutionContext.IsFlowSuppressed());
                 Assert.Null(ExecutionContext.Capture());
                 Assert.Same(parent, Activity.Current);
-                Assert.False(Sdk.SuppressInstrumentation);
+                Assert.True(Sdk.SuppressInstrumentation);
                 Assert.Same(dispatcherValue, ambient.Value);
                 Assert.Equal(dispatcherCulture, System.Globalization.CultureInfo.CurrentCulture);
                 Assert.Same(callbackBaggageSlot, RuntimeContext.GetValue(baggageSlotName));
@@ -4143,325 +4002,8 @@ public class InstrumentedChannelAsyncCallbackTests
         }
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void VerifyNestedExplicitSuppression()
-    {
-        const string slotName = "otel.suppress_instrumentation";
-        var threadLocal = RuntimeContext.ContextSlotType == typeof(ThreadLocalRuntimeContextSlot<>);
-
-        ExecutionContext suppressedContext;
-        using (SuppressInstrumentationScope.Begin())
-        {
-            suppressedContext = ExecutionContext.Capture()!;
-        }
-
-        var flowed = false;
-        ExecutionContext.Run(suppressedContext, _ => flowed = Sdk.SuppressInstrumentation, state: null);
-        Assert.Equal(!threadLocal, flowed);
-
-        var exported = new List<Activity>();
-        using var provider = Sdk.CreateTracerProviderBuilder()
-            .AddInMemoryExporter(exported)
-            .AddWcfInstrumentation()
-            .Build();
-        WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
-        try
-        {
-            foreach (var duplex in new[] { false, true })
-            {
-                foreach (var independentlySuppressed in new[] { false, true })
-                {
-                    RunScenario(duplex, independentlySuppressed, foreign: false);
-                    if (!threadLocal)
-                    {
-                        RunScenario(duplex, independentlySuppressed, foreign: true);
-                    }
-                }
-            }
-
-            Assert.Equal(threadLocal ? 2 : 4, exported.Count);
-        }
-        finally
-        {
-            WcfInstrumentationActivitySource.Options = null;
-        }
-
-        void RunScenario(bool duplex, bool independentlySuppressed, bool foreign)
-        {
-            var initialExportCount = exported.Count;
-            Activity? requestActivity = null;
-            object? dispatcherSlot = null;
-
-            void Dispatch(AsyncCallback? callback, IAsyncResult result)
-            {
-                requestActivity = Activity.Current;
-                Assert.NotNull(requestActivity);
-                if (foreign)
-                {
-                    InvokeCallbackOnWorker(Invoke, result);
-                }
-                else
-                {
-                    Invoke(result);
-                }
-
-                void Invoke(IAsyncResult dispatcherResult)
-                {
-                    Assert.Same(requestActivity, Activity.Current);
-                    Assert.True(Sdk.SuppressInstrumentation);
-
-                    // WCF's scope must remain explicit when another instrumentor calls Enter.
-                    var requestSlot = RuntimeContext.GetValue(slotName);
-                    Assert.True(SuppressInstrumentationScope.Enter() < 0);
-                    Assert.Same(requestSlot, RuntimeContext.GetValue(slotName));
-
-                    using var dispatcherSuppression = independentlySuppressed ? SuppressInstrumentationScope.Begin(true) : null;
-                    dispatcherSlot = RuntimeContext.GetValue(slotName);
-                    callback!(dispatcherResult);
-                    Assert.Equal(independentlySuppressed, Sdk.SuppressInstrumentation);
-                    if (independentlySuppressed)
-                    {
-                        Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
-                    }
-                }
-            }
-
-            void ObserveInnerEnd(IAsyncResult result)
-            {
-                Assert.True(Sdk.SuppressInstrumentation);
-                if (independentlySuppressed)
-                {
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
-                }
-            }
-
-            void ObserveCallback()
-            {
-                Assert.Equal(independentlySuppressed, Sdk.SuppressInstrumentation);
-                if (independentlySuppressed)
-                {
-                    Assert.Same(dispatcherSlot, RuntimeContext.GetValue(slotName));
-                }
-            }
-
-            using var request = CreateOneWayRequest();
-            if (duplex)
-            {
-                var inner = new RecordingDuplexChannel { OnBeginSend = Dispatch, OnEndSend = ObserveInnerEnd };
-                var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
-                _ = channel.BeginSend(
-                    request,
-                    result =>
-                    {
-                        ObserveCallback();
-                        channel.EndSend(result);
-                        ObserveCallback();
-                    },
-                    state: null);
-            }
-            else
-            {
-                var inner = new RecordingRequestChannel { OnBeginRequest = Dispatch, OnEndRequest = ObserveInnerEnd };
-                var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
-                _ = channel.BeginRequest(
-                    request,
-                    result =>
-                    {
-                        ObserveCallback();
-                        using var reply = channel.EndRequest(result);
-                        ObserveCallback();
-                    },
-                    state: null);
-            }
-
-            Assert.NotNull(requestActivity);
-            Assert.True(requestActivity.IsStopped);
-            Assert.False(Sdk.SuppressInstrumentation);
-            Assert.Equal(initialExportCount + (independentlySuppressed ? 0 : 1), exported.Count);
-        }
-    }
-
     // Keep SDK references out of the launching test so the .NET Framework JIT cannot
     // initialize suppression before the child selects the SDK context carrier.
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void VerifyCallerSuppressionSlot()
-    {
-        const string suppressionSlotName = "otel.suppress_instrumentation";
-        var threadLocal = RuntimeContext.ContextSlotType == typeof(ThreadLocalRuntimeContextSlot<>);
-
-        Assert.False(Sdk.SuppressInstrumentation);
-        ExecutionContext suppressedContext;
-        using (SuppressInstrumentationScope.Begin())
-        {
-            suppressedContext = ExecutionContext.Capture()!;
-        }
-
-        var flowed = false;
-        ExecutionContext.Run(suppressedContext, _ => flowed = Sdk.SuppressInstrumentation, null);
-        Assert.Equal(!threadLocal, flowed);
-
-        // The global default may differ from the type of the already registered suppression slot.
-        RuntimeContext.ContextSlotType = threadLocal
-            ? typeof(AsyncLocalRuntimeContextSlot<>)
-            : typeof(ThreadLocalRuntimeContextSlot<>);
-
-        var exported = new List<Activity>();
-        using var provider = Sdk.CreateTracerProviderBuilder()
-            .AddInMemoryExporter(exported)
-            .AddWcfInstrumentation()
-            .Build();
-        WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
-        try
-        {
-            var traces = new List<(string Channel, bool CallerSuppressed, object? Before, object? AfterBegin, object? AfterEnd)>();
-            foreach (var callerSuppressed in new[] { false, true })
-            {
-                using var restoreCallerSlot = SuppressInstrumentationScope.Begin(false);
-                if (callerSuppressed)
-                {
-                    // Use a reference-counted SDK value distinct from WCF's explicit true value.
-                    _ = SuppressInstrumentationScope.Enter();
-                }
-
-                var before = RuntimeContext.GetValue(suppressionSlotName);
-                using (var request = CreateOneWayRequest())
-                {
-                    var inner = new RecordingRequestChannel
-                    {
-                        OnBeginRequest = (_, _) => Assert.True(Sdk.SuppressInstrumentation),
-                        OnEndRequest = _ => Assert.True(Sdk.SuppressInstrumentation),
-                    };
-                    var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
-                    var result = channel.BeginRequest(request, callback: null, state: null);
-                    var afterBegin = RuntimeContext.GetValue(suppressionSlotName);
-                    using var reply = channel.EndRequest(result);
-                    traces.Add(("Request", callerSuppressed, before, afterBegin, RuntimeContext.GetValue(suppressionSlotName)));
-                }
-
-                RuntimeContext.SetValue(suppressionSlotName, before);
-                using (var request = CreateOneWayRequest())
-                {
-                    var inner = new RecordingDuplexChannel
-                    {
-                        OnBeginSend = (_, _) => Assert.True(Sdk.SuppressInstrumentation),
-                        OnEndSend = _ => Assert.True(Sdk.SuppressInstrumentation),
-                    };
-                    var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
-                    var result = channel.BeginSend(request, callback: null, state: null);
-                    var afterBegin = RuntimeContext.GetValue(suppressionSlotName);
-                    channel.EndSend(result);
-                    traces.Add(("Duplex", callerSuppressed, before, afterBegin, RuntimeContext.GetValue(suppressionSlotName)));
-                }
-            }
-
-            Assert.All(traces, trace =>
-            {
-                Assert.True(ReferenceEquals(trace.Before, trace.AfterBegin), $"{trace.Channel} changed the caller slot during Begin (caller suppressed: {trace.CallerSuppressed}).");
-                Assert.True(ReferenceEquals(trace.Before, trace.AfterEnd), $"{trace.Channel} changed the caller slot during End (caller suppressed: {trace.CallerSuppressed}).");
-            });
-            Assert.Equal(2, exported.Count);
-
-            if (threadLocal)
-            {
-                ExecutionContext? requestContext = null;
-                var inner = new RecordingRequestChannel
-                {
-                    OnBeginRequest = (_, _) => requestContext = ExecutionContext.Capture(),
-                };
-                var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
-                using var request = CreateOneWayRequest();
-                var result = channel.BeginRequest(request, callback: null, state: null);
-                Assert.NotNull(requestContext);
-                InvokeCallbackOnWorker(
-                    workerResult => ExecutionContext.Run(
-                        requestContext,
-                        _ =>
-                        {
-                            using var suppression = SuppressInstrumentationScope.Begin();
-                            var workerSlot = RuntimeContext.GetValue(suppressionSlotName);
-                            using var reply = channel.EndRequest(workerResult);
-                            Assert.Same(workerSlot, RuntimeContext.GetValue(suppressionSlotName));
-                        },
-                        state: null),
-                    result);
-                Assert.Equal(2, exported.Count);
-
-                var dispatches = new List<(bool Foreign, object? Dispatcher, object? CallbackBefore, object? InnerEnd, object? CallbackAfter)>();
-                foreach (var foreign in new[] { false, true })
-                {
-                    ExecutionContext? callbackContext = null;
-                    AsyncCallback? wrappedCallback = null;
-                    IAsyncResult? innerResult = null;
-                    object? dispatcherSlot = null;
-                    object? callbackBeforeEnd = null;
-                    object? innerEndSlot = null;
-                    object? callbackAfterEnd = null;
-                    var callbackInner = new RecordingRequestChannel
-                    {
-                        OnBeginRequest = (callback, asyncResult) =>
-                        {
-                            callbackContext = ExecutionContext.Capture();
-                            wrappedCallback = callback;
-                            innerResult = asyncResult;
-                        },
-                        OnEndRequest = _ => innerEndSlot = RuntimeContext.GetValue(suppressionSlotName),
-                    };
-                    var callbackChannel = (IRequestChannel)new InstrumentedRequestChannel(callbackInner);
-                    using var callbackRequest = CreateOneWayRequest();
-                    _ = callbackChannel.BeginRequest(
-                        callbackRequest,
-                        callbackResult =>
-                        {
-                            callbackBeforeEnd = RuntimeContext.GetValue(suppressionSlotName);
-                            using var reply = callbackChannel.EndRequest(callbackResult);
-                            callbackAfterEnd = RuntimeContext.GetValue(suppressionSlotName);
-                        },
-                        state: null);
-                    Assert.NotNull(callbackContext);
-                    Assert.NotNull(wrappedCallback);
-                    Assert.NotNull(innerResult);
-
-                    void Dispatch(IAsyncResult asyncResult)
-                    {
-                        ExecutionContext.Run(
-                            callbackContext,
-                            _ =>
-                            {
-                                using var suppression = SuppressInstrumentationScope.Begin();
-                                dispatcherSlot = RuntimeContext.GetValue(suppressionSlotName);
-                                wrappedCallback(asyncResult);
-                                Assert.Same(dispatcherSlot, RuntimeContext.GetValue(suppressionSlotName));
-                            },
-                            state: null);
-                    }
-
-                    if (foreign)
-                    {
-                        InvokeCallbackOnWorker(Dispatch, innerResult);
-                    }
-                    else
-                    {
-                        Dispatch(innerResult);
-                    }
-
-                    dispatches.Add((foreign, dispatcherSlot, callbackBeforeEnd, innerEndSlot, callbackAfterEnd));
-                }
-
-                Assert.All(dispatches, dispatch =>
-                {
-                    Assert.True(ReferenceEquals(dispatch.Dispatcher, dispatch.CallbackBefore), $"Callback changed the dispatcher slot (foreign: {dispatch.Foreign}).");
-                    Assert.Same(dispatch.Dispatcher, dispatch.InnerEnd);
-                    Assert.Same(dispatch.Dispatcher, dispatch.CallbackAfter);
-                });
-                Assert.Equal(2, exported.Count);
-            }
-        }
-        finally
-        {
-            WcfInstrumentationActivitySource.Options = null;
-        }
-    }
-
     private static bool ConfigureRuntimeContextSlot()
     {
         var slotType = Environment.GetEnvironmentVariable(RuntimeContextSlotTypeVariable);

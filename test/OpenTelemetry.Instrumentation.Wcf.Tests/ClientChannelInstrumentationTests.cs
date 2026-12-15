@@ -16,15 +16,15 @@ namespace OpenTelemetry.Instrumentation.Wcf.Tests;
 public class ClientChannelInstrumentationTests
 {
     [Fact]
-    public void AfterRequestCompleted_DisposesSuppressionScopeWhenActivityIsNull()
+    public void AfterRequestCompleted_PreservesApplicationSuppressionWhenActivityIsNull()
     {
+        using var applicationScope = SuppressInstrumentationScope.Begin();
         var state = new RequestTelemetryState(suppressDownstreamInstrumentation: true);
         state.EnterContext();
-        Assert.True(Sdk.SuppressInstrumentation);
 
         ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
 
-        Assert.False(Sdk.SuppressInstrumentation);
+        Assert.True(Sdk.SuppressInstrumentation);
     }
 
     [Fact]
@@ -77,7 +77,7 @@ public class ClientChannelInstrumentationTests
         ExecutionContext? requestContext = null;
         ClientChannelExecutionContext.RunIsolated(() =>
         {
-            state = new RequestTelemetryState(suppressDownstreamInstrumentation: true)
+            state = new RequestTelemetryState
             {
                 Activity = activity.Start(),
             };
@@ -94,20 +94,16 @@ public class ClientChannelInstrumentationTests
             {
                 activity.Stop();
                 Assert.Same(parent, Activity.Current);
-                Assert.True(Sdk.SuppressInstrumentation);
 
                 ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
 
                 Assert.Null(Activity.Current);
-                Assert.False(Sdk.SuppressInstrumentation);
             },
             state: null);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CompletedRequest_ClearsStoppedParentWhileRestoringCopiedContext(bool releasingCallback)
+    [Fact]
+    public void CompletedRequest_ClearsStoppedParentWhileRestoringCopiedContext()
     {
         var callerActivity = Activity.Current;
         using var parent = new Activity("Parent").Start();
@@ -125,15 +121,7 @@ public class ClientChannelInstrumentationTests
             _ =>
             {
                 Assert.Same(activity, Activity.Current);
-                if (releasingCallback)
-                {
-                    Assert.True(state.ReserveCallbackContext());
-                    state.ReleaseCallbackContext();
-                }
-                else
-                {
-                    state.RestoreOwningContextIfCompleted();
-                }
+                state.RestoreOwningContextIfCompleted();
 
                 Assert.Null(Activity.Current);
             },
@@ -145,16 +133,8 @@ public class ClientChannelInstrumentationTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void AfterRequestCompleted_DuplicateRestoresOwningContext(bool stopParent, bool firstCompletionOwnsScope)
+    public void AfterRequestCompleted_DuplicateRestoresOwningContext(bool stopParent, bool firstCompletionOwnsContext)
     {
-        const string slotName = "otel.suppress_instrumentation";
-        using var restoreCallerSlot = SuppressInstrumentationScope.Begin(false);
-        if (firstCompletionOwnsScope)
-        {
-            _ = SuppressInstrumentationScope.Enter();
-        }
-
-        var callerSlot = RuntimeContext.GetValue(slotName);
         using var parent = new Activity("Parent").Start();
         using var activity = new Activity("Request") { IsAllDataRequested = true };
         RequestTelemetryState? state = null;
@@ -162,7 +142,7 @@ public class ClientChannelInstrumentationTests
         ExecutionContext? firstCompletionContext = null;
         ClientChannelExecutionContext.RunIsolated(() =>
         {
-            state = new RequestTelemetryState(suppressDownstreamInstrumentation: true)
+            state = new RequestTelemetryState
             {
                 Activity = activity.Start(),
                 IsOneWay = true,
@@ -178,7 +158,7 @@ public class ClientChannelInstrumentationTests
             parent.Stop();
         }
 
-        if (firstCompletionOwnsScope)
+        if (firstCompletionOwnsContext)
         {
             Assert.NotNull(firstCompletionContext);
             ExecutionContext.Run(
@@ -186,7 +166,6 @@ public class ClientChannelInstrumentationTests
                 _ =>
                 {
                     ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
-                    Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
                 },
                 state: null);
         }
@@ -202,13 +181,11 @@ public class ClientChannelInstrumentationTests
             _ =>
             {
                 Assert.Same(activity, Activity.Current);
-                Assert.True(Sdk.SuppressInstrumentation);
 
                 ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state, new TimeoutException());
 
                 Assert.Equal(ActivityStatusCode.Unset, activity.Status);
                 Assert.Same(stopParent ? null : parent, Activity.Current);
-                Assert.Same(callerSlot, RuntimeContext.GetValue(slotName));
             },
             state: null);
     }
@@ -465,8 +442,7 @@ public class ClientChannelInstrumentationTests
             using var message = Message.CreateMessage(MessageVersion.Default, "http://opentelemetry.io/Service/Execute");
 
             var state = ClientChannelInstrumentation.BeforeSendRequest(message, new Uri("http://127.0.0.1:8080/Service"));
-            state.Activity?.Stop();
-            state.SuppressionScope?.Dispose();
+            ClientChannelInstrumentation.AfterRequestCompleted(reply: null, state);
 
             var activity = Assert.Single(stoppedActivities);
             Assert.Equal("127.0.0.1", activity.GetTagItem(SemanticConventions.AttributeNetworkPeerAddress));

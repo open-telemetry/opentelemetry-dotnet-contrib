@@ -31,6 +31,9 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
 
     bool IAsyncResult.IsCompleted => this.Inner.IsCompleted;
 
+    public static bool IsInApplicationCallback(RequestTelemetryState telemetryState)
+        => ReferenceEquals(GetActiveCallbackContext()?.Result.TelemetryState, telemetryState);
+
     public static AsyncCallback? GetAsyncCallback(
         AsyncCallback? innerCallback,
         RequestTelemetryState telemetryState,
@@ -45,7 +48,7 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
         return ar =>
         {
             var result = new AsyncResultWithTelemetryState(ar, telemetryState);
-            if (!telemetryState.ReserveCallbackContext())
+            if (!telemetryState.IsCurrentRequestContext)
             {
                 innerCallback(result);
                 return;
@@ -59,8 +62,6 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                 callerContext.Run(
                     () =>
                     {
-                        // A suppressed-flow callback can inherit the unsampled request's marker in a
-                        // copied context. It must not consume the owning context's one-shot scope.
                         telemetryState.LeaveContext();
                         var previousContext = activeCallbackContext;
                         var previousToken = ActiveCallbackToken.Value;
@@ -77,27 +78,21 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                             activeCallbackContext = previousContext;
                         }
                     },
-                    beginInvocation!,
-                    replaceSuppression: telemetryState.OwnsCurrentSuppression);
+                    beginInvocation!);
             }
             finally
             {
-                telemetryState.ReleaseCallbackContext();
+                telemetryState.RestoreOwningContextIfCompleted();
             }
         };
     }
 
     public void EndInInnerContext(Action end)
     {
-        var token = ActiveCallbackToken.Value;
-        var context = activeCallbackContext;
-        while (context != null && !ReferenceEquals(token, context.Token))
-        {
-            context = context.Previous;
-        }
+        var context = GetActiveCallbackContext();
 
         // End may receive the wrapper returned by Begin or the separate callback wrapper.
-        var suppressDownstream = this.TelemetryState.SuppressionScope != null;
+        var suppressDownstream = this.TelemetryState.SuppressDownstreamInstrumentation;
         var ownsCallbackContext = context != null
             && ReferenceEquals(this.TelemetryState, context.Result.TelemetryState)
             && ReferenceEquals(this.Inner, context.Result.Inner)
@@ -123,10 +118,7 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
                 ClientChannelExecutionContext.SetDetachedBaggage(callback.InnerBaggage);
             }
 
-            // End can run in a different context from Begin, which still owns its scope.
-            using var suppression = suppressDownstream && !Sdk.SuppressInstrumentation
-                ? SuppressInstrumentationScope.Begin()
-                : null;
+            using var suppression = this.TelemetryState.BeginDownstreamSuppression();
             end();
         }
 
@@ -138,6 +130,18 @@ internal sealed class AsyncResultWithTelemetryState : IAsyncResult
         {
             ClientChannelExecutionContext.RunWithDetachedBaggage(EndWithTelemetry);
         }
+    }
+
+    private static CallbackContext? GetActiveCallbackContext()
+    {
+        var token = ActiveCallbackToken.Value;
+        var context = activeCallbackContext;
+        while (context != null && !ReferenceEquals(token, context.Token))
+        {
+            context = context.Previous;
+        }
+
+        return context;
     }
 
     private sealed class CallbackContext(
