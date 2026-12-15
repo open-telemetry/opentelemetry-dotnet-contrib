@@ -275,17 +275,24 @@ this.meterProvider = Sdk.CreateMeterProviderBuilder()
 ## Route template (`http.route`)
 
 For routes that contain `{controller}` and/or `{action}` tokens (conventional
-MVC and WebAPI routing) the instrumentation reports the controller and action in
-`http.route`, for example `Home/Index/{id}`, so that different controllers can
-be told apart. System.Web routing takes these values from the URL before it is
-known whether such a controller or action exists, so they are only substituted
-into the template once a request using them has completed successfully (status
-code below 400 and no unhandled error). Until then, and for requests that do not
-resolve to a controller and action (for example a `404`), the template is
-reported as it is defined, for example `{controller}/{action}/{id}`. This keeps
-the cardinality of `http.route` bounded when a client requests URLs that do not
-exist. At most 512 distinct controller and action combinations are substituted,
-and they are matched ignoring case.
+MVC and Web API routing), the instrumentation uses canonical controller and
+action names when it can observe framework action selection for that request.
+The MVC and Web API observers register at the HTTP module's first BeginRequest.
+Web API records selection when the request reaches the action filter stage.
+Applications that enable instrumentation after the first request use the
+route template.
+A controller or action value that matches a configured route default uses the
+name from that default. If a name cannot be verified, the corresponding
+route token stays in the template. For example, a request that completes before
+action selection can report `{controller}/{action}/{id}`.
+
+For Web API attribute routes with multiple candidates, the instrumentation uses
+the template only when every candidate has the same template.
+
+For HTTP server failures with a 5xx response, spans and request duration metrics
+report the status code as `error.type` when no exception type was recorded.
+The span fallback respects the final span status and any `error.type` supplied
+by enrichment.
 
 ## References
 
