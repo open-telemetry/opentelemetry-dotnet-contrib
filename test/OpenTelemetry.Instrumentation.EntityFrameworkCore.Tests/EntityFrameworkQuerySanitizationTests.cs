@@ -168,9 +168,22 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]")]
-    [InlineData("EXPLAIN ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]")]
-    public void SqliteProvider_AttachDelimitedFilename_RedactsFilenameFromQueryText(string commandText)
+    [InlineData(
+        "EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
+        "EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "EXPLAIN ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]",
+        "EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT q'[x' FROM (SELECT 'x' AS q); EXPLAIN ATTACH/* ]' */ DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
+        "SELECT q? FROM (SELECT ? AS q); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT q'[x' FROM (SELECT 'x' AS q); EXPLAIN ATTACH/* ]' */ DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]",
+        "SELECT q? FROM (SELECT ? AS q); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT e'path\\' FROM (SELECT 1 AS e); EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=x'opaquevalue] AS [reports]",
+        "SELECT e? FROM (SELECT ? AS e); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    public void SqliteProvider_AttachDelimitedFilename_RedactsFilenameFromQueryText(string commandText, string expectedQueryText)
     {
         var exported = new List<Activity>();
 
@@ -183,7 +196,7 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
             context.Database.ExecuteSqlRaw(commandText);
         }
 
-        Assert.Equal("EXPLAIN ATTACH DATABASE ? AS [reports]", this.GetQueryText(Assert.Single(exported)));
+        Assert.Equal(expectedQueryText, this.GetQueryText(Assert.Single(exported)));
     }
 
     [Theory]

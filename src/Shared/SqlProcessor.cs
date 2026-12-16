@@ -289,7 +289,8 @@ internal static partial class SqlProcessor
         /// <summary>
         /// SQLite.
         /// </summary>
-        Sqlite = BracketsDelimitIdentifiersOnly | NonNestedComments | NoBracketEscape | NoDollarQuotedStrings | DoubleQuotedStrings,
+        Sqlite = BracketsDelimitIdentifiersOnly | NonNestedComments | NoBracketEscape |
+                 NoDollarQuotedStrings | NoStringPrefixes | DoubleQuotedStrings,
 
         /// <summary>
         /// Oracle.
@@ -2294,7 +2295,7 @@ internal static partial class SqlProcessor
         var previousChar = sql[quotePosition - 1];
 
         // These prefixes are only recognized when they are a separate token (so not the end of
-        // ELSE'a'), and not for MySQL/MariaDB, which do not support them.
+        // ELSE'a'), and only in dialects where those prefixes may be valid.
         if (!Has(dialect, SqlDialect.NoStringPrefixes))
         {
             // A PostgreSQL escape string (e.g. E'it\'s'), in which a backslash escapes a quote.

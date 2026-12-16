@@ -351,6 +351,14 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void GetSanitizedSql_SqliteBlobLiteral_RedactsValue()
+    {
+        var result = GetSanitizedSql("SELECT X'1234', x'4567'", SqlDialect.Sqlite);
+
+        Assert.Equal("SELECT X?, x?", result.SanitizedSql);
+    }
+
+    [Fact]
     public void GetSanitizedSql_SqliteAttachLongBracketedFilename_PreservesAlias()
     {
         var filename = $"file:{new string('a', 130)}'s?mode=memory&key=opaquevalue";

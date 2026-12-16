@@ -19,7 +19,8 @@
   query text and summary.
   ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
-* Redact bracketed and backtick-quoted SQLite ATTACH filenames from query text.
+* Redact bracketed and backtick-quoted SQLite ATTACH filenames from query text
+  and preserve SQLite statement boundaries when a quoted alias follows a name.
   ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
 * Keep bracketed aliases of redacted SQLite and SQL Server table names out of
