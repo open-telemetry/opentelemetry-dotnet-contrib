@@ -16,6 +16,9 @@
   because those tokens can also be string literals.
   ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
+* Keep bracketed aliases of redacted table names out of query summaries.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
+
 ## 1.21.0
 
 Released 2026-Nov-11

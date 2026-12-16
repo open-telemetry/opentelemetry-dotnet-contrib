@@ -190,6 +190,37 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"items\" [alias] WHERE id = 1", "SELECT")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"items\" [alias] WHERE id = 1", "SELECT")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"items\" /* alias */ [alias], [orders] WHERE id = 1", "SELECT [orders]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"items\" /* alias */ [alias], [orders] WHERE id = 1", "SELECT [orders]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM [items] JOIN \"orders\" [alias] ON 1 = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM [items] JOIN \"orders\" [alias] ON 1 = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM [db].\"items\" [alias] WHERE id = 1", "SELECT [db]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM [db].\"items\" [alias] WHERE id = 1", "SELECT [db]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"db\".[items] WHERE id = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"db\".[items] WHERE id = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM 'items' alias WHERE id = 1", "SELECT alias")]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_DoesNotCaptureBracketedAlias(int dialect, string sql, string expectedSummary)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expectedSummary, result.DbQuerySummary);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Sqlite)]
+    [InlineData((int)SqlDialect.SqlServer)]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_PreservesRedactionAfterQualifiedAlias(int dialect)
+    {
+        const string sql = "SELECT * FROM \"items\" [alias].IDENTIFIED BY opaquevalue";
+
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal("SELECT * FROM ? [alias].IDENTIFIED BY ?", result.SanitizedSql);
+    }
+
+    [Theory]
     [InlineData((int)SqlDialect.PostgreSql, "CREATE USER mapping", "CREATE USER ?")]
     [InlineData((int)SqlDialect.PostgreSql, "SELECT authorization, password FROM users", "SELECT authorization, password FROM users")]
     [InlineData((int)SqlDialect.Sqlite, "PRAGMA foreign_keys = ON", "PRAGMA foreign_keys = ON")]

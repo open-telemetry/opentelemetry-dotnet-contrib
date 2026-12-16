@@ -1238,17 +1238,16 @@ internal static partial class SqlProcessor
             sql.Slice(start, length).CopyTo(buffer.Slice(state.SanitizedPosition));
             state.SanitizedPosition += length;
 
-            // Only bracketed identifiers are included in the summary, as they were before quoted
-            // identifiers were parsed as a single token. They are included wherever an unquoted
-            // identifier would be (e.g. after INTO or EXEC), as well as anywhere in a FROM clause.
-            if ((state.InFromClause || state.NextIsSummaryName) &&
-                sql[start] == OpenSquareBracketChar)
+            // Include bracketed names in summary name slots and FROM clauses. After a redacted
+            // double-quoted table name, a directly following bracketed name is an alias.
+            if (sql[start] == OpenSquareBracketChar && (state.NextIsSummaryName || state.InFromClause))
             {
-                // Name classification must continue independently of the summary length limit.
+                // Name classification must continue even when the identifier is omitted from the summary.
                 var periodCount = GetFollowingPeriodCount(sql, end + 1, state.Dialect);
                 captureNextPartOfName = periodCount > 0;
 
-                if (!state.SummaryIsComplete)
+                if (!state.SummaryIsComplete &&
+                    (state.NextIsSummaryName || !FollowsRedactedDoubleQuotedLiteral(sql, start, in state)))
                 {
                     AppendSummaryNamePart(sql.Slice(start, length), ref state);
 
@@ -1292,6 +1291,13 @@ internal static partial class SqlProcessor
 
         return true;
     }
+
+    private static bool FollowsRedactedDoubleQuotedLiteral(ReadOnlySpan<char> sql, int position, in ParseState state) =>
+        state.BracketsDelimitIdentifiersOnly &&
+        Has(state.Dialect, SqlDialect.DoubleQuotedStrings) &&
+        state.LastLiteralEnd > state.PreviousTokenEndPosition &&
+        sql[state.LastLiteralEnd - 1] == DoubleQuoteChar &&
+        SkipWhitespaceAndComments(sql, state.LastLiteralEnd, state.Dialect) == position;
 
     // The number of periods at the position, ignoring any whitespace and comments, if they are followed by another
     // part of a multi-part name which can be captured (e.g. the [Orders] in [dbo] . [Orders] or [dbo]./* c */[Orders]).
