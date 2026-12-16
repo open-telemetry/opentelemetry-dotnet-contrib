@@ -21,7 +21,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_CreatesSubDirectory()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
 
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
@@ -33,7 +33,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_E2E_Test()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
 
@@ -58,7 +58,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_CreateBlobReturnsNullIfBlobProviderIsFull()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName, 100);
 
@@ -75,7 +75,7 @@ public class FileBlobProviderTests
     [Obsolete("Validates obsolete byte[] overload compatibility.")]
     public void FileBlobProvider_CreateBlobReturnsFalseForNullByteArray()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
         byte[] buffer = null!;
@@ -91,7 +91,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_TestRetentionPeriod()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
@@ -119,7 +119,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_TestWriteTimeoutPeriod()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
@@ -155,7 +155,7 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProviderTests_TestLeaseExpiration()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
@@ -189,7 +189,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryCreateBlob_WhenWriteExceedsEmptyStorageLimit_RejectsWithoutPersisting()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 3);
 
         Assert.False(provider.TryCreateBlob(new byte[4].AsSpan(), out var blob));
@@ -200,7 +200,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryCreateBlob_WhenWriteWouldExceedExistingStorage_RejectsWithoutPersisting()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         File.WriteAllBytes(Path.Combine(temp.Path, "existing.bin"), new byte[3]);
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 5);
@@ -213,7 +213,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryCreateBlob_WhenWriteExactlyFillsStorageLimit_Accepts()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 4);
 
         Assert.True(provider.TryCreateBlob(new byte[4].AsSpan(), out var blob));
@@ -225,7 +225,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryCreateBlob_IgnoresFilesInSubdirectoriesForStorageLimit()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var nested = Path.Combine(temp.Path, "nested");
         Directory.CreateDirectory(nested);
@@ -242,7 +242,7 @@ public class FileBlobProviderTests
     [Fact]
     public async Task MaintenanceEvent_DoesNotRemoveFilesItDidNotCreate()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var foreignBlob = PersistentStorageHelperTests.CreateFile(temp.Path, "someones-database.blob");
         var expiredBlob = PersistentStorageHelperTests.CreateFile(
@@ -271,7 +271,7 @@ public class FileBlobProviderTests
     [Fact]
     public void GetBlobs_DoesNotReturnFilesItDidNotCreate()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var timestamp = PersistentStorageHelperTests.FormatTimestamp(DateTime.UtcNow);
 
@@ -292,7 +292,7 @@ public class FileBlobProviderTests
     public void GetBlobs_DoesNotReturnFilesWithDifferentlyCasedExtensionItDidNotCreate()
     {
         // On Windows, enumerating *.blob also matches files with differently cased extensions
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         PersistentStorageHelperTests.CreateFile(temp.Path, $"{PersistentStorageHelperTests.FormatTimestamp(DateTime.UtcNow)}-0123456789abcdef0123456789abcdef.BLOB");
 
@@ -304,7 +304,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryCreateBlob_WithLease_UsesInvariantCalendar()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         using (CultureSwitcher.UseCulture("th-TH"))
@@ -331,7 +331,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryWrite_LeasedBlobWithLease_ReplacesLease()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
@@ -352,7 +352,7 @@ public class FileBlobProviderTests
         // and the previous lease is replaced rather than left alongside the newly written blob.
         Assert.StartsWith(blobPath + "@", newLeasePath, StringComparison.Ordinal);
         Assert.DoesNotContain(".lock@", newLeasePath, StringComparison.Ordinal);
-        Assert.Equal([newLeasePath], Directory.GetFiles(temp.Path));
+        Assert.Equal([newLeasePath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(newLeasePath));
 
         // The lease is kept while it is held, and released to the original name once it has expired.
@@ -360,14 +360,14 @@ public class FileBlobProviderTests
         Assert.False(PersistentStorageHelper.RemoveExpiredLease(utcNow, newLeasePath));
         Assert.True(PersistentStorageHelper.RemoveExpiredLease(utcNow.AddMinutes(5), newLeasePath));
 
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(blobPath));
     }
 
     [Fact]
     public void TryWrite_LeasedBlobWithoutLease_ReleasesLease()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
@@ -384,14 +384,14 @@ public class FileBlobProviderTests
         Assert.True(blob.TryWrite([4, 5, 6]));
 
         Assert.Equal(blobPath, ((FileBlob)blob).FullPath);
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(blobPath));
     }
 
     [Fact]
     public void TryWrite_BlobWithoutLease_ReplacesBlob()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var blob));
@@ -400,14 +400,14 @@ public class FileBlobProviderTests
         Assert.True(blob.TryWrite([4, 5, 6]));
 
         Assert.Equal(blobPath, ((FileBlob)blob).FullPath);
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(blobPath));
     }
 
     [Fact]
     public void TryWrite_BlobWithLease_ReplacesBlob()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var blob));
@@ -417,7 +417,7 @@ public class FileBlobProviderTests
         var leasePath = ((FileBlob)blob).FullPath;
 
         Assert.StartsWith(blobPath + "@", leasePath, StringComparison.Ordinal);
-        Assert.Equal([leasePath], Directory.GetFiles(temp.Path));
+        Assert.Equal([leasePath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(leasePath));
     }
 
@@ -426,7 +426,7 @@ public class FileBlobProviderTests
     [InlineData(60_000)]
     public void TryWrite_BlobWhoseLeaseWasReleased_ReplacesBlob(int leasePeriodMilliseconds)
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 10);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3, 4], 60_000, out var blob));
@@ -442,7 +442,7 @@ public class FileBlobProviderTests
 
         // The lease expires and is released by the storage maintenance before the blob is written to again.
         Assert.True(PersistentStorageHelper.RemoveExpiredLease(DateTime.UtcNow.AddMinutes(5), leasePath));
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
 
         Assert.True(blob.TryWrite([5, 6, 7, 8], leasePeriodMilliseconds));
 
@@ -457,7 +457,7 @@ public class FileBlobProviderTests
             Assert.Equal(blobPath, path);
         }
 
-        Assert.Equal([path], Directory.GetFiles(temp.Path));
+        Assert.Equal([path], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([5, 6, 7, 8], File.ReadAllBytes(path));
         Assert.False(File.Exists(leasePath + ".tmp"));
 
@@ -470,7 +470,7 @@ public class FileBlobProviderTests
     [InlineData(60_000)]
     public void TryWrite_BlobWhoseNestedLeaseWasPartiallyReleased_ReplacesBlob(int leasePeriodMilliseconds)
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var blobPath = Path.Combine(temp.Path, PersistentStorageHelperTests.BlobName(DateTime.UtcNow));
         var partiallyReleasedPath = PersistentStorageHelperTests.CreateFile(temp.Path, $"{Path.GetFileName(blobPath)}@2020-01-01T000000.0000000Z.lock");
@@ -482,28 +482,28 @@ public class FileBlobProviderTests
 
         var path = blob.FullPath;
 
-        Assert.Equal([path], Directory.GetFiles(temp.Path));
+        Assert.Equal([path], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([5, 6, 7, 8], File.ReadAllBytes(path));
     }
 
     [Fact]
     public void TryWrite_NewBlob_DoesNotLeaveTemporaryFile()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var blobPath = Path.Combine(temp.Path, PersistentStorageHelperTests.BlobName(DateTime.UtcNow));
         var blob = new FileBlob(blobPath);
 
         Assert.True(blob.TryWrite([1, 2, 3]));
 
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
         Assert.Equal([1, 2, 3], File.ReadAllBytes(blobPath));
     }
 
     [Fact]
     public void TryWrite_ExistingBlob_DoesNotCountReplacedContentTowardsStorageLimit()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 10);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3, 4], 60_000, out var blob));
@@ -517,7 +517,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryWrite_ExistingBlobWithContentLargerThanStorageLimit_RejectsWithoutReplacingExistingContent()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 4);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var blob));
@@ -534,7 +534,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryWrite_BlobWhoseFileWasRemoved_UsesTemporaryFileThatIsNotTimedOutImmediately()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         // A blob created a long time ago whose file has since been removed, such as by the retention period
         var blobPath = Path.Combine(temp.Path, PersistentStorageHelperTests.BlobName(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
@@ -561,7 +561,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryWrite_FailedWriteToExistingBlob_LeavesTemporaryFileThatIsTimedOutLater()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         // A blob created a long time ago, whose lease has also long since expired
         var blobPath = Path.Combine(temp.Path, PersistentStorageHelperTests.BlobName(new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
@@ -601,7 +601,7 @@ public class FileBlobProviderTests
         // An open file can only be prevented from being moved on Windows, so the order is only observable there.
         Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being moved on Windows.");
 
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
@@ -616,7 +616,7 @@ public class FileBlobProviderTests
         var temporaryFile = Assert.Single(Directory.GetFiles(temp.Path, "*.tmp"));
 
         Assert.Equal(leasePath, ((FileBlob)blob).FullPath);
-        Assert.Equal([leasePath, temporaryFile], Directory.GetFiles(temp.Path).OrderBy(path => path.EndsWith(".tmp", StringComparison.Ordinal)));
+        Assert.Equal([leasePath, temporaryFile], GetFilesWithoutOwners(temp.Path).OrderBy(path => path.EndsWith(".tmp", StringComparison.Ordinal)));
         Assert.Equal([1, 2, 3], File.ReadAllBytes(leasePath));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(temporaryFile));
     }
@@ -624,7 +624,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryWrite_ExistingBlobWhoseNewContentCannotBeMovedIntoPlace_RestoresExistingBlob()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
@@ -654,7 +654,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryDelete_RemovesBlobWithoutLeavingFilesBehind()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 10);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3, 4, 5, 6, 7, 8], 60_000, out var blob));
@@ -669,7 +669,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryDelete_BlobWhoseLeaseWasReleased_DoesNotRemoveIt()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
@@ -687,13 +687,13 @@ public class FileBlobProviderTests
         Assert.True(PersistentStorageHelper.RemoveExpiredLease(DateTime.UtcNow.AddMinutes(5), leasePath));
         Assert.False(blob.TryDelete());
 
-        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+        Assert.Equal([blobPath], GetFilesWithoutOwners(temp.Path));
     }
 
     [Fact]
     public void TryRead_EmptyBlob_DoesNotReadIt()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
         File.WriteAllBytes(Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob")), []);
@@ -706,7 +706,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryRead_BlobLargerThanStorageLimit_DoesNotReadIt()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 4);
 
         File.WriteAllBytes(Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob")), [1, 2, 3, 4, 5]);
@@ -719,7 +719,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryRead_BlobWithinStorageLimit_ReadsIt()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path, maxSizeInBytes: 4);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3, 4], out var blob));
@@ -731,7 +731,7 @@ public class FileBlobProviderTests
     [Fact]
     public void Constructor_RelativePath_UsesAbsolutePath()
     {
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // The directory that is verified must be the one that is used, even if the current directory changes later
         var relativePath = Path.Combine(Path.GetRelativePath(Directory.GetCurrentDirectory(), root.Path), "traces");
@@ -753,7 +753,7 @@ public class FileBlobProviderTests
     [Fact]
     public void BoundedMemoryStream_FileReplacedAfterAttributesWereRead_DoesNotBufferTheFile()
     {
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // If a path is replaced by a regular file after it was checked to be a directory, archiving it
         // would copy its contents into memory, so the size of the archive must be bounded
@@ -823,7 +823,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path);
@@ -849,7 +849,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path);
@@ -871,7 +871,7 @@ public class FileBlobProviderTests
     [Fact]
     public void TryRead_BlobRemovedWhileItsContentIsRead_DoesNotReturnContent()
     {
-        using var temp = new TemporaryDirectory();
+        using var temp = new StorageDirectory();
 
         var blobPath = Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob"));
         File.WriteAllBytes(blobPath, [1, 2, 3]);
@@ -906,7 +906,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path);
@@ -934,7 +934,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path);
@@ -962,7 +962,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path);
@@ -991,7 +991,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path, checkPermissions: false);
@@ -1012,7 +1012,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         using var provider = new FileBlobProvider(path, maintenancePeriodInMilliseconds: 50, retentionPeriodInMilliseconds: 1);
@@ -1042,7 +1042,7 @@ public class FileBlobProviderTests
             UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
             UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var signal = Path.Combine(root.Path, "traces");
         var path = Path.Combine(signal, "destination");
@@ -1078,7 +1078,7 @@ public class FileBlobProviderTests
             UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
             UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var retry = Path.Combine(root.Path, "retry");
         var signal = Path.Combine(retry, "traces");
@@ -1110,7 +1110,7 @@ public class FileBlobProviderTests
 
         const UnixFileMode Shared = OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var retry = Path.Combine(root.Path, "retry");
         CreateDirectory(retry, Shared);
@@ -1137,7 +1137,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // Another user could plant blobs in the directory that would be sent with the exporter's credentials
         var path = Path.Combine(root.Path, "traces");
@@ -1158,7 +1158,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var path = Path.Combine(root.Path, "traces");
         CreateDirectory(path, OwnerOnly | mode);
@@ -1181,7 +1181,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var target = Path.Combine(root.Path, "target");
 
@@ -1209,7 +1209,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // Another user could replace the directory with one of their own after it has been verified, or (if the
         // directory has the sticky bit set, like /tmp) replace an entry they own in it while it is being read
@@ -1230,7 +1230,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // Another user can replace an entry they own in a directory with the sticky bit set (such as /tmp) while it
         // is being verified. If the entry were read, a regular file could be found and then opened, by which time it
@@ -1307,7 +1307,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         // The target of a link that is not valid UTF-8 is decoded with replacement characters, so the path that would
         // be verified is not the path the operating system resolves the link to. A link to a path that contains the
@@ -1330,7 +1330,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
         var canChangeTimestamps = true;
         var storageName = Path.GetFileName(root.Path);
         var ownershipChecks = CreateOwnershipChecks(root.Path, path =>
@@ -1362,7 +1362,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
         var parent = Path.Combine(root.Path, "parent-" + Guid.NewGuid().ToString("N"));
         CreateDirectory(parent, OwnerOnly);
 
@@ -1415,7 +1415,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var target = Path.Combine(root.Path, "target");
         CreateDirectory(target, OwnerOnly);
@@ -1438,7 +1438,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var target = Path.Combine(root.Path, "shared");
         CreateDirectory(target, OwnerOnly | UnixFileMode.OtherWrite);
@@ -1458,7 +1458,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var shared = Path.Combine(root.Path, "shared");
         var target = Path.Combine(shared, "target");
@@ -1490,7 +1490,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var target = Path.Combine(root.Path, "target");
         CreateDirectory(target, OwnerOnly);
@@ -1515,7 +1515,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var target = Path.Combine(root.Path, "target");
         CreateDirectory(target, OwnerOnly);
@@ -1540,7 +1540,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var shared = Path.Combine(root.Path, "shared");
         var target = Path.Combine(shared, "target");
@@ -1567,7 +1567,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         Directory.CreateSymbolicLink(Path.Combine(root.Path, "a"), "b");
         Directory.CreateSymbolicLink(Path.Combine(root.Path, "b"), "a");
@@ -1584,7 +1584,7 @@ public class FileBlobProviderTests
             return;
         }
 
-        using var root = new TemporaryDirectory();
+        using var root = new StorageDirectory();
 
         var secret = Path.Combine(root.Path, "secret.key");
         File.WriteAllBytes(secret, [1, 2, 3]);
@@ -1599,6 +1599,181 @@ public class FileBlobProviderTests
         Assert.Null(data);
     }
 #endif
+
+    [Fact]
+    public void GetBlobs_LeaseOfExitedProcess_ReleasesLease()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var leasePath = LeaseAsAnotherProcess(blobPath, holdOwner: false, out _);
+
+        Assert.True(File.Exists(leasePath));
+
+        // The lease has not expired, but there is nothing holding it
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        Assert.Equal(blobPath, ((FileBlob)blob).FullPath);
+        Assert.True(blob.TryRead(out var content));
+        Assert.Equal([1, 2, 3], content);
+        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void GetBlobs_LeaseOfRunningProcess_DoesNotReleaseLease()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var leasePath = LeaseAsAnotherProcess(blobPath, holdOwner: true, out var owner);
+
+        using (owner)
+        {
+            Assert.False(provider.TryGetBlob(out _));
+            Assert.True(File.Exists(leasePath));
+            Assert.False(File.Exists(blobPath));
+        }
+
+        // Once the owner exits, the lease can be released
+        Assert.True(provider.TryGetBlob(out var blob));
+        Assert.Equal(blobPath, ((FileBlob)blob).FullPath);
+    }
+
+    [Fact]
+    public void GetBlobs_LeaseOfThisProcess_DoesNotReleaseLease()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var blob));
+        Assert.True(blob.TryLease(60_000));
+        var leasePath = ((FileBlob)blob).FullPath;
+
+        Assert.False(provider.TryGetBlob(out _));
+        Assert.Equal([leasePath], GetFilesWithoutOwners(temp.Path));
+
+        // The lease is still held after the blob has been garbage collected
+        blob = null;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        using var other = new FileBlobProvider(temp.Path);
+        Assert.False(other.TryGetBlob(out _));
+        Assert.Equal([leasePath], GetFilesWithoutOwners(temp.Path));
+
+        // Clean up
+        Assert.True(new FileBlob(leasePath).TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void GetBlobs_LeaseWithoutOwner_DoesNotReleaseLeaseBeforeItExpires()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        // Leases taken by earlier versions have no owner file
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var leasePath = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        File.Move(blobPath, leasePath);
+
+        Assert.False(provider.TryGetBlob(out _));
+        Assert.Equal([leasePath], Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void GetBlobs_LeaseWithNestedLeases_ReleasesAllLeases()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var nested = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        nested += "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(6)) + ".lock";
+        LeaseAsAnotherProcess(blobPath, holdOwner: false, out _, nested);
+
+        Assert.True(provider.TryGetBlob(out var blob));
+        Assert.Equal(blobPath, ((FileBlob)blob).FullPath);
+        Assert.Equal([blobPath], Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void TryDelete_RemovesOwnerFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        Assert.Contains(".owner", string.Concat(Directory.GetFiles(temp.Path)), StringComparison.Ordinal);
+
+        Assert.True(blob.TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void Maintenance_BlobThatNoLongerExists_RemovesUnusedOwnerFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var leasePath = LeaseAsAnotherProcess(blobPath, holdOwner: false, out _);
+        File.Delete(leasePath);
+
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void Maintenance_BlobThatNoLongerExists_DoesNotRemoveOwnerFileInUse()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        var leasePath = LeaseAsAnotherProcess(blobPath, holdOwner: true, out var owner);
+
+        using (owner)
+        {
+            File.Delete(leasePath);
+
+            PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+            Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+        }
+    }
+
+    private static string LeaseAsAnotherProcess(string blobPath, bool holdOwner, out FileStream? owner, string? leasePath = null)
+    {
+        // The other process leases the blob, and holds the lock on its owner file until it exits
+        leasePath ??= blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        File.Move(blobPath, leasePath);
+
+        owner = new FileStream(PersistentStorageHelper.GetOwnerPath(blobPath), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+
+        if (!holdOwner)
+        {
+            // The process has exited, so the operating system has released the lock
+            owner.Dispose();
+            owner = null;
+        }
+
+        return leasePath;
+    }
+
+    private static string[] GetFilesWithoutOwners(string path)
+        => [.. Directory.GetFiles(path).Where(file => !file.EndsWith(".owner", StringComparison.Ordinal))];
 
 #if NET
     private static FileBlobProvider CreateProvider(string path, PersistentStorageHelper.DirectoryOwnershipChecks ownershipChecks)

@@ -122,6 +122,14 @@ should be used first to acquire lease on blob. This prevents it to be read
 concurrently, until the lease period expires. Leasing a blob changes the file
 extension to `.lock`.
 
+A lease also ends when the process that took it exits or is terminated, so a
+blob that was being processed when its process stopped can be read by the next
+process without waiting for the lease period to expire. This is done by holding
+a lock on a `.owner` file that is named after the blob until the lease is
+released, which the operating system releases when the process ends. A lease
+without a `.owner` file, such as one taken by an earlier version, is only
+released when its lease period expires.
+
 ```csharp
 blob.TryLease(1000);
 ```
@@ -198,6 +206,7 @@ Example file names:
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob`
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock`
 * `2024-05-15T175941.2228167Z-6649ff8ce55144b88a99c440a0b9feea.blob.tmp`
+* `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob.owner`
 
 ### Data format and security
 

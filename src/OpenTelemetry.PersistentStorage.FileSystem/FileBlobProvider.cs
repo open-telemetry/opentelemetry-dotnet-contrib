@@ -159,6 +159,17 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
             yield break;
         }
 
+        // The leases of blobs that were being processed by a process that has since exited are released,
+        // rather than waiting for them to expire, so that the blobs can be processed by this process.
+        try
+        {
+            PersistentStorageHelper.ReleaseAbandonedLeases(this.DirectoryPath);
+        }
+        catch (Exception ex)
+        {
+            PersistentStorageEventSource.Log.PersistentStorageException(nameof(FileBlobProvider), "Could not release abandoned leases", ex);
+        }
+
         var retentionDeadline = DateTime.UtcNow - TimeSpan.FromMilliseconds(this.retentionPeriodInMilliseconds);
 
         foreach (var file in Directory.EnumerateFiles(this.DirectoryPath, "*.blob", SearchOption.TopDirectoryOnly).OrderByDescending(f => f))
