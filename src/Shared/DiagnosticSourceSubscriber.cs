@@ -9,7 +9,7 @@ namespace OpenTelemetry.Instrumentation;
 
 internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<DiagnosticListener>
 {
-    private readonly object gate = new();
+    private readonly Lock gate = new();
     private readonly Func<DiagnosticListener, ListenerHandler?> handlerFactory;
     private readonly Func<string, object?, object?, bool>? isEnabledFilter;
     private readonly Action<string, string, Exception> logUnknownException;
