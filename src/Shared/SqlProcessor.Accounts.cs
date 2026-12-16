@@ -288,7 +288,7 @@ internal static partial class SqlProcessor
                 return state.PreviousWord is SqlWord.If or SqlWord.Not;
 
             case SqlWord.Mapping:
-                if (state.Dialect != SqlDialect.PostgreSql || state.PreviousWord != SqlWord.User)
+                if (state.Dialect is not (SqlDialect.PostgreSql or SqlDialect.Db2) || state.PreviousWord != SqlWord.User)
                 {
                     return false;
                 }
@@ -300,7 +300,8 @@ internal static partial class SqlProcessor
                     mappingEnd++;
                 }
 
-                return ClassifyWord(sql.Slice(mappingNext, mappingEnd - mappingNext)) is SqlWord.For or SqlWord.If;
+                var nextWord = ClassifyWord(sql.Slice(mappingNext, mappingEnd - mappingNext));
+                return nextWord == SqlWord.For || (state.Dialect == SqlDialect.PostgreSql && nextWord == SqlWord.If);
 
             case SqlWord.For:
                 return (state.Statement & StatementContext.UserMapping) != 0;
@@ -489,7 +490,7 @@ internal static partial class SqlProcessor
 
         // IF [NOT] EXISTS can come between LOGIN or USER and its name (e.g. DROP USER IF EXISTS name).
         if (pendingName && (IsIfNotOrExists(word) ||
-            (word == SqlWord.Mapping && state.Dialect == SqlDialect.PostgreSql) ||
+            (word == SqlWord.Mapping && state.Dialect is SqlDialect.PostgreSql or SqlDialect.Db2) ||
             (word == SqlWord.For && (state.Statement & StatementContext.UserMapping) != 0)))
         {
             if (word == SqlWord.Mapping)
