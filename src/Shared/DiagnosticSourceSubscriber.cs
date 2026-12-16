@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Instrumentation;
 
 internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<DiagnosticListener>
 {
-    private readonly List<IDisposable> listenerSubscriptions;
+    private readonly object gate = new();
     private readonly Func<DiagnosticListener, ListenerHandler?> handlerFactory;
     private readonly Func<string, object?, object?, bool>? isEnabledFilter;
     private readonly Action<string, string, Exception> logUnknownException;
-    private long disposed;
-    private int subscriptionStarted;
+    private List<IDisposable>? listenerSubscriptions = [];
     private IDisposable? allSourcesSubscription;
+    private bool subscriptionStarted;
 
     public DiagnosticSourceSubscriber(
         ListenerHandler handler,
@@ -41,7 +42,6 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
     {
         Guard.ThrowIfNull(handlerFactory);
 
-        this.listenerSubscriptions = [];
         this.handlerFactory = handlerFactory;
         this.isEnabledFilter = isEnabledFilter;
         this.logUnknownException = logUnknownException;
@@ -49,49 +49,74 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
 
     public void Subscribe()
     {
-        if (Interlocked.Read(ref this.disposed) != 0
-            || Interlocked.CompareExchange(ref this.subscriptionStarted, 1, 0) != 0)
+        lock (this.gate)
         {
-            return;
+            if (this.listenerSubscriptions == null || this.subscriptionStarted)
+            {
+                return;
+            }
+
+            this.subscriptionStarted = true;
         }
 
+        IDisposable subscription;
         try
         {
-            Volatile.Write(ref this.allSourcesSubscription, DiagnosticListener.AllListeners.Subscribe(this));
+            // AllListeners can call OnNext before returning the subscription.
+            subscription = DiagnosticListener.AllListeners.Subscribe(this);
         }
         catch
         {
-            Volatile.Write(ref this.subscriptionStarted, 0);
+            lock (this.gate)
+            {
+                this.subscriptionStarted = false;
+            }
+
             throw;
         }
 
-        // AllListeners can call OnNext before returning the subscription.
-        if (Interlocked.Read(ref this.disposed) != 0)
+        lock (this.gate)
         {
-            Interlocked.Exchange(ref this.allSourcesSubscription, null)?.Dispose();
+            if (this.listenerSubscriptions != null)
+            {
+                this.allSourcesSubscription = subscription;
+                return;
+            }
         }
+
+        subscription.Dispose();
     }
 
     public void OnNext(DiagnosticListener value)
     {
-        if (Interlocked.Read(ref this.disposed) == 0 && this.handlerFactory(value) is { } handler)
+        lock (this.gate)
         {
-            var listener = new DiagnosticSourceListener(handler, this.logUnknownException);
-            var subscription = this.isEnabledFilter == null
-                ? value.Subscribe(listener)
-                : value.Subscribe(listener, this.isEnabledFilter);
-
-            lock (this.listenerSubscriptions)
+            if (this.listenerSubscriptions == null)
             {
-                if (Interlocked.Read(ref this.disposed) == 0)
-                {
-                    this.listenerSubscriptions.Add(subscription);
-                    return;
-                }
+                return;
             }
-
-            subscription.Dispose();
         }
+
+        if (this.handlerFactory(value) is not { } handler)
+        {
+            return;
+        }
+
+        var listener = new DiagnosticSourceListener(handler, this.logUnknownException);
+        var subscription = this.isEnabledFilter == null
+            ? value.Subscribe(listener)
+            : value.Subscribe(listener, this.isEnabledFilter);
+
+        lock (this.gate)
+        {
+            if (this.listenerSubscriptions != null)
+            {
+                this.listenerSubscriptions.Add(subscription);
+                return;
+            }
+        }
+
+        subscription.Dispose();
     }
 
     public void OnCompleted()
@@ -105,34 +130,43 @@ internal sealed class DiagnosticSourceSubscriber : IDisposable, IObserver<Diagno
     /// <inheritdoc/>
     public void Dispose()
     {
-        this.Dispose(true);
-        GC.SuppressFinalize(this);
-    }
-
-    private void Dispose(bool disposing)
-    {
-        if (Interlocked.CompareExchange(ref this.disposed, 1, 0) == 1)
+        List<IDisposable> subscriptions;
+        IDisposable? allSources;
+        lock (this.gate)
         {
-            return;
-        }
-
-        lock (this.listenerSubscriptions)
-        {
-            if (disposing)
+            if (this.listenerSubscriptions is not { } activeSubscriptions)
             {
-                foreach (var listenerSubscription in this.listenerSubscriptions)
-                {
-                    listenerSubscription?.Dispose();
-                }
+                return;
             }
 
-            this.listenerSubscriptions.Clear();
+            subscriptions = activeSubscriptions;
+            this.listenerSubscriptions = null;
+            allSources = this.allSourcesSubscription;
+            this.allSourcesSubscription = null;
         }
 
-        var allSourcesSubscription = Interlocked.Exchange(ref this.allSourcesSubscription, null);
-        if (disposing)
+        ExceptionDispatchInfo? error = null;
+        foreach (var subscription in subscriptions)
         {
-            allSourcesSubscription?.Dispose();
+            try
+            {
+                subscription.Dispose();
+            }
+            catch (Exception ex)
+            {
+                error ??= ExceptionDispatchInfo.Capture(ex);
+            }
         }
+
+        try
+        {
+            allSources?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            error ??= ExceptionDispatchInfo.Capture(ex);
+        }
+
+        error?.Throw();
     }
 }

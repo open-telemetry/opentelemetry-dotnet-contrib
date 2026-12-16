@@ -28,6 +28,86 @@ public class DiagnosticSourceSubscriberTests
     }
 
     [Fact]
+    public void ReleasesRemainingSubscriptionsWhenDisposalThrows()
+    {
+        var exception = new InvalidOperationException("Subscription disposal failed.");
+        using var throwingSource = new CallbackDiagnosticListener("EntityFrameworkCore.Tests.ThrowingDisposal")
+        {
+            OnUnsubscribed = () => throw exception,
+        };
+        using var otherSource = new DiagnosticListener("EntityFrameworkCore.Tests.OtherDisposal");
+        using var subscriber = new DiagnosticSourceSubscriber(
+            static source => new TestListenerHandler(source.Name),
+            static (_, _, _) => true,
+            static (_, _, _) => { });
+        subscriber.OnNext(throwingSource);
+        subscriber.OnNext(otherSource);
+
+        Assert.Same(exception, Assert.Throws<InvalidOperationException>(subscriber.Dispose));
+        Assert.False(throwingSource.IsEnabled("TestEvent"));
+        Assert.False(otherSource.IsEnabled("TestEvent"));
+    }
+
+    [Fact]
+    public void DisposalCallbackCanWaitForLateSubscription()
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var lateSubscribeStarted = new ManualResetEventSlim();
+        using var resumeLateSubscribe = new ManualResetEventSlim();
+        using var firstSource = new CallbackDiagnosticListener("EntityFrameworkCore.Tests.WaitingDisposal");
+        using var lateSource = new CallbackDiagnosticListener("EntityFrameworkCore.Tests.LateSubscription")
+        {
+            OnSubscribed = () =>
+            {
+                lateSubscribeStarted.Set();
+                Assert.True(resumeLateSubscribe.Wait(timeout, cancellationToken));
+            },
+        };
+        using var subscriber = new DiagnosticSourceSubscriber(
+            static source => new TestListenerHandler(source.Name),
+            static (_, _, _) => true,
+            static (_, _, _) => { });
+        Exception? workerError = null;
+        var worker = new Thread(() =>
+        {
+            try
+            {
+                subscriber.OnNext(lateSource);
+            }
+            catch (Exception ex)
+            {
+                workerError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        firstSource.OnUnsubscribed = () =>
+        {
+            resumeLateSubscribe.Set();
+            Assert.True(worker.Join(timeout));
+        };
+        subscriber.OnNext(firstSource);
+        worker.Start();
+
+        try
+        {
+            Assert.True(lateSubscribeStarted.Wait(timeout, cancellationToken));
+            subscriber.Dispose();
+        }
+        finally
+        {
+            resumeLateSubscribe.Set();
+            Assert.True(worker.Join(timeout));
+        }
+
+        Assert.Null(workerError);
+        Assert.False(firstSource.IsEnabled("TestEvent"));
+        Assert.False(lateSource.IsEnabled("TestEvent"));
+    }
+
+    [Fact]
     public void CompletionObserverDoesNotRetainEarlierDisposedObserver()
     {
         using var source = new DiagnosticListener("EntityFrameworkCore.Tests.ObserverRetention");
@@ -140,6 +220,8 @@ public class DiagnosticSourceSubscriberTests
     {
         public Action? OnSubscribed { get; set; }
 
+        public Action? OnUnsubscribed { get; set; }
+
         public override IDisposable Subscribe(
             IObserver<KeyValuePair<string, object?>> observer,
             Func<string, object?, object?, bool>? isEnabled)
@@ -148,12 +230,23 @@ public class DiagnosticSourceSubscriberTests
             try
             {
                 this.OnSubscribed?.Invoke();
-                return subscription;
+                return this.OnUnsubscribed is { } onUnsubscribed
+                    ? new CallbackSubscription(subscription, onUnsubscribed)
+                    : subscription;
             }
             catch
             {
                 subscription.Dispose();
                 throw;
+            }
+        }
+
+        private sealed class CallbackSubscription(IDisposable subscription, Action onUnsubscribed) : IDisposable
+        {
+            public void Dispose()
+            {
+                subscription.Dispose();
+                onUnsubscribed();
             }
         }
     }
