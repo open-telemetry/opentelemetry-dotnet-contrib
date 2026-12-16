@@ -618,7 +618,8 @@ internal static partial class SqlProcessor
                              sqlSpan[literalStart] == SingleQuoteChar &&
                              state.ParsePosition > literalStart + 2 &&
                              sqlSpan[state.ParsePosition - 1] == SingleQuoteChar &&
-                             IsSqliteKeyWord(ClassifyWord(sqlSpan.Slice(literalStart + 1, state.ParsePosition - literalStart - 2))))
+                             IsSqliteKeyWord(ClassifyWord(sqlSpan.Slice(literalStart + 1, state.ParsePosition - literalStart - 2))) &&
+                             IsFollowedBySqlitePragmaValue(sqlSpan, state.ParsePosition))
                     {
                         // SQLite also accepts a single-quoted pragma name. The name itself was sanitized as a literal.
                         literalWord = SqlWord.Key;
@@ -1274,7 +1275,8 @@ internal static partial class SqlProcessor
             (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
             !state.NextIsPassword &&
             length > 2 &&
-            IsSqliteKeyWord(ClassifyWord(sql.Slice(start + 1, length - 2)));
+            IsSqliteKeyWord(ClassifyWord(sql.Slice(start + 1, length - 2))) &&
+            IsFollowedBySqlitePragmaValue(sql, state.ParsePosition);
         if (isSqliteKeyPragma)
         {
             word = SqlWord.Key;
@@ -1320,6 +1322,12 @@ internal static partial class SqlProcessor
     private static bool IsNamePart(ReadOnlySpan<char> sql, int position) =>
         position < sql.Length &&
         (sql[position] is OpenSquareBracketChar or UnderscoreChar || char.IsLetter(sql[position]));
+
+    private static bool IsFollowedBySqlitePragmaValue(ReadOnlySpan<char> sql, int position)
+    {
+        position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
+        return position < sql.Length && sql[position] is EqualsChar or OpenParenChar;
+    }
 
     private static int SkipWhitespaceAndComments(ReadOnlySpan<char> sql, int position, SqlDialect dialect)
     {

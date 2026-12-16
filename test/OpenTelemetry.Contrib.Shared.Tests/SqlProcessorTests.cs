@@ -342,6 +342,11 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData("PRAGMA main.\"rekey\" = opaquevalue", "PRAGMA main.\"rekey\" = ?")]
     [InlineData("PRAGMA \"main\".\"hexkey\" = opaquevalue", "PRAGMA \"main\".\"hexkey\" = ?")]
     [InlineData("PRAGMA 'textkey' = opaquevalue", "PRAGMA ? = ?")]
+    [InlineData("PRAGMA \"key\".\"rekey\" = opaquevalue", "PRAGMA \"key\".\"rekey\" = ?")]
+    [InlineData("PRAGMA 'key'.'rekey' = opaquevalue", "PRAGMA ?.? = ?")]
+    [InlineData("PRAGMA key/*schema*/ . rekey(opaquevalue)", "PRAGMA key . rekey(?)")]
+    [InlineData("PRAGMA [key].rekey = opaquevalue", "PRAGMA [key].rekey = ?")]
+    [InlineData("PRAGMA key . foreign_keys = ON", "PRAGMA key . foreign_keys = ON")]
     public void GetSanitizedSql_QuotedSqliteKeyPragma_RedactsValue(string sql, string expected)
     {
         var result = GetSanitizedSql(sql, SqlDialect.Sqlite);

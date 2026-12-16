@@ -599,7 +599,8 @@ internal static partial class SqlProcessor
         }
 
         if (state.Dialect == SqlDialect.Sqlite && IsSqliteKeyWord(word) &&
-            (state.Statement & StatementContext.SqlitePragmaStatement) != 0)
+            (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+            IsFollowedBySqlitePragmaValue(sql, end))
         {
             return PendingToken.Password;
         }
