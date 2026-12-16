@@ -3,7 +3,7 @@
 
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
-using System.Runtime.CompilerServices;
+using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 using ActivitySourceFactory = OpenTelemetry.Trace.ActivitySourceFactory;
 
@@ -111,7 +111,7 @@ internal sealed class SqlTelemetryHelper
         {
             if (!isCurrent && current is { IsStopped: true })
             {
-                RunWithRestoredExecutionContext(activity.Stop);
+                ExecutionContextHelper.RunIsolated(activity, static commandActivity => commandActivity.Stop());
                 return;
             }
 
@@ -146,7 +146,7 @@ internal sealed class SqlTelemetryHelper
     private static Activity? StartActivityWithRestoredExecutionContext(string name, TagList tags)
     {
         Activity? activity = null;
-        RunWithRestoredExecutionContext(() =>
+        ExecutionContextHelper.RunIsolated(() =>
         {
             if (ActivitySource.CreateActivity(name, ActivityKind.Client, default(ActivityContext), tags) is { } created)
             {
@@ -191,21 +191,5 @@ internal sealed class SqlTelemetryHelper
         {
             Activity.Current = null;
         }
-    }
-
-    private static void RunWithRestoredExecutionContext(Action action)
-    {
-        // The public Activity.Current setter cannot restore a stopped activity. Run the callback
-        // synchronously in a copy-on-write execution context, as at the start of an async method.
-        // The builder restores the original context even if execution context flow is suppressed.
-        var callback = new ActivityCallback(action);
-        AsyncTaskMethodBuilder.Create().Start(ref callback);
-    }
-
-    private readonly struct ActivityCallback(Action action) : IAsyncStateMachine
-    {
-        public void MoveNext() => action();
-
-        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 }

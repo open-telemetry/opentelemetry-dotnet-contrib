@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 
@@ -61,8 +62,7 @@ internal static class DeferredCommandActivity
         {
             // Run Stop synchronously and restore the completion context, including a
             // stopped ambient activity or a context with flow suppressed.
-            var callback = new StopActivityCallback(activity);
-            AsyncTaskMethodBuilder.Create().Start(ref callback);
+            ExecutionContextHelper.RunIsolated(activity, static commandActivity => commandActivity.Stop());
             return;
         }
 
@@ -161,13 +161,5 @@ internal static class DeferredCommandActivity
                 nameof(OnCurrentChanged),
                 ex);
         }
-    }
-
-    private readonly struct StopActivityCallback(Activity activity) : IAsyncStateMachine
-    {
-        public void MoveNext() => activity.Stop();
-
-        // Start calls MoveNext synchronously. This callback never registers a continuation.
-        public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
     }
 }
