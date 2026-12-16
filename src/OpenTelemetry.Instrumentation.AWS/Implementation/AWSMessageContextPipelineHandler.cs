@@ -82,7 +82,10 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         {
             // Instrumentation must not fail the request: without a context to link to
             // or one that is known to be injected, the span remains a client span.
-            sendContext = default;
+            // No batch entry takes the context, as its size limits are not known to be kept.
+            sendContext = request is SQS.SendMessageBatchRequest or SNS.PublishBatchRequest
+                ? new(null, [])
+                : default;
         }
 
         return true;

@@ -31,10 +31,10 @@
   consumers can link batched messages to the span that sent them. Messages
   with a creation context supplied by the application keep it, and the span
   links to it. The context is not injected into SNS messages with
-  `MessageStructure` set to `json`, or into a message if it or the batch would
-  then exceed 256 KiB (1 MiB if already larger). The span uses
-  `ActivityKind.Producer` when its context is injected into at least one
-  message, and `ActivityKind.Client` otherwise.
+  `MessageStructure` set to `json`, or into a batched message if it or the
+  batch would then exceed 256 KiB, or 1 MiB if the message or batch already
+  exceeds 256 KiB. The span uses `ActivityKind.Producer` when its context is
+  injected into at least one message, and `ActivityKind.Client` otherwise.
   ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
 
 * With semantic conventions v1.45.0 or later, `SQS.SendMessage` and

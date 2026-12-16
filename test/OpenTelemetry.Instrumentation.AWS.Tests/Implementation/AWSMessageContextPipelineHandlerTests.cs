@@ -273,6 +273,42 @@ public class AWSMessageContextPipelineHandlerTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void TryGetSendContext_FailureWhileInspectingBatch_NoEntryTakesContext(bool isSqs)
+    {
+        var comparer = new FailingComparer();
+
+        AmazonWebServiceRequest request = isSqs
+            ? new SQS.SendMessageBatchRequest
+            {
+                Entries =
+                [
+                    new() { Id = "1", MessageBody = "Hello" },
+                    new() { Id = "2", MessageBody = "Hello", MessageAttributes = new(comparer) { ["application"] = new() { DataType = "String", StringValue = "value" } } },
+                ],
+            }
+            : new SNS.PublishBatchRequest
+            {
+                PublishBatchRequestEntries =
+                [
+                    new() { Id = "1", Message = "Hello" },
+                    new() { Id = "2", Message = "Hello", MessageAttributes = new(comparer) { ["application"] = new() { DataType = "String", StringValue = "value" } } },
+                ],
+            };
+
+        comparer.Fail = true;
+
+        Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
+        Assert.Empty(sendContext.CreationContexts);
+        Assert.False(sendContext.CanInjectContext);
+
+        // Without a decision for each entry, none is changed, so the batch keeps within its size limits.
+        Assert.NotNull(sendContext.CanInjectMessages);
+        Assert.DoesNotContain(true, sendContext.CanInjectMessages);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void TryGetSendContext_PropagatorInjectsOnlyBaggage_CannotInjectContext(bool isSqs)
     {
         var previousPropagator = Propagators.DefaultTextMapPropagator;

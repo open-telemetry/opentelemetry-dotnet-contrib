@@ -11,7 +11,9 @@ internal static class AWSMessagingUtils
 {
     // Queues and topics reject a message, or a batch of messages, larger than their maximum message size, which
     // the instrumentation does not know. It is 256 KiB by default for SNS topics, and at most 1 MiB for SNS topics
-    // and SQS queues. See https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html
+    // and SQS queues. A queue or topic configured with a smaller limit, or one between 256 KiB and 1 MiB, can still
+    // reject a message that is within these limits.
+    // See https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html
     // and https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html.
     private const long DefaultMaximumMessageSize = 262_144;
     private const long MaximumMessageSize = 1_048_576;
@@ -29,7 +31,8 @@ internal static class AWSMessagingUtils
         => size + added <= (size <= DefaultMaximumMessageSize ? DefaultMaximumMessageSize : MaximumMessageSize);
 
     // Gets the size that the specified propagation attributes add to a message as string attributes,
-    // counting the name, data type and value of each, as SQS and SNS do.
+    // counting the name, data type and value of each, as SQS and SNS do. A trace state that a sampler adds
+    // after the attributes are predicted is not counted.
     internal static long GetSize(IReadOnlyDictionary<string, string> attributes)
     {
         var size = 0L;
