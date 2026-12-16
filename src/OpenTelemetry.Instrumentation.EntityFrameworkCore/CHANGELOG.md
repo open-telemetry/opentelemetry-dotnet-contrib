@@ -14,7 +14,7 @@
 
 * Improve SQL query sanitization across supported providers and omit query
   text when the provider is unknown.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
 ## 1.21.0-beta.2
 

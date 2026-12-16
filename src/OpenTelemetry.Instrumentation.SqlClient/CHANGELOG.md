@@ -13,7 +13,7 @@
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Improve sanitization of credentials and quoted text in SQL queries.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
 ## 1.21.0
 
