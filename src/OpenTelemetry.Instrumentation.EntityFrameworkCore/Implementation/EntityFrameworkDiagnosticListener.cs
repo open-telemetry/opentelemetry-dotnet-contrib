@@ -248,11 +248,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         // A shared completion listener can outlive the collectible types of its payloads.
         private readonly ConditionalWeakTable<Type, CompletionPayloadFetchers> payloadFetchers = new();
 
-#if NET
-        private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = [];
-#else
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
-#endif
 
         private volatile bool hasPendingCommands;
         private int pruneThreshold = MinimumPruneThreshold;

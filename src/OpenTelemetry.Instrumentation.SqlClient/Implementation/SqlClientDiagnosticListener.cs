@@ -520,13 +520,8 @@ internal sealed class SqlClientDiagnosticListener : ListenerHandler
 
     private PendingCommand TrackCommand(IDbCommand command, string? dataSource, string? databaseName, Activity? activity = null)
     {
-        var commands = Volatile.Read(ref this.pendingCommands);
-        if (commands == null)
-        {
-            var created = new ConditionalWeakTable<IDbCommand, PendingCommand>();
-            commands = Interlocked.CompareExchange(ref this.pendingCommands, created, null) ?? created;
-        }
-
+        // The factory always returns a table, including on targets with older annotations.
+        var commands = LazyInitializer.EnsureInitialized(ref this.pendingCommands, static () => new())!;
         var pendingCommand = new PendingCommand(dataSource, databaseName, activity);
 #if NET
         commands.AddOrUpdate(command, pendingCommand);
