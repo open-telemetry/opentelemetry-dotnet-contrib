@@ -9,6 +9,10 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Isolated outgoing WCF request completion and callbacks from unrelated
+  activity and baggage contexts.
+  ([#6232](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6232))
+
 ## 1.21.0-beta.2
 
 Released 2026-Dec-02
