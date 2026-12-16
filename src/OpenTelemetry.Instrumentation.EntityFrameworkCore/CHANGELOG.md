@@ -19,6 +19,9 @@
   query text and summary.
   ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
+* Redact bracketed and backtick-quoted SQLite ATTACH filenames from query text.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
+
 ## 1.21.0-beta.2
 
 Released 2026-Nov-18

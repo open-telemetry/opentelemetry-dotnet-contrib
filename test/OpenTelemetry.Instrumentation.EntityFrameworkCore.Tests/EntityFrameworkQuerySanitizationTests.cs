@@ -168,6 +168,25 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]")]
+    [InlineData("EXPLAIN ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]")]
+    public void SqliteProvider_AttachDelimitedFilename_RedactsFilenameFromQueryText(string commandText)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            context.Database.ExecuteSqlRaw(commandText);
+        }
+
+        Assert.Equal("EXPLAIN ATTACH DATABASE ? AS [reports]", this.GetQueryText(Assert.Single(exported)));
+    }
+
+    [Theory]
     [InlineData("SELECT Id, Name AS ['Tis the season] FROM Accounts WHERE ApiKey = 'sk_test_hunter-two'", "SELECT Id, Name AS ['Tis the season] FROM Accounts WHERE ApiKey = ?")]
     [InlineData("UPDATE Accounts SET Verified = 1 WHERE[Mother's Maiden Name] = 'hunter-two'", "UPDATE Accounts SET Verified = ? WHERE[Mother's Maiden Name] = ?")]
     public void SqliteProvider_BracketedIdentifierWithApostrophe_IsNotParsedAsSql(string commandText, string expected)

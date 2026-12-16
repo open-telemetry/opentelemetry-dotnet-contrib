@@ -2204,6 +2204,11 @@ internal static partial class SqlProcessor
                    SanitizeQuotedLiteral(sql, buffer, ref state, SingleQuoteChar);
         }
 
+        // SQLite can interpret bracketed and backtick-quoted tokens as filenames before the
+        // top-level AS. URI filenames may contain encryption keys.
+        var isSqliteAttachFilename = currentChar is OpenSquareBracketChar or BacktickChar &&
+            state.InSqliteAttachFilename;
+
         // MySQL/MariaDB, GoogleSQL, SQL Server, SQLite, and Firebird can treat double-quoted
         // tokens as string literals. Their mode or dialect is not always available here, so redact
         // the token even when it could be an identifier. A quoted SQLite PRAGMA name is known to be
@@ -2216,7 +2221,8 @@ internal static partial class SqlProcessor
             return false;
         }
 
-        if (currentChar != DoubleQuoteChar || !Has(state.Dialect, SqlDialect.DoubleQuotedStrings))
+        if (!isSqliteAttachFilename &&
+            (currentChar != DoubleQuoteChar || !Has(state.Dialect, SqlDialect.DoubleQuotedStrings)))
         {
             return false;
         }
@@ -2227,17 +2233,20 @@ internal static partial class SqlProcessor
             state.Pending = PendingToken.None;
         }
 
-        return SanitizeQuotedLiteral(sql, buffer, ref state, DoubleQuoteChar);
+        return SanitizeQuotedLiteral(sql, buffer, ref state, currentChar);
     }
 
     private static bool SanitizeQuotedLiteral(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state, char delimiter)
     {
         var prefixLength = 0;
-        var literalEnd = delimiter == SingleQuoteChar
-            ? FindStringLiteralEnd(sql, state.ParsePosition, state.Dialect, out prefixLength)
-            : FindQuotedLiteralEnd(sql, state.ParsePosition, delimiter, state.Dialect);
+        var literalEnd = delimiter switch
+        {
+            SingleQuoteChar => FindStringLiteralEnd(sql, state.ParsePosition, state.Dialect, out prefixLength),
+            OpenSquareBracketChar => FindNextCloseSquareBracket(sql, state.ParsePosition + 1, ref state),
+            _ => FindQuotedLiteralEnd(sql, state.ParsePosition, delimiter, state.Dialect),
+        };
 
-        if (literalEnd < 0)
+        if (literalEnd < 0 || literalEnd == sql.Length)
         {
             state.ParsePosition = sql.Length;
         }
@@ -2748,6 +2757,12 @@ internal static partial class SqlProcessor
                 return false;
             }
 
+            // Leave nested parentheses visible to the parser when locating the top-level ATTACH AS.
+            if (state.InSqliteAttachFilename)
+            {
+                return false;
+            }
+
             // The closing parenthesis has to be located with a scan which is aware of literals,
             // quoted identifiers and comments. A plain IndexOf(')') can match a ')' inside a value
             // (for example "IN ('a)b', 'secret')"), which would leave the parser positioned in the
@@ -3054,6 +3069,9 @@ internal static partial class SqlProcessor
         public readonly bool UseTripleQuotedLiterals => Has(this.Dialect, SqlDialect.TripleQuotedLiterals);
 
         public readonly bool BracketsDelimitIdentifiersOnly => Has(this.Dialect, SqlDialect.BracketsDelimitIdentifiersOnly);
+
+        public readonly bool InSqliteAttachFilename =>
+            (this.Statement & StatementContext.SqliteAttachStatement) != 0 && !this.SqliteAttachAsSeen;
 
         public readonly bool NextIsSummaryName => this.Pending == PendingToken.SummaryName;
 

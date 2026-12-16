@@ -287,6 +287,49 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]", "ATTACH DATABASE ? AS [reports]")]
+    [InlineData("ATTACH DATABASE (([file:report?mode=memory&key=opaquevalue])) AS [reports]", "ATTACH DATABASE ((?)) AS [reports]")]
+    [InlineData("ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS `reports`", "ATTACH DATABASE ? AS `reports`")]
+    [InlineData("ATTACH DATABASE `file:report``name?mode=memory&key=opaquevalue` AS [reports]", "ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "ATTACH DATABASE (SELECT [filename] AS [source] FROM (SELECT ':memory:' AS [filename])) AS [reports]",
+        "ATTACH DATABASE (SELECT ? AS ? FROM (SELECT ? AS ?)) AS [reports]")]
+    [InlineData(
+        "EXPLAIN ATTACH [file:report?mode=memory&key=opaquevalue] AS [reports]; SELECT [items] FROM [reports]",
+        "EXPLAIN ATTACH ? AS [reports]; SELECT [items] FROM [reports]")]
+    [InlineData(
+        "ATTACH DATABASE (SELECT 1 IN (1, abs(2)) AS nested_name FROM [files]) AS [reports]",
+        "ATTACH DATABASE (SELECT ? IN (?, abs(?)) AS nested_name FROM ?) AS [reports]")]
+    public void GetSanitizedSql_SqliteAttachDelimitedFilename_RedactsFilenameAndPreservesAlias(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("[files] AS files_alias", "SELECT")]
+    [InlineData("`files` f", "SELECT")]
+    public void GetSanitizedSql_SqliteAttachNestedSelect_RedactedNameDoesNotCaptureAlias(string target, string expectedSummary)
+    {
+        var result = GetSanitizedSql($"ATTACH DATABASE (SELECT name FROM {target}) AS [reports]", SqlDialect.Sqlite);
+
+        Assert.Equal(expectedSummary, result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteAttachLongBracketedFilename_PreservesAlias()
+    {
+        var filename = $"file:{new string('a', 130)}'s?mode=memory&key=opaquevalue";
+
+        var result = GetSanitizedSql($"ATTACH DATABASE [{filename}] AS [reports]", SqlDialect.Sqlite);
+
+        Assert.Equal("ATTACH DATABASE ? AS [reports]", result.SanitizedSql);
+    }
+
+    [Theory]
     [InlineData("ATTACH DATABASE @key AS reports", "ATTACH DATABASE ? AS reports")]
     [InlineData("ATTACH DATABASE ':memory:' AS :key", "ATTACH DATABASE ? AS ?")]
     [InlineData("ATTACH DATABASE ':memory:' AS reports KEY @key", "ATTACH DATABASE ? AS reports KEY ?")]
