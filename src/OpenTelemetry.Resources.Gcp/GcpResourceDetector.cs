@@ -13,7 +13,7 @@ namespace OpenTelemetry.Resources.Gcp;
 /// </summary>
 internal sealed class GcpResourceDetector : IResourceDetector
 {
-    private static readonly Version SemanticConventionsVersion = new(1, 45, 0);
+    private static readonly Version SemanticConventionsVersion = new(1, 46, 0);
 
     /// <inheritdoc/>
     public Resource Detect()
@@ -91,11 +91,11 @@ internal sealed class GcpResourceDetector : IResourceDetector
             "services",
             platform.CloudRunDetails.ServiceName);
 
-        // For faas.instance, use the GCE instance ID from the metadata service
+        // For faas.instance.id, use the GCE instance ID from the metadata service
         // This is the unique ID of the compute instance that the Cloud Run service is running on
         if (platform.GceDetails != null && !string.IsNullOrEmpty(platform.GceDetails.InstanceId))
         {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, platform.GceDetails.InstanceId));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, platform.GceDetails.InstanceId));
         }
 
         return attributeList;
@@ -136,7 +136,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 details.JobName);
         }
 
-        // https://github.com/open-telemetry/semantic-conventions/blob/v1.44.0/docs/resource/cloud-provider/gcp/cloud-run.md
+        // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud-provider/gcp/cloud-run.md
         if (Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunExecutionEnvVar) is { Length: > 0 } execution)
         {
             attributeList.Add(new(ResourceAttributeConstants.AttributeGcpCloudRunJobExecution, execution));
@@ -191,7 +191,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
             return;
         }
 
-        // https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/resource/cloud.md
+        // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud.md
         // GKE's instance/attributes/cluster-location metadata is either a region
         // (e.g. "us-central1", 1 hyphen) or a zone (e.g. "us-central1-c" or
         // "us-west4-ai2b", 2 hyphens).
@@ -254,7 +254,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
         string resourceCollection,
         string? resourceName)
     {
-        // https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/resource/cloud.md
+        // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud.md
         if (projectId is { Length: > 0 } && region is { Length: > 0 } && resourceName is { Length: > 0 })
         {
             attributeList.Add(new(

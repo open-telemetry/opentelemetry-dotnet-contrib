@@ -321,7 +321,7 @@ public class GcpResourceDetectorTests
         var attrs = CreateSampleCloudRunResourceAttributes(platform, gceDetails).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
         Assert.Equal(8, attrs.Count);
-        Assert.Equal("test-instance-id", attrs[ResourceSemanticConventions.AttributeFaasInstance]);
+        Assert.Equal("test-instance-id", attrs[ResourceSemanticConventions.AttributeFaasInstanceId]);
     }
 
     [Fact]
@@ -604,10 +604,10 @@ public class GcpResourceDetectorTests
             new(ResourceSemanticConventions.AttributeFaasVersion, platform.CloudRunDetails.RevisionName),
         };
 
-        // For faas.instance, use the GCE instance ID from the metadata service
+        // For faas.instance.id, use the GCE instance ID from the metadata service
         if (gceDetails != null && !string.IsNullOrEmpty(gceDetails.InstanceId))
         {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, gceDetails.InstanceId));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, gceDetails.InstanceId));
         }
 
         return attributeList;
