@@ -26,6 +26,11 @@
   omits the same value.
   ([#6113](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6113))
 
+* Add `SemanticConventionVersion.V1_46_0`, which
+  `SemanticConventionVersion.Latest` now maps to. There are no changes to the
+  attributes emitted by the instrumentation.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0
 
 Released 2026-Nov-11

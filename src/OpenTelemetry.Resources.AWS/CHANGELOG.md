@@ -17,6 +17,11 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Add `SemanticConventionVersion.V1_46_0`, which
+  `SemanticConventionVersion.Latest` now maps to. There are no changes to the
+  attributes emitted by the resource detectors.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0
 
 Released 2026-Nov-11
