@@ -47,7 +47,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.InjectActivity(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -96,7 +96,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.InjectActivity(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -142,7 +142,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.InjectActivity(activity, message);
         }
 
         string? errorType = null;
@@ -185,7 +185,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.InjectActivity(activity, message);
         }
 
         string? errorType = null;
@@ -405,23 +405,30 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         return activity;
     }
 
-    private void InjectActivity(Activity activity, Message<TKey, TValue> message)
+    private Message<TKey, TValue> InjectActivity(Activity activity, Message<TKey, TValue> message)
     {
         // The application's Headers may be shared with other messages or threads, so
-        // the trace context is injected into a copy that only this send uses, and the
-        // copy is assigned only once it is complete.
+        // the trace context is injected into a copy that only this send uses. A
+        // propagator's Fields lists only the keys it may write, and can throw, so the
+        // copy is built from the headers it wrote.
         var headers = new Headers();
+        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
+
         if (message.Headers is { } existing)
         {
+            var injected = headers;
+            headers = new Headers();
+
             // A tracestate belongs to the traceparent it was sent with, and the propagator
             // writes one only when the new context has one.
-            var injectsTraceParent = this.propagator.Fields?.Contains("traceparent") == true;
+            var injectsTraceParent = injected.TryGetLastBytes("traceparent", out _);
 
             // Indexing avoids the enumerator that foreach allocates on every send.
             for (var i = 0; i < existing.Count; i++)
             {
                 var header = existing[i];
-                if (injectsTraceParent && string.Equals(header.Key, "tracestate", StringComparison.Ordinal))
+                if (injected.TryGetLastBytes(header.Key, out _)
+                    || (injectsTraceParent && string.Equals(header.Key, "tracestate", StringComparison.Ordinal)))
                 {
                     continue;
                 }
@@ -429,13 +436,29 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
                 // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
                 headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
             }
+
+            for (var i = 0; i < injected.Count; i++)
+            {
+                // Headers.Add(string, byte[]) stores a Header, so the cast always succeeds.
+                headers.Add((Header)injected[i]);
+            }
         }
 
-        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
-
-        if (message.Headers is not null || headers.Count > 0)
+        if (message.Headers is null && headers.Count == 0)
         {
-            message.Headers = headers;
+            return message;
         }
+
+        // The application keeps seeing the injected headers on its message. Another send
+        // of the same message can replace them before the inner producer reads them, so
+        // the inner producer is given a copy of the message that only this send uses.
+        message.Headers = headers;
+        return new Message<TKey, TValue>
+        {
+            Key = message.Key,
+            Value = message.Value,
+            Timestamp = message.Timestamp,
+            Headers = headers,
+        };
     }
 }

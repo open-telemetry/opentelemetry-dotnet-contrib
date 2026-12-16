@@ -401,10 +401,64 @@ public class InstrumentedProducerTests
         };
 
         // Like the no-op propagator, this one reports no fields and injects nothing.
-        await ProduceWithPropagatorAsync(new FixedHeadersPropagator { ReportsFields = false }, message);
+        await ProduceWithPropagatorAsync(new FixedHeadersPropagator { GetFields = () => null }, message);
 
         var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
         Assert.Equal("00-11111111111111111111111111111111-2222222222222222-01", Encoding.UTF8.GetString(traceparent.GetValueBytes()));
+        var tracestate = Assert.Single(message.Headers, h => h.Key == "tracestate");
+        Assert.Equal("vendor=old", Encoding.UTF8.GetString(tracestate.GetValueBytes()));
+    }
+
+    [Fact]
+    public async Task ProduceAsync_PropagatorWhoseFieldsThrows_ReplacesTraceContext()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+
+        await ProduceWithPropagatorAsync(
+            new FixedHeadersPropagator(("traceparent", "00-33333333333333333333333333333333-4444444444444444-01"))
+            {
+                GetFields = () => throw new NotImplementedException(),
+            },
+            message);
+
+        var traceparent = Assert.Single(message.Headers, h => h.Key == "traceparent");
+        Assert.Equal("00-33333333333333333333333333333333-4444444444444444-01", Encoding.UTF8.GetString(traceparent.GetValueBytes()));
+        Assert.DoesNotContain(message.Headers, h => h.Key == "tracestate");
+    }
+
+    [Fact]
+    public async Task ProduceAsync_PropagatorReportingTraceParentButNotInjectingIt_KeepsTheTraceState()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var message = new Message<string, string>
+        {
+            Value = "hello",
+            Headers = new Headers
+            {
+                { "traceparent", Encoding.UTF8.GetBytes("00-11111111111111111111111111111111-2222222222222222-01") },
+                { "tracestate", Encoding.UTF8.GetBytes("vendor=old") },
+            },
+        };
+
+        await ProduceWithPropagatorAsync(
+            new FixedHeadersPropagator { GetFields = () => new HashSet<string> { "traceparent", "tracestate" } },
+            message);
+
         var tracestate = Assert.Single(message.Headers, h => h.Key == "tracestate");
         Assert.Equal("vendor=old", Encoding.UTF8.GetString(tracestate.GetValueBytes()));
     }
@@ -678,6 +732,75 @@ public class InstrumentedProducerTests
         Assert.True(partitionPoints >= 2, "Expected the metrics of the rejected topic to be recorded without the topic name.");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Produce_SameMessageSentDuringAnotherSend_EachSendGetsItsOwnTraceContext(
+        bool useAsync,
+        bool useTopicPartition)
+    {
+        var activities = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        var fakeProducer = new FakeProducer<string, string>();
+        var options = new ConfluentKafkaProducerInstrumentationOptions<string, string>
+        {
+            Traces = true,
+            Metrics = false,
+        };
+        var instrumentedProducer = new InstrumentedProducer<string, string>(fakeProducer, options);
+        var message = new Message<string, string> { Value = "hello" };
+
+        // When the first send reaches the inner producer, a second send of the same message
+        // runs to completion before the first one reads the message, as two threads could.
+        var sentTraceParents = new List<string>();
+        var secondSendStarted = false;
+        fakeProducer.OnProduce = sent =>
+        {
+            if (!secondSendStarted)
+            {
+                secondSendStarted = true;
+                instrumentedProducer.Produce("concurrent-topic", message);
+            }
+
+            sentTraceParents.Add(GetTraceParent(sent));
+        };
+
+        var topicPartition = new TopicPartition("concurrent-topic", new Partition(0));
+        var cancellationToken = TestContext.Current.CancellationToken;
+        if (useAsync)
+        {
+            _ = useTopicPartition
+                ? await instrumentedProducer.ProduceAsync(topicPartition, message, cancellationToken)
+                : await instrumentedProducer.ProduceAsync("concurrent-topic", message, cancellationToken);
+        }
+        else if (useTopicPartition)
+        {
+            instrumentedProducer.Produce(topicPartition, message);
+        }
+        else
+        {
+            instrumentedProducer.Produce("concurrent-topic", message);
+        }
+
+        // The second send stops, and is exported, first.
+        Assert.Equal(2, activities.Count);
+        Assert.Equal(2, sentTraceParents.Count);
+        Assert.Contains($"-{activities[0].SpanId}-", sentTraceParents[0], StringComparison.Ordinal);
+        Assert.Contains($"-{activities[1].SpanId}-", sentTraceParents[1], StringComparison.Ordinal);
+
+        static string GetTraceParent(Message<string, string> sent)
+        {
+            var traceparent = Assert.Single(sent.Headers, h => h.Key == "traceparent");
+            return Encoding.UTF8.GetString(traceparent.GetValueBytes());
+        }
+    }
+
     private static async Task ProduceWithPropagatorAsync(TextMapPropagator propagator, Message<string, string> message)
     {
         // The producer reads the default propagator when it is created, and the tests in this assembly run one at a time.
@@ -701,9 +824,11 @@ public class InstrumentedProducerTests
 
     private sealed class FixedHeadersPropagator(params (string Key, string Value)[] headers) : TextMapPropagator
     {
-        public bool ReportsFields { get; init; } = true;
+        // Fields only describes what a propagator may write, so a test can make it disagree with Inject.
+        public Func<ISet<string>?>? GetFields { get; init; }
 
-        public override ISet<string>? Fields => this.ReportsFields ? new HashSet<string>(headers.Select(h => h.Key)) : null;
+        public override ISet<string>? Fields =>
+            this.GetFields is { } getFields ? getFields() : new HashSet<string>(headers.Select(h => h.Key));
 
         public override PropagationContext Extract<T>(PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter) => context;
 
@@ -727,6 +852,8 @@ public class InstrumentedProducerTests
     {
         public ArgumentException? ThrowArgumentException { get; set; }
 
+        public Action<Message<TKey, TValue>>? OnProduce { get; set; }
+
         public Handle Handle => null!;
 
         public string Name => "fake-producer-1";
@@ -738,26 +865,36 @@ public class InstrumentedProducerTests
             // No-op
         }
 
-        public Task<DeliveryResult<TKey, TValue>> ProduceAsync(string topic, Message<TKey, TValue> message, CancellationToken cancellationToken = default) =>
-            this.ThrowArgumentException != null
+        public Task<DeliveryResult<TKey, TValue>> ProduceAsync(string topic, Message<TKey, TValue> message, CancellationToken cancellationToken = default)
+        {
+            this.OnProduce?.Invoke(message);
+
+            return this.ThrowArgumentException != null
                 ? throw this.ThrowArgumentException
                 : Task.FromResult(new DeliveryResult<TKey, TValue>
                 {
                     Topic = topic,
                     Status = PersistenceStatus.Persisted,
                 });
+        }
 
-        public Task<DeliveryResult<TKey, TValue>> ProduceAsync(TopicPartition topicPartition, Message<TKey, TValue> message, CancellationToken cancellationToken = default) =>
-            this.ThrowArgumentException != null
+        public Task<DeliveryResult<TKey, TValue>> ProduceAsync(TopicPartition topicPartition, Message<TKey, TValue> message, CancellationToken cancellationToken = default)
+        {
+            this.OnProduce?.Invoke(message);
+
+            return this.ThrowArgumentException != null
                 ? throw this.ThrowArgumentException
                 : Task.FromResult(new DeliveryResult<TKey, TValue>
                 {
                     Topic = topicPartition.Topic,
                     Status = PersistenceStatus.Persisted,
                 });
+        }
 
         public void Produce(string topic, Message<TKey, TValue> message, Action<DeliveryReport<TKey, TValue>>? deliveryHandler = null)
         {
+            this.OnProduce?.Invoke(message);
+
             if (this.ThrowArgumentException != null)
             {
                 throw this.ThrowArgumentException;
@@ -766,6 +903,8 @@ public class InstrumentedProducerTests
 
         public void Produce(TopicPartition topicPartition, Message<TKey, TValue> message, Action<DeliveryReport<TKey, TValue>>? deliveryHandler = null)
         {
+            this.OnProduce?.Invoke(message);
+
             if (this.ThrowArgumentException != null)
             {
                 throw this.ThrowArgumentException;

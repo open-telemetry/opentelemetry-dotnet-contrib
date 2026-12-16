@@ -6,10 +6,11 @@
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 * Fixed duplicate `traceparent`, `tracestate` and `baggage` headers when a
-  message is produced again, shares its `Headers`, or already carries them,
-  and a data race when sends on several threads use one `Headers` instance.
-  Injected headers now replace existing ones with the same key, a stale
-  `tracestate` is removed, and `Message.Headers` is set to a copy.
+  message is produced again, shares its `Headers`, or already carries them.
+  Injected headers now replace existing ones with the same key, and a stale
+  `tracestate` is removed. The application's `Headers` instance is no longer
+  modified, and concurrent sends of one message each carry their own trace
+  context.
   ([#6221](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6221))
 
 ## 0.6.0-alpha.2
