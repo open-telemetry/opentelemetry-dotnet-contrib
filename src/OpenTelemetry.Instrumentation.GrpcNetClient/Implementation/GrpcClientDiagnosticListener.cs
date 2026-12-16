@@ -21,15 +21,15 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
     private const string OnStopEvent = "Grpc.Net.Client.GrpcOut.Stop";
 
 #if NET
-    private const int MaxTrimmedGrpcMethods = 1024;
+    private const int MaxCachedGrpcMethods = 1024;
 #endif
 
     private static readonly PropertyFetcher<HttpRequestMessage> StartRequestFetcher = new("Request");
     private static readonly PropertyFetcher<HttpResponseMessage> StopResponseFetcher = new("Response");
 
 #if NET
-    private static readonly ConditionalWeakTable<string, string> TrimmedGrpcMethods = [];
-    private static int trimmedGrpcMethodsAdded;
+    private static readonly ConditionalWeakTable<string, string> CachedGrpcMethods = [];
+    private static int cachedGrpcMethodsAdded;
 #endif
 
     private readonly GrpcClientTraceInstrumentationOptions options;
@@ -118,7 +118,7 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
 
             if (GrpcTagHelper.GetGrpcMethodFromActivity(activity) is { } grpcMethod)
             {
-                GrpcTagHelper.SetTrimmedGrpcMethodAndDisplayName(activity, GetTrimmedGrpcMethod(grpcMethod));
+                GrpcTagHelper.SetGrpcMethodAndDisplayName(activity, GetGrpcMethodWithoutLeadingSlash(grpcMethod));
             }
 
             var requestUri = request.RequestUri;
@@ -230,37 +230,37 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
     internal static bool IsIPAddress(Uri uri)
         => uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6;
 
-    internal static string GetTrimmedGrpcMethod(string grpcMethod)
+    internal static string GetGrpcMethodWithoutLeadingSlash(string grpcMethod)
     {
 #if NET
-        if (TrimmedGrpcMethods.TryGetValue(grpcMethod, out var trimmedMethod))
+        if (CachedGrpcMethods.TryGetValue(grpcMethod, out var methodWithoutLeadingSlash))
         {
-            return trimmedMethod;
+            return methodWithoutLeadingSlash;
         }
 
-        trimmedMethod = GrpcTagHelper.TrimGrpcMethod(grpcMethod);
+        methodWithoutLeadingSlash = GrpcTagHelper.RemoveLeadingSlash(grpcMethod);
 
-        if (TryReserveTrimmedGrpcMethodSlot() &&
-            !TrimmedGrpcMethods.TryAdd(grpcMethod, trimmedMethod))
+        if (TryReserveCachedGrpcMethodSlot() &&
+            !CachedGrpcMethods.TryAdd(grpcMethod, methodWithoutLeadingSlash))
         {
             // Another thread added the same method first, so release the slot
-            Interlocked.Decrement(ref trimmedGrpcMethodsAdded);
+            Interlocked.Decrement(ref cachedGrpcMethodsAdded);
         }
 
-        return trimmedMethod;
+        return methodWithoutLeadingSlash;
 #else
-        return GrpcTagHelper.TrimGrpcMethod(grpcMethod);
+        return GrpcTagHelper.RemoveLeadingSlash(grpcMethod);
 #endif
     }
 
 #if NET
-    private static bool TryReserveTrimmedGrpcMethodSlot()
+    private static bool TryReserveCachedGrpcMethodSlot()
     {
-        var added = Volatile.Read(ref trimmedGrpcMethodsAdded);
+        var added = Volatile.Read(ref cachedGrpcMethodsAdded);
 
-        while (added < MaxTrimmedGrpcMethods)
+        while (added < MaxCachedGrpcMethods)
         {
-            var current = Interlocked.CompareExchange(ref trimmedGrpcMethodsAdded, added + 1, added);
+            var current = Interlocked.CompareExchange(ref cachedGrpcMethodsAdded, added + 1, added);
 
             if (current == added)
             {

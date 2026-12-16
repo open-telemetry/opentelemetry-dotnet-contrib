@@ -278,10 +278,15 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
             new KeyValuePair<string, object?>(
                 SemanticConventions.AttributeMessagingSystemName,
                 ConfluentKafkaCommon.KafkaMessagingSystem),
-            new KeyValuePair<string, object?>(
-                SemanticConventions.AttributeMessagingDestinationName,
-                topic),
         };
+
+        if (!ConfluentKafkaCommon.IsTopicNameTooLong(topic))
+        {
+            tags.Add(
+                new KeyValuePair<string, object?>(
+                    SemanticConventions.AttributeMessagingDestinationName,
+                    topic));
+        }
 
         if (partition is not null)
         {
@@ -323,16 +328,25 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
             return null;
         }
 
-        var spanName = string.Concat(ConfluentKafkaCommon.SendOperationName, " ", topic);
+        // A name which is too long to be a topic is not recorded in the span name or in messaging.destination.name.
+        var isTopicNameTooLong = ConfluentKafkaCommon.IsTopicNameTooLong(topic);
+
+        var spanName = isTopicNameTooLong
+            ? ConfluentKafkaCommon.SendOperationName
+            : string.Concat(ConfluentKafkaCommon.SendOperationName, " ", topic);
 
         // Provide the attributes that can influence sampling decisions at span creation time
         var initialTags = new TagList
         {
-            { SemanticConventions.AttributeMessagingDestinationName, topic },
             { SemanticConventions.AttributeMessagingOperationName, ConfluentKafkaCommon.SendOperationName },
             { SemanticConventions.AttributeMessagingOperationType, ConfluentKafkaCommon.SendOperationType },
             { SemanticConventions.AttributeMessagingSystemName, ConfluentKafkaCommon.KafkaMessagingSystem },
         };
+
+        if (!isTopicNameTooLong)
+        {
+            initialTags.Add(SemanticConventions.AttributeMessagingDestinationName, topic);
+        }
 
         if (partition is { } partitionValue)
         {

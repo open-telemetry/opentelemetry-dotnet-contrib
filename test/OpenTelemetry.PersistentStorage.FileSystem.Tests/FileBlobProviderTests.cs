@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 #if NET
 using System.Formats.Tar;
+using System.Globalization;
 using System.Runtime.Versioning;
 #endif
 using OpenTelemetry.Tests;
@@ -20,21 +21,20 @@ public class FileBlobProviderTests
     [Fact]
     public void FileBlobProvider_CreatesSubDirectory()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
 
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
 
         Assert.Equal(testDirectory.FullName, blobProvider.DirectoryPath);
-        Directory.Exists(testDirectory.FullName);
-
-        // clean up
-        Directory.Delete(testDirectory.FullName, true);
+        Assert.True(Directory.Exists(testDirectory.FullName));
     }
 
     [Fact]
     public void FileBlobProvider_E2E_Test()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
 
         var data = Encoding.UTF8.GetBytes("Hello, World!");
@@ -53,14 +53,13 @@ public class FileBlobProviderTests
         // Validate if content in the blob is same as buffer data passed to create blob.
         Assert.True(blob1.TryRead(out var blobContent));
         Assert.Equal(data, blobContent);
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
     public void FileBlobProvider_CreateBlobReturnsNullIfBlobProviderIsFull()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName, 100);
 
         // write a file to fill up the configured max space.
@@ -70,15 +69,14 @@ public class FileBlobProviderTests
 
         Assert.False(blobProvider.TryCreateBlob(data.AsSpan(), out var blob));
         Assert.Null(blob);
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
     [Obsolete("Validates obsolete byte[] overload compatibility.")]
     public void FileBlobProvider_CreateBlobReturnsFalseForNullByteArray()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         using var blobProvider = new FileBlobProvider(testDirectory.FullName);
         byte[] buffer = null!;
 
@@ -88,14 +86,13 @@ public class FileBlobProviderTests
         Assert.Null(blob);
         Assert.Null(leasedBlob);
         Assert.Empty(Directory.EnumerateFiles(blobProvider.DirectoryPath));
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
     public void FileBlobProvider_TestRetentionPeriod()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
         var retentionPeriodInMilliseconds = 1000;
@@ -117,14 +114,13 @@ public class FileBlobProviderTests
 
         // Blob will be deleted as retention period is 1 sec
         Assert.False(File.Exists(((FileBlob)blob).FullPath));
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
     public void FileBlobProvider_TestWriteTimeoutPeriod()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
         var retentionPeriodInMilliseconds = 2000;
@@ -154,14 +150,13 @@ public class FileBlobProviderTests
         // tmp file will be deleted as write timeout period is 1 sec
         Assert.False(File.Exists(((FileBlob)blob).FullPath + ".tmp"));
         Assert.False(File.Exists(((FileBlob)blob).FullPath));
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
     public void FileBlobProviderTests_TestLeaseExpiration()
     {
-        var testDirectory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()));
+        using var temp = new TemporaryDirectory();
+        var testDirectory = new DirectoryInfo(Path.Combine(temp.Path, "storage"));
         long maxSizeInBytes = 100000;
         var maintenancePeriodInMilliseconds = 3000;
         var retentionPeriodInMilliseconds = 2000;
@@ -189,8 +184,6 @@ public class FileBlobProviderTests
         // File name will be change to .blob
         Assert.True(File.Exists(blobPath));
         Assert.False(File.Exists(leasePath));
-
-        testDirectory.Delete(true);
     }
 
     [Fact]
@@ -876,6 +869,120 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void TryRead_BlobRemovedWhileItsContentIsRead_DoesNotReturnContent()
+    {
+        using var temp = new TemporaryDirectory();
+
+        var blobPath = Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob"));
+        File.WriteAllBytes(blobPath, [1, 2, 3]);
+
+        // The directory is trusted when it is checked before the content is read, and the blob is gone, as if it had been in
+        // a directory that was replaced, by the time it is checked again, when the path of the directory is trusted again.
+        var checks = 0;
+        var blob = new FileBlob(
+            blobPath,
+            directorySizeTracker: null,
+            isDirectoryTrusted: () =>
+            {
+                if (++checks == 2)
+                {
+                    File.Delete(blobPath);
+                }
+
+                return true;
+            });
+
+        Assert.False(blob.TryRead(out var data));
+        Assert.Null(data);
+        Assert.Equal(2, checks);
+    }
+
+    [Fact]
+    public void TryLease_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotLeaseForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is leased
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryLease(1000));
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+    }
+
+    [Fact]
+    public void TryDelete_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotRemoveForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is removed
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryDelete());
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+    }
+
+    [Fact]
+    public void TryWrite_DirectoryReplacedByDirectoryWritableByOtherUsersAfterBlobWasListed_DoesNotReplaceForeignFile()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var path = Path.Combine(root.Path, "traces");
+        using var provider = new FileBlobProvider(path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out var blob));
+
+        var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
+
+        // Another user replaces the directory after the blob was listed, and before it is written to
+        Directory.Delete(path, recursive: true);
+        CreateDirectory(path, OwnerOnly | UnixFileMode.OtherWrite);
+        File.WriteAllBytes(blobPath, [4, 5, 6]);
+
+        Assert.False(blob.TryWrite([7, 8, 9]));
+        Assert.Equal([blobPath], Directory.GetFiles(path));
+        Assert.Equal([4, 5, 6], File.ReadAllBytes(blobPath));
+    }
+
+    [Fact]
     public void TryGetBlob_DirectoryReplacedByDirectoryWritableByOtherUsersWithoutPermissionChecks_ReturnsBlobs()
     {
         if (OperatingSystem.IsWindows())
@@ -937,10 +1044,13 @@ public class FileBlobProviderTests
 
         using var root = new TemporaryDirectory();
 
-        var path = Path.Combine(root.Path, "traces");
+        var signal = Path.Combine(root.Path, "traces");
+        var path = Path.Combine(signal, "destination");
         using var provider = new FileBlobProvider(path, maintenancePeriodInMilliseconds: 50);
 
-        Directory.Delete(path);
+        // Move the directories aside rather than deleting them, as the maintenance timer is already
+        // running and could recreate a deleted child while its parent is still being deleted
+        Directory.Move(signal, Path.Combine(root.Path, "moved"));
 
         var timeout = TimeSpan.FromSeconds(30);
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -951,6 +1061,7 @@ public class FileBlobProviderTests
         }
 
         Assert.True(Directory.Exists(path), "The storage directory was not recreated.");
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(signal) & GroupAndOther);
         Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(path) & GroupAndOther);
     }
 
@@ -969,15 +1080,49 @@ public class FileBlobProviderTests
 
         using var root = new TemporaryDirectory();
 
-        var path = Path.Combine(root.Path, "traces");
+        var retry = Path.Combine(root.Path, "retry");
+        var signal = Path.Combine(retry, "traces");
+        var path = Path.Combine(signal, "destination");
         using var provider = new FileBlobProvider(path);
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var blob));
 
         var blobPath = Assert.IsType<FileBlob>(blob).FullPath;
 
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(retry) & GroupAndOther);
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(signal) & GroupAndOther);
         Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(path) & GroupAndOther);
         Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(blobPath) & GroupAndOther);
+    }
+
+    [Fact]
+    public void Constructor_DoesNotChangePermissionsOfExistingParentDirectories()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        const UnixFileMode GroupAndOther =
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+        const UnixFileMode Shared = OwnerOnly | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+        using var root = new TemporaryDirectory();
+
+        var retry = Path.Combine(root.Path, "retry");
+        CreateDirectory(retry, Shared);
+
+        var signal = Path.Combine(retry, "traces");
+        var path = Path.Combine(signal, "destination");
+
+        using var provider = new FileBlobProvider(path);
+
+        Assert.Equal(Shared, File.GetUnixFileMode(retry));
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(signal) & GroupAndOther);
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(path) & GroupAndOther);
     }
 
     [Theory]
@@ -1024,8 +1169,38 @@ public class FileBlobProviderTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void Constructor_SymbolicLinkThatDoesNotLeadToDirectory_Throws(bool checkPermissions, bool targetIsFile)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var target = Path.Combine(root.Path, "target");
+
+        if (targetIsFile)
+        {
+            File.WriteAllText(target, string.Empty);
+        }
+
+        var path = Path.Combine(root.Path, "traces");
+        File.CreateSymbolicLink(path, target);
+
+        Assert.ThrowsAny<IOException>(() => new FileBlobProvider(path, checkPermissions: checkPermissions));
+        Assert.False(Directory.Exists(target));
+    }
+
+    [Theory]
     [InlineData(UnixFileMode.GroupWrite)]
     [InlineData(UnixFileMode.OtherWrite)]
+    [InlineData(UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.StickyBit)]
     public void Constructor_DirectoryInDirectoryWritableByOtherUsers_Throws(UnixFileMode mode)
     {
         if (OperatingSystem.IsWindows())
@@ -1036,7 +1211,8 @@ public class FileBlobProviderTests
 
         using var root = new TemporaryDirectory();
 
-        // Another user could replace the directory with one of their own after it has been verified
+        // Another user could replace the directory with one of their own after it has been verified, or (if the
+        // directory has the sticky bit set, like /tmp) replace an entry they own in it while it is being read
         var parent = Path.Combine(root.Path, "retry");
         CreateDirectory(parent, OwnerOnly | mode);
 
@@ -1046,7 +1222,7 @@ public class FileBlobProviderTests
     }
 
     [Fact]
-    public void Constructor_DirectoryInStickyDirectoryWritableByOtherUsers_DoesNotThrow()
+    public void VerifyDirectory_PathInStickyDirectoryReplacedWhileItIsVerified_DoesNotBlock()
     {
         if (OperatingSystem.IsWindows())
         {
@@ -1056,13 +1232,156 @@ public class FileBlobProviderTests
 
         using var root = new TemporaryDirectory();
 
-        // Like /tmp, other users cannot replace a directory they do not own in a directory with the sticky bit set
+        // Another user can replace an entry they own in a directory with the sticky bit set (such as /tmp) while it
+        // is being verified. If the entry were read, a regular file could be found and then opened, by which time it
+        // could be a named pipe, which blocks until it is opened for writing by someone else.
         var parent = Path.Combine(root.Path, "retry");
         CreateDirectory(parent, OwnerOnly | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.StickyBit);
 
         var path = Path.Combine(parent, "traces");
-        using var provider = new FileBlobProvider(path);
+        string[] spares = [Path.Combine(parent, "a"), Path.Combine(parent, "b"), Path.Combine(parent, "c")];
 
+        File.CreateSymbolicLink(path, "target");
+        File.WriteAllBytes(spares[0], []);
+
+        using (var mkfifo = System.Diagnostics.Process.Start("mkfifo", [spares[1]]))
+        {
+            mkfifo.WaitForExit();
+            Assert.Equal(0, mkfifo.ExitCode);
+        }
+
+        var stop = false;
+        var trusted = 0;
+
+        // Each replacement atomically moves the next spare to the path and keeps what was there as the spare after
+        // it, so the path holds a symbolic link, a regular file and a named pipe in turn
+        var swapping = new Thread(() =>
+        {
+            for (var i = 0; !Volatile.Read(ref stop); i = (i + 1) % spares.Length)
+            {
+                File.Replace(spares[i], path, spares[(i + 2) % spares.Length]);
+            }
+        });
+
+        var verifying = new Thread(() =>
+        {
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+            while (stopwatch.Elapsed < TimeSpan.FromSeconds(2))
+            {
+                if (Record.Exception(() => PersistentStorageHelper.VerifyDirectory(path, checkPermissions: true)) is null)
+                {
+                    Interlocked.Increment(ref trusted);
+                }
+            }
+        })
+        {
+            // The thread cannot be stopped if it blocks
+            IsBackground = true,
+        };
+
+        swapping.Start();
+
+        try
+        {
+            verifying.Start();
+
+            Assert.True(verifying.Join(TimeSpan.FromSeconds(30)), "Verifying the directory blocked.");
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            swapping.Join();
+        }
+
+        // The path is never a directory that only the current user can write to, so it is never trusted
+        Assert.Equal(0, Volatile.Read(ref trusted));
+    }
+
+    [Fact]
+    public void Constructor_SymbolicLinkWithTargetThatCouldNotBeDecoded_Throws()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        // The target of a link that is not valid UTF-8 is decoded with replacement characters, so the path that would
+        // be verified is not the path the operating system resolves the link to. A link to a path that contains the
+        // replacement character is indistinguishable from it.
+        var target = Path.Combine(root.Path, "target\uFFFD");
+        CreateDirectory(target, OwnerOnly);
+
+        var path = Path.Combine(root.Path, "traces");
+        Directory.CreateSymbolicLink(path, "target\uFFFD");
+
+        Assert.ThrowsAny<IOException>(() => new FileBlobProvider(path));
+    }
+
+    [Fact]
+    public void TryGetBlob_AmbiguousStorageOwnerFailsVerification_RejectsDirectory()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("Linux UID maps are required.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+        var canChangeTimestamps = true;
+        var storageName = Path.GetFileName(root.Path);
+        var ownershipChecks = CreateOwnershipChecks(root.Path, path =>
+            !string.Equals(Path.GetFileName(path), storageName, StringComparison.Ordinal) || canChangeTimestamps);
+
+        using var provider = CreateProvider(root.Path, ownershipChecks);
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+        Assert.True(provider.TryGetBlob(out _));
+
+        canChangeTimestamps = false;
+
+        Assert.False(provider.TryGetBlob(out _));
+        Assert.False(provider.TryCreateBlob([4, 5, 6], out _));
+        Assert.Single(Directory.EnumerateFiles(root.Path));
+        Assert.Throws<UnauthorizedAccessException>(() =>
+        {
+            using var rejected = CreateProvider(root.Path, ownershipChecks);
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Constructor_AmbiguousAncestorFailsVerification_DoesNotCreateChild(bool verifyImmediateParent)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            Assert.Skip("Linux UID maps are required.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+        var parent = Path.Combine(root.Path, "parent-" + Guid.NewGuid().ToString("N"));
+        CreateDirectory(parent, OwnerOnly);
+
+        var child = Path.Combine(parent, "storage");
+        var ancestorName = Path.GetFileName(verifyImmediateParent ? parent : root.Path);
+        var canChangeTimestamps = false;
+        var ownershipChecks = CreateOwnershipChecks(root.Path, path =>
+            !string.Equals(Path.GetFileName(path), ancestorName, StringComparison.Ordinal) || canChangeTimestamps);
+
+        Assert.Throws<UnauthorizedAccessException>(() =>
+        {
+            using var rejected = CreateProvider(child, ownershipChecks);
+        });
+        Assert.False(Directory.Exists(child));
+
+        canChangeTimestamps = true;
+
+        using var provider = CreateProvider(child, ownershipChecks);
+        Assert.True(Directory.Exists(child));
         Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
     }
 
@@ -1154,7 +1473,62 @@ public class FileBlobProviderTests
         var path = Path.Combine(root.Path, "retry", "traces");
 
         Assert.Throws<UnauthorizedAccessException>(() => new FileBlobProvider(path));
-        Assert.True(Directory.Exists(Path.Combine(shared, "traces")));
+
+        // The directory is refused before it is created, in either directory that "link/.." could refer to
+        Assert.False(Directory.Exists(Path.Combine(shared, "traces")));
+        Assert.False(Directory.Exists(Path.Combine(root.Path, "traces")));
+    }
+
+    [Theory]
+    [InlineData(UnixFileMode.GroupWrite)]
+    [InlineData(UnixFileMode.OtherWrite)]
+    public void Constructor_SymbolicLinkInDirectoryWritableByOtherUsers_DoesNotCreateDirectoriesThroughLink(UnixFileMode mode)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var target = Path.Combine(root.Path, "target");
+        CreateDirectory(target, OwnerOnly);
+
+        // Other users could have placed the link in the directory, to a directory only the current user can write to
+        var retry = Path.Combine(root.Path, "retry");
+        CreateDirectory(retry, OwnerOnly | mode);
+        Directory.CreateSymbolicLink(Path.Combine(retry, "traces"), target);
+
+        var path = Path.Combine(retry, "traces", "destination");
+
+        Assert.Throws<UnauthorizedAccessException>(() => new FileBlobProvider(path));
+        Assert.Empty(Directory.GetFileSystemEntries(target));
+    }
+
+    [Fact]
+    public void Constructor_SymbolicLinkAboveMissingDirectories_DoesNotCreateDirectoriesThroughLink()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Skip("Unix file modes do not apply on Windows.");
+            return;
+        }
+
+        using var root = new TemporaryDirectory();
+
+        var target = Path.Combine(root.Path, "target");
+        CreateDirectory(target, OwnerOnly);
+
+        // The link is in a directory that other users can write to, so every directory below it is missing
+        var shared = Path.Combine(root.Path, "shared");
+        CreateDirectory(shared, OwnerOnly | UnixFileMode.OtherWrite);
+        Directory.CreateSymbolicLink(Path.Combine(shared, "otel"), target);
+
+        var path = Path.Combine(shared, "otel", "retry", "traces", "destination");
+
+        Assert.Throws<UnauthorizedAccessException>(() => new FileBlobProvider(path));
+        Assert.Empty(Directory.GetFileSystemEntries(target));
     }
 
     [Fact]
@@ -1227,6 +1601,40 @@ public class FileBlobProviderTests
 #endif
 
 #if NET
+    private static FileBlobProvider CreateProvider(string path, PersistentStorageHelper.DirectoryOwnershipChecks ownershipChecks)
+        => new(
+            path,
+            checkPermissions: true,
+            maxSizeInBytes: 1024,
+            maintenancePeriodInMilliseconds: int.MaxValue,
+            retentionPeriodInMilliseconds: 172800000,
+            writeTimeoutInMilliseconds: 60000,
+            ownershipChecks);
+
+    private static PersistentStorageHelper.DirectoryOwnershipChecks CreateOwnershipChecks(string ownedDirectory, Func<string, bool> canChangeTimestamps)
+    {
+        using var archive = new MemoryStream();
+        using (var writer = new TarWriter(archive, TarEntryFormat.Pax, leaveOpen: true))
+        {
+            writer.WriteEntry(ownedDirectory, entryName: "directory");
+        }
+
+        archive.Position = 0;
+        using var reader = new TarReader(archive);
+        var entry = Assert.IsType<PaxTarEntry>(reader.GetNextEntry());
+        var uid = unchecked((uint)entry.Uid).ToString(CultureInfo.InvariantCulture);
+
+        // Only the reported namespace and the timestamp probe are simulated. The provider walks real, private directories.
+        return new(
+            path => path switch
+            {
+                "/proc/sys/kernel/overflowuid" => uid,
+                "/proc/self/uid_map" => $"{uid} {uid} 1",
+                _ => throw new InvalidOperationException($"Unexpected proc file '{path}'."),
+            },
+            canChangeTimestamps);
+    }
+
     [UnsupportedOSPlatform("windows")]
     private static void CreateDirectory(string path, UnixFileMode mode)
     {

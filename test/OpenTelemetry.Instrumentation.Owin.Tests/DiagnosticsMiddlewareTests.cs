@@ -337,6 +337,72 @@ public class DiagnosticsMiddlewareTests : IDisposable
     }
 
     [Fact]
+    public async Task BaggageIsNotSharedBetweenConcurrentRequests()
+    {
+        // Start-up code which uses baggage leaves a baggage holder behind in the
+        // execution context the host is started in, which every request inherits.
+        Baggage.SetBaggage("deployment.slot", "blue");
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddOwinInstrumentation()
+            .Build();
+
+        string? userSeenByInFlightRequestBefore = null;
+        string? userSeenByInFlightRequestAfter = null;
+        string? userSeenByLaterRequest = null;
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // A request that is still running while another one is handled.
+        DiagnosticsMiddleware inFlightMiddleware = new(new DelegateMiddleware(async _ =>
+        {
+            userSeenByInFlightRequestBefore = Baggage.GetBaggage("enduser.id");
+            await release.Task;
+            userSeenByInFlightRequestAfter = Baggage.GetBaggage("enduser.id");
+        }));
+
+        var inFlight = inFlightMiddleware.Invoke(CreateOwinContextWithBaggage("enduser.id=alice"));
+
+        DiagnosticsMiddleware laterMiddleware = new(new DelegateMiddleware(_ =>
+        {
+            userSeenByLaterRequest = Baggage.GetBaggage("enduser.id");
+            return Task.CompletedTask;
+        }));
+
+        await laterMiddleware.Invoke(CreateOwinContextWithBaggage("enduser.id=bob"));
+
+        release.SetResult(true);
+        await inFlight;
+
+        Assert.Equal("alice", userSeenByInFlightRequestBefore);
+        Assert.Equal("alice", userSeenByInFlightRequestAfter);
+        Assert.Equal("bob", userSeenByLaterRequest);
+
+        // The baggage of the execution context the requests were started in is left alone.
+        Assert.Equal("blue", Baggage.GetBaggage("deployment.slot"));
+        Assert.Null(Baggage.GetBaggage("enduser.id"));
+    }
+
+    [Fact]
+    public async Task BeginRequestThrowsAfterActivityStarted_InheritedBaggageIsNotCleared()
+    {
+        Baggage.SetBaggage("deployment.slot", "blue");
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddOwinInstrumentation()
+            .Build();
+
+        var owinContext = CreateOwinContextWithBaggage("enduser.id=bob");
+        owinContext.Request.Headers["Host"] = "example.com:not-a-port";
+
+        DiagnosticsMiddleware middleware = new(new DelegateMiddleware(_ => Task.CompletedTask));
+
+        await Assert.ThrowsAsync<UriFormatException>(() => middleware.Invoke(owinContext));
+
+        Assert.Equal("blue", Baggage.GetBaggage("deployment.slot"));
+        Assert.Null(Baggage.GetBaggage("enduser.id"));
+    }
+
+    [Fact]
     public async Task NoListeners_FilterNotInvoked_MetricsRecorded()
     {
         var filterInvocationCount = 0;
@@ -551,6 +617,19 @@ public class DiagnosticsMiddlewareTests : IDisposable
             .Build();
 
         Assert.NotNull(tracerProvider);
+    }
+
+    private static OwinContext CreateOwinContextWithBaggage(string baggage)
+    {
+        OwinContext owinContext = new();
+        owinContext.Request.Method = "GET";
+        owinContext.Request.Scheme = "http";
+        owinContext.Request.Protocol = "HTTP/1.1";
+        owinContext.Request.Path = new("/test");
+        owinContext.Request.QueryString = QueryString.Empty;
+        owinContext.Request.Headers["Host"] = "example.com";
+        owinContext.Request.Headers["baggage"] = baggage;
+        return owinContext;
     }
 
     private List<MetricPoint> GetMetricPoints(Metric metric)

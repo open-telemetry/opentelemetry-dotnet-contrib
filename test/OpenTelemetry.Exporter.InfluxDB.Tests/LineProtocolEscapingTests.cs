@@ -159,6 +159,69 @@ public class LineProtocolEscapingTests
         Assert.All(exports, write => Assert.Equal(HttpStatusCode.NoContent, write.Status));
     }
 
+    [Theory]
+    [InlineData(MetricsSchema.TelegrafPrometheusV1, 'A', 70000)]
+    [InlineData(MetricsSchema.TelegrafPrometheusV2, 'A', 70000)]
+    [InlineData(MetricsSchema.TelegrafPrometheusV1, ',', 35000)] // Escaped as two bytes.
+    [InlineData(MetricsSchema.TelegrafPrometheusV2, '\u20AC', 25000)] // Encoded as three bytes.
+    public void DataPointWithOverlongLineDoesNotFailLaterExports(MetricsSchema schema, char character, int count)
+    {
+        using var listener = new InMemoryEventListener(InfluxDBEventSource.Log, EventLevel.Warning);
+        using var writes = new BlockingCollection<(string Body, HttpStatusCode Status)>();
+        using var server = TestHttpServer.RunServer(
+            context =>
+            {
+                using var reader = new StreamReader(context.Request.InputStream, Encoding.UTF8);
+                var body = reader.ReadToEnd();
+                var valid = body.Split(['\n'], StringSplitOptions.RemoveEmptyEntries).All(HasValidInfluxDBLineLength);
+                var status = valid ? HttpStatusCode.NoContent : HttpStatusCode.BadRequest;
+                writes.Add((body, status));
+                context.Response.StatusCode = (int)status;
+                context.Response.Close();
+            },
+            out var endpoint);
+
+        using var meter = new Meter(new MeterOptions("line-protocol-" + Guid.NewGuid().ToString("N")));
+        using var provider = Sdk.CreateMeterProviderBuilder()
+            .AddMeter(meter.Name)
+            .AddInfluxDBMetricsExporter(options =>
+            {
+                options.Endpoint = endpoint;
+                options.Bucket = "b";
+                options.Org = "o";
+                options.Token = "t";
+                options.MetricsSchema = schema;
+                options.MetricExportIntervalMilliseconds = int.MaxValue;
+            })
+            .Build();
+
+        var longValue = new string('B', 60000);
+        var counter = meter.CreateCounter<long>("orders");
+        counter.Add(1, new KeyValuePair<string, object?>("channel", longValue));
+        provider.ForceFlush();
+        Assert.True(writes.TryTake(out var control, TimeSpan.FromSeconds(10)));
+        Assert.Equal(HttpStatusCode.NoContent, control.Status);
+        Assert.Contains($"channel={longValue}", control.Body, StringComparison.Ordinal);
+
+        counter.Add(1, new KeyValuePair<string, object?>("channel", new string(character, count)));
+        for (var i = 1; i <= 3; i++)
+        {
+            counter.Add(1, new KeyValuePair<string, object?>("channel", "web"));
+            provider.ForceFlush();
+            Assert.True(writes.TryTake(out var write, TimeSpan.FromSeconds(10)));
+            Assert.Equal(HttpStatusCode.NoContent, write.Status);
+            Assert.Contains($"channel={longValue}", write.Body, StringComparison.Ordinal);
+            Assert.Contains(
+                schema == MetricsSchema.TelegrafPrometheusV1 ? $"counter={i}i" : $"orders={i}i",
+                SelectLineContaining(write.Body, "channel=web"),
+                StringComparison.Ordinal);
+        }
+
+        var dropped = listener.Events.Where(e => e.EventName == nameof(InfluxDBEventSource.DataPointTooLong)).ToList();
+        Assert.Equal(3, dropped.Count);
+        Assert.All(dropped, e => Assert.Equal("orders", e.Payload?[0]));
+    }
+
     [Fact]
     public void DataPointWithoutRepresentableValuesIsReported()
     {
@@ -192,6 +255,12 @@ public class LineProtocolEscapingTests
             && SplitInfluxDBDelimiters(sections[0], ',').Skip(1)
                 .All(tag => SplitInfluxDBDelimiters(tag, '=').Count == 2);
     }
+
+    // InfluxDB 1.x/2.x fail to parse a record whose series key, or the series key
+    // combined with a field key, is longer than models.MaxKeyLength (65,535 bytes).
+    // https://github.com/influxdata/influxdb/blob/v2.7.12/models/points.go
+    private static bool HasValidInfluxDBLineLength(string line)
+        => Encoding.UTF8.GetByteCount(line) <= 65535;
 
     private static List<string> SplitInfluxDBDelimiters(string value, char separator)
     {

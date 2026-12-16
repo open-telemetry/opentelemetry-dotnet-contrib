@@ -355,9 +355,7 @@ public class MessagePackSerializerTests
         var buffer = new byte[64 * 1024];
         _ = MessagePackSerializer.Serialize(buffer, 0, objectArrayWithString);
 
-        var objectArrayWithStringDeserialized = MessagePack.MessagePackSerializer.Deserialize<object[]>(
-            buffer,
-            cancellationToken: TestContext.Current.CancellationToken);
+        var objectArrayWithStringDeserialized = MessagePack.MessagePackSerializer.Deserialize<object[]>(buffer);
 
         Assert.Equal(objectArrayWithString.Length, objectArrayWithStringDeserialized.Length);
         Assert.Equal(objectArrayWithString[0], objectArrayWithStringDeserialized[0]);
@@ -383,9 +381,7 @@ public class MessagePackSerializerTests
         var buffer = new byte[64 * 1024];
         _ = MessagePackSerializer.Serialize(buffer, 0, dictionaryWithStrings);
 
-        var dictionaryWithStringsDeserialized = MessagePack.MessagePackSerializer.Deserialize<Dictionary<string, object>>(
-            buffer,
-            cancellationToken: TestContext.Current.CancellationToken);
+        var dictionaryWithStringsDeserialized = MessagePack.MessagePackSerializer.Deserialize<Dictionary<string, object>>(buffer);
 
         Assert.Equal(dictionaryWithStrings.Count, dictionaryWithStringsDeserialized.Count);
         Assert.Equal(dictionaryWithStrings["foo"], Convert.ToInt32(dictionaryWithStringsDeserialized["foo"], CultureInfo.InvariantCulture));

@@ -1,12 +1,23 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Text;
 using InfluxDB.Client.Writes;
 
 namespace OpenTelemetry.Exporter.InfluxDB;
 
 internal static class PointDataExtensions
 {
+    /// <summary>
+    /// The maximum length, in UTF-8 bytes, of a line protocol record that is written.
+    /// <para/>
+    /// InfluxDB cannot parse a record whose series key (the escaped measurement and
+    /// tag set), on its own or combined with a field key, is longer than 65,535 bytes,
+    /// and InfluxDB 2.x then rejects the whole write request. A record that is no
+    /// longer than this as a whole cannot exceed it in its keys.
+    /// </summary>
+    private const int MaxLineLength = 65535;
+
     public static PointData Tags(this PointData pointData, ReadOnlyTagCollection tags)
     {
         foreach (var tag in tags)
@@ -39,6 +50,10 @@ internal static class PointDataExtensions
         if (line.Length == 0)
         {
             InfluxDBEventSource.Log.DataPointDropped(metricName);
+        }
+        else if (IsTooLong(line))
+        {
+            InfluxDBEventSource.Log.DataPointTooLong(metricName, MaxLineLength);
         }
         else
         {
@@ -76,6 +91,13 @@ internal static class PointDataExtensions
 #endif
 
         return value[value.Length - 1] == '\\' ? escaped + " " : escaped;
+    }
+
+    private static bool IsTooLong(string line)
+    {
+        // A UTF-16 code unit is encoded as at most three UTF-8 bytes, so the
+        // byte count only needs to be computed for lines that could exceed the limit.
+        return line.Length > MaxLineLength / 3 && Encoding.UTF8.GetByteCount(line) > MaxLineLength;
     }
 
     private static PointData EscapedTag(this PointData pointData, string key, string? value)

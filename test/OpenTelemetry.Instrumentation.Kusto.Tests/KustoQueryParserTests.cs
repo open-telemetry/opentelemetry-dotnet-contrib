@@ -12,7 +12,8 @@ public class KustoQueryParserTests
     {
         // Null / empty / invalid
         // NOTE: There's no objectively correct summary here. Queries with syntax errors omit the summary
-        // (null) so we never emit unclassified tokens; sanitization still runs on the raw text.
+        // (null) so we never emit unclassified tokens, and omit the query text (null) as well, because the
+        // literal values in a query that did not parse cannot be reliably told apart from the rest of the query.
         {
             string.Empty,
             string.Empty,
@@ -26,28 +27,62 @@ public class KustoQueryParserTests
         {
             "this is not a valid query @#$%",
             null,
-            "this is not a valid query @#$%"
+            null
         },
         {
             "StormEvents |",
             null,
-            "StormEvents |"
+            null
         },
 
-        // Malformed query: literal values can land in skipped tokens. They must still be redacted, while the
-        // recognized structure around them is preserved.
+        // Malformed query: literal values can land in skipped tokens, where they cannot be told apart from
+        // the barewords around them.
         {
             "print x = {\"k\":\"SECRET\", \"n\":12345}",
             null,
-            "print x = {?:?, ?:?}"
+            null
         },
-
-        // Malformed query with unquoted values: barewords parse as identifiers (not literals) inside the skipped
-        // region, but are indistinguishable from values there, so they must be redacted too.
         {
             "print x = {k:SECRET, n:12345}",
             null,
-            "print x = {?:?, ?:?}"
+            null
+        },
+
+        // Malformed query: a string literal ends at a line break, so a value containing a raw line break leaves
+        // the rest of that line, including the content of the literals that follow, to be parsed as query syntax
+        // (as a name, a comment or a statement) instead of being redacted.
+        {
+            "Orders | where Note has 'gift\nwrap' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
+        },
+        {
+            "Orders | where Note has \"gift\r\nwrap\" and PartnerKey == \"SECRET\" | take 20",
+            null,
+            null
+        },
+        {
+            "Orders | where Note has 'gift\n// wrap' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
+        },
+        {
+            ".set-or-append Matches <| Orders | where Note has 'gift\nwrap' and PartnerKey == 'SECRET'",
+            null,
+            null
+        },
+        {
+            ".list blobs (h'https://account.blob.core.windows.net/container\n//;SECRET') MaxFiles=10",
+            null,
+            null
+        },
+
+        // The rest of the line can also parse as a query_parameters declaration, which must not cause the
+        // query to be treated as parameterized and returned as it is.
+        {
+            "Orders | where Note has 'gift\ndeclare query_parameters(p:long)' and PartnerKey == 'SECRET' | take 20",
+            null,
+            null
         },
 
         // Simple table reference
@@ -144,6 +179,77 @@ public class KustoQueryParserTests
             ".ingest inline into table T <| 1,2,SECRETDATA",
             ".ingest",
             ".ingest inline into table T <| ?"
+        },
+
+        // The lexer ends the raw data at a comment marker, but everything after the "<|" is still data.
+        {
+            ".ingest inline into table T <| 1,https://host/p,SECRETDATA",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <| 1,2 // sample data\r\n  ",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <|//SECRETDATA",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <|\n//SECRETDATA\n1,2",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T <| 1,2//SECRETDATA\n3,4//MORE",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T [1,https://host/p,SECRETDATA\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T [//SECRETDATA\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T [\n//SECRETDATA\n1,2\n]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+
+        // Empty data is replaced too, so that the output does not depend on whether there is any data.
+        {
+            ".ingest inline into table T <|",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T []",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+        {
+            ".ingest inline into table T <| ",
+            ".ingest",
+            ".ingest inline into table T <| ?"
+        },
+        {
+            ".ingest inline into table T [ ]",
+            ".ingest",
+            ".ingest inline into table T [?]"
+        },
+
+        // A control command that takes a query after the "<|" keeps the structure of the query.
+        {
+            ".set-or-append T <| Orders | where State == 'SECRET'",
+            ".set-or-append",
+            ".set-or-append T <| Orders | where State == ?"
         },
 
         // A literal token held directly by a command node (not wrapped in a literal expression) must be
@@ -657,6 +763,35 @@ public class KustoQueryParserTests
     }
 
     [Theory]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <| 1,2\n.create-merge table U(id:long)",
+        ".execute database script <| .ingest inline into table T <| ?\n.create-merge table U(id:long)")]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <| 1,2 // sample data\r\n  .ingest inline into table U <| 3,4",
+        ".execute database script <| .ingest inline into table T <| ?\r\n  .ingest inline into table U <| ?")]
+    [InlineData(
+        ".execute database script <| .ingest inline into table T <|",
+        ".execute database script <| .ingest inline into table T <| ?")]
+    public void Process_InlineDataInScript_PreservesFollowingCommands(string script, string expectedSanitized)
+    {
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, script);
+
+        Assert.Equal(expectedSanitized, info.Sanitized);
+    }
+
+    [Fact]
+    public void Process_EmptyInlineDataInScriptFollowedByCommand_IsNotRecorded()
+    {
+        // The "<|" of the empty data is followed directly by the next command, which is the same text as a
+        // command nested in the text of another, and only one of those is parsed, so there is no query text.
+        var script = ".execute database script <| .ingest inline into table T <|\n.create-merge table U(id:long)";
+
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, script);
+
+        Assert.Null(info.Sanitized);
+    }
+
+    [Theory]
     [MemberData(nameof(QuerySummaryTestCases))]
     public void GenerateQuerySummary_ReturnsExpectedSummary(string query, string? expectedSummary, string? expectedSanitizedQuery)
     {
@@ -680,7 +815,7 @@ public class KustoQueryParserTests
         // Warm up so that one-off initialization (JIT, caches) is not counted.
         _ = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, prefix + string.Concat(Enumerable.Repeat(repeated, 200)));
 
-        // Sanitization only walks the syntax tree once the query is parsed, so it is the baseline for
+        // Sanitization does nothing more than parse a query with syntax errors, so it is the baseline for
         // how long processing the query takes on this machine and runtime, which parsing dominates.
         var stopwatch = Stopwatch.StartNew();
         _ = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
@@ -715,5 +850,109 @@ public class KustoQueryParserTests
 
         // Without the fix this takes at least tens of seconds, with it the cost is dominated by parsing (~1 second).
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"Summarizing took {stopwatch.Elapsed}.");
+    }
+
+    [Theory]
+    [InlineData("Logs | where Message has 'x'\n;", "let g=(){")]
+    [InlineData("print ", "datatable(a:(a:")]
+    [InlineData("print ", "toscalar T | sort title=")]
+    [InlineData("print ", "typeof(")]
+    [InlineData("T | ", "union (")]
+    [InlineData("T | ", "fork (")]
+    [InlineData("T | ", "fork a=")]
+    [InlineData("T | ", "facet by a with ")]
+    [InlineData("T | ", "partition by a (")]
+    [InlineData("T | ", "mv-apply a on (")]
+    [InlineData("T | ", "make-graph a --> b with (")]
+    [InlineData("T | ", "graph-match (a) where ")]
+    [InlineData("T | ", "macro-expand ")]
+    [InlineData("", "(T | where a in 1) | union ")]
+    [InlineData("T | where ", "((((((((((((((((((((((((((((((((")]
+    [InlineData(".show tables; T | ", "macro-expand ")]
+    [InlineData(".show tables; T | ", "facet by a with ")]
+    [InlineData(".set T <| T | ", "macro-expand ")]
+    public void Process_TextNestedTooDeeplyToParse_IsNotParsed(string prefix, string repeated)
+    {
+        var query = prefix + string.Concat(Enumerable.Repeat(repeated, 30_000));
+
+        // The parser would overflow the stack, which ends the process, so this is on a thread with a small stack
+        // (the parser needs well over a megabyte for these).
+        var info = RunWithSmallStack(() => KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query));
+
+        Assert.Null(info.Summarized);
+        Assert.Null(info.Sanitized);
+    }
+
+    [Theory]
+    [InlineData(".show tables | where x in (", "1 in (", 16, true)]
+    [InlineData(".execute database script <| ", ".execute database script <| ", 14, false)]
+    [InlineData(".set T <| ", ".set T <| ", 400, false)]
+    public void Process_CommandNestedTooDeeplyToParse_IsNotParsed(string prefix, string repeated, int count, bool closeBrackets)
+    {
+        // Without a limit the time to parse these doubles with each level, taking from seconds to minutes.
+        var query = prefix + string.Concat(Enumerable.Repeat(repeated, count)) + "1" + new string(')', closeBrackets ? count : 0);
+
+        var stopwatch = Stopwatch.StartNew();
+        var info = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query);
+        stopwatch.Stop();
+
+        Assert.Null(info.Summarized);
+        Assert.Null(info.Sanitized);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1), $"Processing took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public void Process_QueryNestedWithinLimits_IsProcessed()
+    {
+        var query = "T | where a in (" + string.Concat(Enumerable.Repeat("(", 30)) + "1" + new string(')', 30) + ") | union (U | where b == 'secret')";
+
+        var info = RunWithSmallStack(() => KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query));
+
+        Assert.Equal("T | where | union U | where", info.Summarized);
+        Assert.NotNull(info.Sanitized);
+        Assert.DoesNotContain("secret", info.Sanitized, StringComparison.Ordinal);
+        Assert.EndsWith(") | union (U | where b == ?)", info.Sanitized, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Process_BracketsInLiteralsAndComments_AreNotCounted()
+    {
+        var brackets = new string('(', 500);
+        var query = $"T // {brackets}\n| where a == '{brackets}' and b == \"{brackets}\"";
+
+        var info = KustoProcessor.Process(shouldSummarize: true, shouldSanitize: true, query);
+
+        Assert.Equal("T | where", info.Summarized);
+        Assert.Equal($"T // {brackets}\n| where a == ? and b == ?", info.Sanitized);
+    }
+
+    private static T RunWithSmallStack<T>(Func<T> func)
+    {
+        T? result = default;
+        Exception? exception = null;
+
+        var thread = new Thread(
+            () =>
+            {
+                try
+                {
+                    result = func();
+                }
+                catch (Exception ex)
+                {
+                    exception = ex;
+                }
+            },
+            maxStackSize: 1024 * 1024);
+
+        thread.Start();
+        thread.Join();
+
+        if (exception != null)
+        {
+            throw new InvalidOperationException("The function threw an exception.", exception);
+        }
+
+        return result!;
     }
 }

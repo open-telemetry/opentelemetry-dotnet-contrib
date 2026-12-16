@@ -20,11 +20,49 @@ future.
 Adds a log processor which will convert log messages into events and attach them
 to the currently running `Activity`.
 
+The processor adds up to 128 log and exception events combined to each
+`Activity`. Any further log messages still go through the rest of the logging
+pipeline. Events from other sources do not use this budget. The OTLP exporter
+applies `OTEL_SPAN_EVENT_COUNT_LIMIT` separately at export. If the application
+loads multiple copies of `OpenTelemetry.Extensions`, each copy has its own cap.
+
+Log messages written after the `Activity` has stopped, for example from a
+long-lived flow that captured the activity while it was running, are not
+attached to it. The processor also checks for a stop after conversion. If a
+stop overlaps the event append, a log already being processed may still add
+an event.
+
 ### AddBaggageProcessor
 
 Adds a log processor which will copy baggage entries to log records.
-The method takes an optional predicate to filter the copied baggage entries
-based on the entry key. If no predicate is provided, all entries are copied.
+The optional predicate selects which baggage keys are eligible for copying.
+Without a predicate, all keys are eligible.
+
+Baggage can be set by callers, so baggage entries are added after the log
+record's own attributes, and entries whose keys are already present on the log
+record, as an attribute or as a value of one of its scopes (when
+`IncludeScopes` is enabled), are not added.
+
+The processor reserves space using OTLP's attribute rules. This budget applies
+to all exporters and accounts for the record attributes, structured scope
+values, exception attributes, and the numeric event ID when
+`OTEL_DOTNET_EXPERIMENTAL_OTLP_EMIT_EVENT_LOG_ATTRIBUTES` is enabled. Scalar
+scopes and scope message templates do not take a slot. If a structured scope
+can only be read as an enumerable, or cannot be read, the processor passes
+the log record on without baggage. When baggage exceeds the remaining budget,
+the first eligible entries in enumeration order are kept. Use a predicate to
+select the keys you want to retain.
+
+The processor reads `OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT`, then
+`OTEL_ATTRIBUTE_COUNT_LIMIT`, from the logger provider's configuration. The
+default is 128. Register OTLP with `AddOtlpExporter` to share that
+configuration. If you construct an OTLP exporter yourself, make sure the
+attribute limit and numeric event ID setting it reads from the environment
+match the provider's configuration.
+
+Processors run in the order they are added, so add this processor after any
+processors which add attributes to the log record and before any exporting
+processor.
 
 Example of AddBaggageProcessor usage with a predicate:
 
@@ -38,9 +76,7 @@ using var loggerFactory = LoggerFactory.Create(builder => builder
 })
 ```
 
-Warning: The baggage key predicate is executed for every baggage entry for each
-log record.
-Do not use slow or intensive operations.
+The predicate runs synchronously during logging. Keep it inexpensive.
 
 ## Traces
 

@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.ServiceModel;
 using System.ServiceModel.Channels;
 using OpenTelemetry.Context.Propagation;
-using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
@@ -16,7 +15,14 @@ internal static class ClientChannelInstrumentation
     {
         if (!ShouldInstrumentRequest(request, out var options))
         {
-            return new() { SuppressionScope = SuppressDownstreamInstrumentation(options) };
+            var filteredState = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true);
+            if (filteredState.SuppressDownstreamInstrumentation)
+            {
+                filteredState.WasSuppressedAtStart = Sdk.SuppressInstrumentation;
+                filteredState.EnterContext();
+            }
+
+            return filteredState;
         }
 
         var action = request.Headers.Action ?? string.Empty;
@@ -25,6 +31,7 @@ internal static class ClientChannelInstrumentation
 
         // Add RPC and network tags at span creation time so that they are available for sampling decisions.
         // See https://github.com/open-telemetry/semantic-conventions/blob/v1.42.0/docs/rpc/rpc-spans.md.
+        var wasSuppressedAtStart = Sdk.SuppressInstrumentation;
         var activitySource = WcfInstrumentationActivitySource.Get(options);
         var activity = activitySource.StartActivity(
             WcfInstrumentationActivitySource.OutgoingRequestActivityName,
@@ -32,10 +39,26 @@ internal static class ClientChannelInstrumentation
             parentContext: default,
             tags: CreateActivityTags(options, actionMetadata, remoteAddressUri));
 
-        var suppressionScope = SuppressDownstreamInstrumentation(options);
-
-        if (activity != null)
+        var state = new RequestTelemetryState(options?.SuppressDownstreamInstrumentation == true)
         {
+            Activity = activity,
+            IsOneWay = actionMetadata.IsOneWay,
+            WasSuppressedAtStart = wasSuppressedAtStart,
+        };
+
+        if (activity != null || state.SuppressDownstreamInstrumentation)
+        {
+            state.EnterContext();
+        }
+
+        if (activity == null)
+        {
+            return state;
+        }
+
+        try
+        {
+            using var suppression = state.BeginDownstreamSuppression();
             if (!string.IsNullOrEmpty(action))
             {
                 activity.DisplayName = action;
@@ -75,31 +98,70 @@ internal static class ClientChannelInstrumentation
                 }
             }
         }
-
-        return new RequestTelemetryState
+        catch (Exception ex)
         {
-            SuppressionScope = suppressionScope,
-            Activity = activity,
-            IsOneWay = actionMetadata.IsOneWay,
-        };
+            // The channel cannot finish a request whose telemetry setup never returned.
+            state.RequestBaggage = Baggage.Current;
+            AfterRequestCompleted(null, state, ex);
+            throw;
+        }
+
+        // Capture the immutable value before transport can complete the request in another context.
+        state.RequestBaggage = Baggage.Current;
+        return state;
     }
 
-    public static void AfterRequestCompleted(Message? reply, RequestTelemetryState? state, Exception? exception = null)
+    public static void AfterRequestCompleted(Message? reply, RequestTelemetryState state, Exception? exception = null)
     {
-        Guard.ThrowIfNull(state);
-
-        // Request completion can be attempted more than once, e.g. when a duplex send fails but a
-        // late reply for the same request is received, or when the request times out.
+        // A duplex request can complete through more than one path, such as a timeout and a late reply.
         if (!state.TryMarkCompleted())
         {
+            state.RestoreOwningContextIfCompleted();
             return;
         }
 
-        state.SuppressionScope?.Dispose();
+        var requestBaggage = state.RequestBaggage;
+        state.RequestBaggage = default;
+
+        var canCompleteInCurrentContext = state.CanCompleteInCurrentContext;
+        var completedInRequestContext = state.IsCurrentRequestContext || AsyncResultWithTelemetryState.IsInApplicationCallback(state);
+        state.LeaveContext();
 
         if (state.Activity is not Activity activity)
         {
             return;
+        }
+
+        // Activity can flow even when baggage is thread-local. Scope the request baggage
+        // while retaining inline activity completion for its owning context.
+        ClientChannelExecutionContext.RunWithBaggageRestoration(
+            () =>
+            {
+                Baggage.Current = requestBaggage;
+                CompleteRequest(reply, state, activity, exception, completedInRequestContext);
+            },
+            isolateExecutionContext: !canCompleteInCurrentContext);
+    }
+
+    private static void CompleteRequest(
+        Message? reply,
+        RequestTelemetryState state,
+        Activity activity,
+        Exception? exception,
+        bool completedInRequestContext)
+    {
+        if (activity.IsStopped)
+        {
+            state.RestoreActivityAfterCompletion(restoreStoppedParent: true);
+            return;
+        }
+
+        // An enrichment callback or another execution context may have changed Activity.Current.
+        // Stop the request as current so its completion is delivered to listeners. Foreign callers
+        // are already isolated above, and their ambient activity is restored after this call.
+        if (!ReferenceEquals(Activity.Current, activity))
+        {
+            Activity.Current = activity;
         }
 
         if (activity.IsAllDataRequested)
@@ -133,7 +195,14 @@ internal static class ClientChannelInstrumentation
 
             if (reply != null)
             {
-                activity.SetTag(WcfInstrumentationConstants.AttributeSoapReplyAction, reply.Headers.Action);
+                try
+                {
+                    activity.SetTag(WcfInstrumentationConstants.AttributeSoapReplyAction, reply.Headers.Action);
+                }
+                catch (MessageHeaderException)
+                {
+                    // This tag is optional. Leave reply validation to WCF.
+                }
 
                 if (options?.Enrich is { } enrich)
                 {
@@ -149,7 +218,17 @@ internal static class ClientChannelInstrumentation
             }
         }
 
-        activity.Stop();
+        // A transport callback can inherit downstream suppression. Stop this span with the
+        // request's original suppression setting and restore the dispatcher's state afterward.
+        var restoreRequestSuppression = completedInRequestContext
+            && state.SuppressDownstreamInstrumentation
+            && Sdk.SuppressInstrumentation != state.WasSuppressedAtStart;
+        using (restoreRequestSuppression ? SuppressInstrumentationScope.Begin(state.WasSuppressedAtStart) : null)
+        {
+            activity.Stop();
+        }
+
+        state.RestoreActivityAfterCompletion(restoreStoppedParent: true);
 
         static bool IsErrorResponse(Exception? exception, Message? reply, bool isOneWay)
         {
@@ -173,24 +252,8 @@ internal static class ClientChannelInstrumentation
         ActionMetadata actionMetadata,
         Uri? remoteAddressUri)
     {
-        var tags = new List<KeyValuePair<string, object?>>();
-
-        if (options?.EmitOldRpcAttributes is true)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcSystem, WcfInstrumentationConstants.WcfSystemValue));
-            tags.Add(new(SemanticConventions.AttributeRpcService, actionMetadata.ContractName));
-
-            if (options.EmitNewRpcAttributes is not true)
-            {
-                tags.Add(new(SemanticConventions.AttributeRpcMethod, actionMetadata.OperationName));
-            }
-        }
-
-        if (options?.EmitNewRpcAttributes is true)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcMethod, WcfInstrumentationConstants.GetRpcMethod(actionMetadata.ContractName, actionMetadata.OperationName)));
-            tags.Add(new(SemanticConventions.AttributeRpcSystemName, WcfInstrumentationConstants.WcfSystemValue));
-        }
+        var tags = new List<KeyValuePair<string, object?>>(WcfRpcTagHelper.DefaultTagCapacity);
+        WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
 
         if (remoteAddressUri != null)
         {
@@ -227,11 +290,6 @@ internal static class ClientChannelInstrumentation
 
         return tags;
     }
-
-    private static IDisposable? SuppressDownstreamInstrumentation(WcfInstrumentationOptions? options) =>
-        options?.SuppressDownstreamInstrumentation == true
-            ? SuppressInstrumentationScope.Begin()
-            : null;
 
     private static ActionMetadata GetActionMetadata(Message request, string action)
     {

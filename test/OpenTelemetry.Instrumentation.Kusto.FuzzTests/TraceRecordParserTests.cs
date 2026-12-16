@@ -82,10 +82,27 @@ public static class TraceRecordParserTests
             database = "NetDefaultDB";
         }
 
-        var message = $"$$HTTPREQUEST[RestClient2]: DatabaseName={database}, text=StormEvents | take 10";
+        var message = $"$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=https://cluster.kusto.windows.net/, DatabaseName={database}, text=StormEvents | take 10";
 
         var parsed = TraceRecordParser.ParseRequestStart(message.AsSpan(), []);
 
         Assert.Equal(database, parsed.Database.ToString());
+    }
+
+    [Property(MaxTest = MaxTest)]
+    public static void ParseRequestStart_Database_Is_Not_Taken_From_Uri_Or_Client_Request_Id(NonEmptyString input, bool inUri, bool delimited)
+    {
+        // The URI and the client request id are written unescaped around the database name and may be supplied by
+        // callers of the application; whatever they contain (including ", DatabaseName="), the database is either
+        // the field of the request or nothing.
+        var lookalike = $"{input.Get}{(delimited ? ", " : string.Empty)}DatabaseName={input.Get}";
+        var mappingName = inUri ? lookalike : "StormEventsCsv";
+        var clientRequestId = inUri ? "KD2RunQuery;1" : lookalike;
+        var message = $"$$HTTPREQUEST[RestClient2]: Verb=POST, Uri=https://cluster.kusto.windows.net/v1/rest/ingest/NetDefaultDB/StormEvents?streamFormat=csv&mappingName={mappingName}, DatabaseName=NetDefaultDB, App=testhost, User=user, ClientVersion=Kusto.Dotnet.Client:{{14.2.4}}, ClientRequestId={clientRequestId}";
+
+        var parsed = TraceRecordParser.ParseRequestStart(message.AsSpan(), clientRequestId.AsSpan());
+
+        var database = parsed.Database.ToString();
+        Assert.True(database.Length == 0 || database == "NetDefaultDB");
     }
 }

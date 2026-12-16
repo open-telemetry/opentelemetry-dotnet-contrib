@@ -11,15 +11,9 @@ internal static class GrpcTagHelper
 {
     public const string RpcSystemGrpc = "grpc";
 
-    // The value used for rpc.method when the gRPC method is not recognized, in which case
-    // the original value is preserved in rpc.method_original.
+    // The value used for rpc.method when the gRPC method is not available or not recognized.
     // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md
     public const string RpcMethodOther = "_OTHER";
-
-    // The value used by the gRPC libraries for grpc.method when the method is not recognized.
-    // It maps to the "_OTHER" value used for rpc.method.
-    // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/non-normative/compatibility/grpc.md#attribute-mapping
-    public const string GrpcMethodOther = "other";
 
     // The Grpc.Net.Client library adds its own tags to the activity.
     // These tags are used to source the tags added by the OpenTelemetry instrumentation.
@@ -44,41 +38,61 @@ internal static class GrpcTagHelper
             return;
         }
 
-        SetTrimmedGrpcMethodAndDisplayName(activity, TrimGrpcMethod(grpcMethod));
+        SetGrpcMethodAndDisplayName(activity, RemoveLeadingSlash(grpcMethod));
     }
 
     /// <summary>
-    /// Trims the leading and trailing <c>/</c> characters from a gRPC method name (for example
-    /// <c>/greet.Greeter/SayHello</c> becomes <c>greet.Greeter/SayHello</c>).
+    /// Removes the leading <c>/</c> character from a gRPC method name (for example
+    /// <c>/greet.Greeter/SayHello</c> becomes <c>greet.Greeter/SayHello</c>, and
+    /// <c>//greet.Greeter/SayHello</c> becomes <c>/greet.Greeter/SayHello</c>).
     /// </summary>
     /// <param name="grpcMethod">The gRPC method name.</param>
-    /// <returns>The trimmed gRPC method name.</returns>
-    public static string TrimGrpcMethod(string grpcMethod)
-        => grpcMethod.Trim('/');
+    /// <returns>The gRPC method name without its leading <c>/</c> character.</returns>
+    public static string RemoveLeadingSlash(string grpcMethod)
+        => grpcMethod.Length > 0 && grpcMethod[0] == '/' ? grpcMethod.Substring(1) : grpcMethod;
+
+    public static string? GetRecognizedGrpcMethod(string grpcMethod)
+    {
+#if NET || NETSTANDARD2_1_OR_GREATER
+        var separator = grpcMethod.IndexOf('/', StringComparison.Ordinal);
+#else
+        var separator = grpcMethod.IndexOf('/');
+#endif
+
+#if NET11_0_OR_GREATER
+        var lastSeparator = grpcMethod.LastIndexOf('/', StringComparison.Ordinal);
+#else
+        var lastSeparator = grpcMethod.LastIndexOf('/');
+#endif
+
+        return separator > 0 && separator < grpcMethod.Length - 1 && separator == lastSeparator
+            ? grpcMethod
+            : null;
+    }
 
     /// <summary>
     /// Sets the <c>rpc.method</c> (and, if applicable, <c>rpc.method_original</c>) tags and the
     /// display name of the activity, and removes the <c>grpc.method</c> tag.
     /// </summary>
     /// <param name="activity">The activity to update.</param>
-    /// <param name="trimmedMethod">The gRPC method name as returned by <see cref="TrimGrpcMethod"/>.</param>
-    public static void SetTrimmedGrpcMethodAndDisplayName(Activity activity, string trimmedMethod)
+    /// <param name="grpcMethod">The gRPC method name as returned by <see cref="RemoveLeadingSlash"/>.</param>
+    public static void SetGrpcMethodAndDisplayName(Activity activity, string grpcMethod)
     {
-        if (string.Equals(trimmedMethod, GrpcMethodOther, StringComparison.Ordinal))
+        var rpcMethod = GetRecognizedGrpcMethod(grpcMethod);
+
+        if (rpcMethod == null)
         {
-            // The gRPC libraries use "other" when the method is not recognized. This maps to
-            // rpc.method "_OTHER" with the original value preserved in rpc.method_original, and the
-            // span is named after the RPC system as rpc.method is not a usable span name.
-            // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/non-normative/compatibility/grpc.md#attribute-mapping
+            // A method that is not in the "service/method" form cannot be recognized, and the RPC
+            // semantic conventions indicate the span name should be the RPC system in that case.
             activity.DisplayName = RpcSystemGrpc;
             activity.SetTag(SemanticConventions.AttributeRpcMethod, RpcMethodOther);
-            activity.SetTag(SemanticConventions.AttributeRpcMethodOriginal, trimmedMethod);
+            activity.SetTag(SemanticConventions.AttributeRpcMethodOriginal, grpcMethod.Length > 0 ? grpcMethod : null);
         }
         else
         {
             // The RPC semantic conventions indicate the span name should be rpc.method when it is available.
-            activity.DisplayName = trimmedMethod;
-            activity.SetTag(SemanticConventions.AttributeRpcMethod, trimmedMethod);
+            activity.DisplayName = rpcMethod;
+            activity.SetTag(SemanticConventions.AttributeRpcMethod, rpcMethod);
         }
 
         // Remove the grpc.method tag added by the gRPC .NET library, if present.

@@ -20,7 +20,7 @@ jobs:
     steps:
 
       - name: Generate GitHub App token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@v3.4.0
         id: otelbot-token
         with:
           client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -29,7 +29,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           filter: 'tree:0'
           persist-credentials: true # zizmor: ignore[artipacked] Needed to push commits
@@ -87,7 +87,7 @@ jobs:
 
       - name: Create pull request
         if: steps.update-sql-tests.outputs.updated == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         env:
           BASE_BRANCH_NAME: ${{ github.event.repository.default_branch }}
           HEAD_BRANCH_NAME: ${{ steps.update-sql-tests.outputs.origin-branch-name }}

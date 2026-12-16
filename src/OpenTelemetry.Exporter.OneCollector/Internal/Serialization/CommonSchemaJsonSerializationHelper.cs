@@ -77,8 +77,13 @@ internal static class CommonSchemaJsonSerializationHelper
                 writer.WriteNumberValue(v);
                 return;
 
+            case float f when float.IsNaN(f) || float.IsInfinity(f):
+            case double d when double.IsNaN(d) || double.IsInfinity(d):
+                writer.WriteNullValue();
+                return;
+
             case float v:
-                if (!float.IsNaN(v) && !float.IsInfinity(v) && v % 1f == 0f && v > -1e9f && v < 1e9f)
+                if (v % 1f == 0f && v > -1e9f && v < 1e9f)
                 {
                     // Append ".0" for whole numbers so the backend treats the column as float
                     // rather than integer. G9 is used for full float precision without scientific notation.
@@ -92,7 +97,7 @@ internal static class CommonSchemaJsonSerializationHelper
                 return;
 
             case double v:
-                if (!double.IsNaN(v) && !double.IsInfinity(v) && v % 1.0 == 0.0 && v > -1e17 && v < 1e17)
+                if (v % 1.0 == 0.0 && v > -1e17 && v < 1e17)
                 {
                     // Append ".0" for whole numbers so the backend treats the column as double
                     // rather than integer. G17 is used for full double precision without scientific notation.

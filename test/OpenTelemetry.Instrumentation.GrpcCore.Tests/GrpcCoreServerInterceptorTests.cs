@@ -6,6 +6,8 @@ using Grpc.Core;
 using Grpc.Core.Interceptors;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Tests;
+using OpenTelemetry.Trace;
+using StatusCode = Grpc.Core.StatusCode;
 
 namespace OpenTelemetry.Instrumentation.GrpcCore.Tests;
 
@@ -189,6 +191,34 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates the name of the activity that a call starts for its method.
+    /// </summary>
+    /// <param name="method">The method name.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData(null, GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("//Service/other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other", "Service/other")]
+    public async Task UnaryServerHandlerStartsActivityNamedForMethod(string? method, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], method),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
+    }
+
+    /// <summary>
     /// Validates that baggage sent with one RPC is not visible to an RPC that
     /// is already in flight, or to RPCs that start afterwards, when a baggage
     /// holder exists in the execution context the RPCs are started in.
@@ -303,6 +333,53 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
             e => e.EventId == 1 && ((string?)e.Payload?[0])?.EndsWith(FoobarService.ClientStreamingMethod, StringComparison.Ordinal) == true);
         Assert.Equal(EventLevel.Warning, logged.Level);
         Assert.Equal(RpcScope<FoobarRequest, FoobarResponse>.MaxMessageEvents, (int)logged.Payload![1]!);
+    }
+
+    /// <summary>
+    /// Validates that the RPC and server attributes of a unary call are available to the sampler.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task UnaryServerHandlerProvidesSamplingTagsAtCreation()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        List<SamplingParameters> samplingParameters = [];
+        using var tracerProvider = GrpcCoreClientInterceptorTests.CreateTracerProvider(testTags, samplingParameters);
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], host: "example.com:50051"),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        GrpcCoreClientInterceptorTests.ValidateSamplingTags(Assert.Single(samplingParameters), activityListener.Activity, FoobarService.UnaryMethod, "example.com", 50051);
+    }
+
+    /// <summary>
+    /// Validates the server attributes set from the host the client used to reach the server.
+    /// </summary>
+    /// <param name="host">The host the client used to reach the server.</param>
+    /// <param name="expectedServerAddress">The expected server address.</param>
+    /// <param name="expectedServerPort">The expected server port, if any.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData("example.com:80", "example.com", 80)]
+    [InlineData("example.com", "example.com", null)]
+    [InlineData("[2001:db8::1]:50051", "2001:db8::1", 50051)]
+    public async Task UnaryServerHandlerSetsServerAttributesFromHost(string host, string expectedServerAddress, int? expectedServerPort)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], host: host),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        GrpcCoreClientInterceptorTests.ValidateServerAttributes(activityListener.Activity, expectedServerAddress, expectedServerPort);
     }
 
     /// <summary>

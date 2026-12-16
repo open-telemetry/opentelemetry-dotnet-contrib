@@ -29,6 +29,12 @@ public class CommonSchemaJsonSerializationHelperTests
     [InlineData(true, "true")]
     [InlineData(false, "false")]
     [InlineData(null, "null")]
+    [InlineData(float.NaN, "null")]
+    [InlineData(float.PositiveInfinity, "null")]
+    [InlineData(float.NegativeInfinity, "null")]
+    [InlineData(double.NaN, "null")]
+    [InlineData(double.PositiveInfinity, "null")]
+    [InlineData(double.NegativeInfinity, "null")]
     [InlineData(1.01D, "1.01")]
     [InlineData(6.0D, "6.0")]
     [InlineData(-1e15D, "-1000000000000000.0")]
@@ -76,6 +82,9 @@ public class CommonSchemaJsonSerializationHelperTests
 
         var array = new[] { 0, 1, 18 };
         this.SerializeValueToJsonTest(array, "[0,1,18]");
+
+        var readings = new Dictionary<string, object?> { ["readings"] = new[] { 1.5, double.NaN, 2.0 } };
+        this.SerializeValueToJsonTest(readings, "{\"readings\":[1.5,null,2.0]}");
 
         var listMap = new List<KeyValuePair<string, object?>> { new("key1", "value1") };
         this.SerializeValueToJsonTest(listMap, "{\"key1\":\"value1\"}");
