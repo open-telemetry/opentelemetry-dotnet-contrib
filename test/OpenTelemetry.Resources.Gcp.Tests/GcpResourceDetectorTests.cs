@@ -429,6 +429,11 @@ public class GcpResourceDetectorTests
     [InlineData("""{"instance":{"id":true,"region":123}}""")]
     [InlineData("""{"instance":{"id":-1,"region":"projects/12345/regions/"}}""")]
     [InlineData("""{"instance":{"id":1.5,"region":"projects/12345/regions/   "}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/regions"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/regions/us-west1/extra"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/zones/us-west1-a"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects//regions/us-west1"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"//projects/12345/regions/us-west1"}}""")]
     public void TestExtractCloudRunResourceAttributesFallsBackWhenMetadataFieldsMissingOrInvalid(string metadataJson)
     {
         using var listener = new InMemoryEventListener(GcpResourcesEventSource.Log);
@@ -849,6 +854,10 @@ public class GcpResourceDetectorTests
     [InlineData("""{"instance":{"id":"","region":""}}""")]
     [InlineData("""{"instance":{"id":"   ","region":"projects/12345/regions/"}}""")]
     [InlineData("""{"instance":{"id":false,"region":42}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/regions"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/regions/us-west1/extra"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects/12345/zones/us-west1-a"}}""")]
+    [InlineData("""{"instance":{"id":"","region":"projects//regions/us-west1"}}""")]
     public void TestExtractCloudRunJobResourceAttributesFallsBackWhenMetadataFieldsMissingOrInvalid(string metadataJson)
     {
         using var scope = EnvironmentVariableScope.Create(

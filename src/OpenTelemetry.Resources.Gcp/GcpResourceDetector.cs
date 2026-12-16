@@ -314,13 +314,35 @@ internal sealed class GcpResourceDetector : IResourceDetector
         // Cloud Run metadata server returns instance/region as
         // "projects/<project-number>/regions/<region>" (or with a leading "/").
         // https://cloud.google.com/run/docs/container-contract#metadata-server
-#if NET11_0_OR_GREATER
-        var lastSlash = rawRegion.LastIndexOf('/', StringComparison.Ordinal);
+        var trimmed = rawRegion.Trim();
+        if (trimmed.Length == 0)
+        {
+            return null;
+        }
+
+#if NET
+        var slashIndex = trimmed.IndexOf('/', StringComparison.Ordinal);
 #else
-        var lastSlash = rawRegion.LastIndexOf('/');
+        var slashIndex = trimmed.IndexOf('/');
 #endif
-        var region = (lastSlash >= 0 ? rawRegion.Substring(lastSlash + 1) : rawRegion).Trim();
-        return region.Length > 0 ? region : null;
+        if (slashIndex < 0)
+        {
+            return trimmed;
+        }
+
+        var path = slashIndex == 0 ? trimmed.Substring(1) : trimmed;
+        var segments = path.Split('/');
+        if (segments.Length == 4
+            && string.Equals(segments[0], "projects", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(segments[1])
+            && string.Equals(segments[2], "regions", StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(segments[3]))
+        {
+            var region = segments[3].Trim();
+            return region.Length > 0 ? region : null;
+        }
+
+        return null;
     }
 
     private static void AddCloudResourceId(
