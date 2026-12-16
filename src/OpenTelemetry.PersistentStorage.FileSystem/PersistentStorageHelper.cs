@@ -13,6 +13,7 @@ using System.Runtime.InteropServices;
 #if NET
 using System.Runtime.Versioning;
 #endif
+using System.Text;
 
 namespace OpenTelemetry.PersistentStorage.FileSystem;
 
@@ -45,7 +46,7 @@ internal static class PersistentStorageHelper
     private const int TarHeaderTypeFlagOffset = 156;
 #endif
 
-    private static readonly ConcurrentDictionary<string, FileStream> OwnedLeases = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, OwnedLease> OwnedLeases = new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan MaximumPastTimestampOffset = TimeSpan.FromDays(100 * 365);
     private static readonly TimeSpan MaximumFutureTimestampOffset = TimeSpan.FromDays(365);
 
@@ -123,7 +124,7 @@ internal static class PersistentStorageHelper
                 {
                     File.Move(filePath, newFilePath);
                     success = true;
-                    ReleaseOwnership(newFilePath, deleteOwnerFile: true);
+                    ReleaseOwnership(filePath, deleteOwnerFile: true);
                 }
                 catch (Exception ex)
                 {
@@ -185,6 +186,7 @@ internal static class PersistentStorageHelper
             }
         }
 
+        ReleaseStaleOwnership(directoryPath);
         RemoveOrphanedOwnerFiles(directoryPath);
     }
 
@@ -353,93 +355,98 @@ internal static class PersistentStorageHelper
         => RemoveLeases(blobPath) + OwnerExtension;
 
     /// <summary>
-    /// Takes ownership of the lease of a blob for as long as the process is running.
+    /// Takes ownership of a lease, for as long as the process is running, while it is being published.
     /// </summary>
     /// <remarks>
     /// The expiry of a lease is a time in the future that is recorded in the name of the file, so it outlives the process
     /// that took the lease. To let other processes tell that the process that took a lease has exited, an exclusive lock
-    /// is also held on a file that is named after the blob. The operating system releases the lock when the process exits
-    /// or is terminated, which is when other processes may reclaim the blob. A lease without an owner file, such as one that
-    /// was taken by an earlier version, is only released when it expires.
+    /// is also held on a file that is named after the blob, which contains the name of the lease that it is for. The
+    /// operating system releases the lock when the process exits or is terminated, which is when other processes may
+    /// reclaim the blob, but only if the lease still has the name in the file, as it would not if the lease was released
+    /// and taken again by a process that does not own its leases, such as an earlier version. A lease without an owner file
+    /// is only released when it expires.
+    /// <para/>
+    /// Ownership is taken before the lease is published, so that a process that is terminated while it is being published
+    /// cannot leave a lease that has no owner, and is given up if the lease cannot be published.
     /// </remarks>
-    /// <param name="blobPath">The path of the leased blob.</param>
-    /// <returns><see langword="true"/> if the lease is owned by the process; otherwise <see langword="false"/>.</returns>
-    internal static bool TryAcquireOwnership(string blobPath)
+    /// <param name="leasePath">The path that the blob is to be given, which includes its lease.</param>
+    /// <param name="publish">The action that gives the blob the path.</param>
+    internal static void PublishLease(string leasePath, Action publish)
     {
-        var ownerPath = GetOwnerPath(blobPath);
-        var key = Path.GetFullPath(ownerPath);
-
-        if (OwnedLeases.ContainsKey(key))
-        {
-            return true;
-        }
-
-        FileStream? stream = null;
+        var ownership = BeginOwnership(leasePath);
 
         try
         {
-#if NET
-            var options = new FileStreamOptions
-            {
-                Access = FileAccess.Write,
-                Mode = FileMode.OpenOrCreate,
-                Share = FileShare.None,
-            };
+            publish();
+        }
+        catch (Exception)
+        {
+            ownership?.Rollback();
+            throw;
+        }
 
-            if (!OperatingSystem.IsWindows())
+        ownership?.Commit();
+    }
+
+    /// <summary>
+    /// Releases the ownership of a lease that was taken using <see cref="PublishLease"/>.
+    /// </summary>
+    /// <remarks>
+    /// Nothing is released if the process now owns a different lease of the blob.
+    /// </remarks>
+    /// <param name="leasePath">The path of the lease.</param>
+    /// <param name="deleteOwnerFile">Whether to also remove the owner file, which is only appropriate when the blob has been removed.</param>
+    internal static void ReleaseOwnership(string leasePath, bool deleteOwnerFile)
+    {
+        var ownerPath = GetOwnerPath(leasePath);
+        var leaseName = Path.GetFileName(leasePath);
+
+        if (!OwnedLeases.TryGetValue(Path.GetFullPath(ownerPath), out var lease))
+        {
+            return;
+        }
+
+        lock (lease.Sync)
+        {
+            if (lease.Pending > 0 || !string.Equals(lease.LeaseName, leaseName, StringComparison.Ordinal))
             {
-                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                return;
             }
 
-            stream = new FileStream(ownerPath, options);
-#else
-            stream = new FileStream(ownerPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-#endif
-
-            if (OwnedLeases.TryAdd(key, stream))
-            {
-                stream = null;
-                return true;
-            }
-
-            return false;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // The lease keeps expiring by time alone if it could not be owned, such as when the file
-            // is held by another process that took a lease on the blob that has since expired.
-            PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not take ownership of the lease of {blobPath}", ex);
-            return false;
-        }
-        finally
-        {
-            stream?.Dispose();
+            lease.Release(ownerPath, deleteOwnerFile);
         }
     }
 
     /// <summary>
-    /// Releases the ownership of the lease of a blob that was taken using <see cref="TryAcquireOwnership"/>.
+    /// Releases the ownership of leases in a directory that no longer exist.
     /// </summary>
-    /// <param name="blobPath">The path of the blob.</param>
-    /// <param name="deleteOwnerFile">Whether to also remove the owner file, which is only appropriate when the blob has been removed.</param>
-    internal static void ReleaseOwnership(string blobPath, bool deleteOwnerFile)
+    /// <remarks>
+    /// The lease of a blob that is owned by this process can be released by another process once it has expired, and the
+    /// blob can then be processed and removed, which is not seen by this process as it no longer sees the lease.
+    /// </remarks>
+    /// <param name="directoryPath">The path of the storage directory.</param>
+    internal static void ReleaseStaleOwnership(string directoryPath)
     {
-        var ownerPath = GetOwnerPath(blobPath);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(Path.Combine(directoryPath, "x")));
 
-        if (OwnedLeases.TryRemove(Path.GetFullPath(ownerPath), out var stream))
+        foreach (var pair in OwnedLeases)
         {
-            stream.Dispose();
-        }
-
-        if (deleteOwnerFile)
-        {
-            try
+            if (!string.Equals(Path.GetDirectoryName(pair.Key), directory, StringComparison.OrdinalIgnoreCase))
             {
-                File.Delete(ownerPath);
+                continue;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+            var lease = pair.Value;
+
+            lock (lease.Sync)
             {
-                // It is removed when the storage is maintained if it is still in use now
+                // The lease is not stale if it is still being published, or if it does exist
+                if (lease.Pending > 0 || File.Exists(Path.Combine(directory!, lease.LeaseName)))
+                {
+                    continue;
+                }
+
+                lease.Release(pair.Key, deleteOwnerFile: false);
             }
         }
     }
@@ -461,40 +468,39 @@ internal static class PersistentStorageHelper
 
     internal static bool TryReleaseAbandonedLease(string leasePath)
     {
-        FileStream? probe = null;
-        var released = false;
+        var ownerPath = GetOwnerPath(leasePath);
+        var probe = OpenOwnerFile(ownerPath, FileMode.Open, FileAccess.Read);
+
+        if (probe == null)
+        {
+            // There is no owner file, or its owner is still running
+            return false;
+        }
 
         try
         {
-            // The lock is only available if the owner is no longer running. The lock is held
-            // while the lease is released so that the lease is only released by one process.
-            probe = new FileStream(GetOwnerPath(leasePath), FileMode.Open, FileAccess.Read, FileShare.None);
+            // The lease is only released if the owner file is for this lease, and not for an earlier one that was
+            // released by a process that did not own it. The lock is held while the lease is released so that it is
+            // only released by one process, and while the owner file is removed so that it cannot be replaced first.
+            if (!string.Equals(ReadLeaseName(probe), Path.GetFileName(leasePath), StringComparison.Ordinal))
+            {
+                return false;
+            }
 
             RenameFile(leasePath, RemoveLeases(leasePath));
-            released = true;
+            TryDeleteFile(ownerPath);
+
+            return true;
         }
         catch (Exception ex)
         {
-            // There is no owner file, or its owner is still running, unless it was the lease that could not be released
-            if (probe != null)
-            {
-                PersistentStorageEventSource.Log.CouldNotRemoveExpiredLease(leasePath, RemoveLeases(leasePath), ex);
-            }
-
+            PersistentStorageEventSource.Log.CouldNotRemoveExpiredLease(leasePath, RemoveLeases(leasePath), ex);
             return false;
         }
         finally
         {
-            probe?.Dispose();
+            probe.Dispose();
         }
-
-        if (released)
-        {
-            // The file is no longer needed, and cannot be removed while the lock is held on Windows
-            ReleaseOwnership(leasePath, deleteOwnerFile: true);
-        }
-
-        return released;
     }
 
     /// <summary>
@@ -530,19 +536,13 @@ internal static class PersistentStorageHelper
                 continue;
             }
 
-            try
-            {
-                // The file is in use if the process that owns it is still running. The lock is released before
-                // the file is removed, as a file that is open cannot be removed on Windows.
-                using (new FileStream(owner, FileMode.Open, FileAccess.Read, FileShare.None))
-                {
-                }
+            // The file is in use if the process that owns it is still running. It is removed while the lock is
+            // held, so that the file cannot be replaced by the owner of a new lease before it is removed.
+            using var probe = OpenOwnerFile(owner, FileMode.Open, FileAccess.Read);
 
-                File.Delete(owner);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            if (probe != null)
             {
-                // It is removed the next time the storage is maintained
+                TryDeleteFile(owner);
             }
         }
     }
@@ -1115,6 +1115,125 @@ internal static class PersistentStorageHelper
         return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
     }
 
+    private static OwnedLease? BeginOwnership(string leasePath)
+    {
+        var ownerPath = GetOwnerPath(leasePath);
+        var key = Path.GetFullPath(ownerPath);
+        var leaseName = Path.GetFileName(leasePath);
+
+        if (OwnedLeases.TryGetValue(key, out var existing))
+        {
+            lock (existing.Sync)
+            {
+                return existing.TryBegin(leaseName) ? existing : null;
+            }
+        }
+
+        var stream = OpenOwnerFile(ownerPath, FileMode.OpenOrCreate, FileAccess.Write);
+
+        if (stream == null)
+        {
+            // The lease expires by time alone if it cannot be owned, such as when the file is held by
+            // another process whose lease on the blob has since expired.
+            return null;
+        }
+
+        var lease = new OwnedLease(key, stream);
+
+        lock (lease.Sync)
+        {
+            if (lease.TryBegin(leaseName) && OwnedLeases.TryAdd(key, lease))
+            {
+                return lease;
+            }
+
+            // Another thread of the process has taken ownership, or the owner file could not be written
+            lease.Release(ownerPath, deleteOwnerFile: false);
+            return null;
+        }
+    }
+
+    private static bool IsWindowsPlatform()
+#if NET
+        => OperatingSystem.IsWindows();
+#elif NETFRAMEWORK
+        => true;
+#else
+        => RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+#endif
+
+    private static FileStream? OpenOwnerFile(string path, FileMode mode, FileAccess access)
+    {
+        // On Windows, the owner file can only be removed by a process that has it open if it is opened with delete sharing,
+        // which still prevents it from being opened by any other process. As other platforms lock the file only if it is
+        // not shared, and removing a file does not depend on it being open, the file is not shared at all there.
+        var share = IsWindowsPlatform() ? FileShare.Delete : FileShare.None;
+
+        try
+        {
+#if NET
+            var options = new FileStreamOptions
+            {
+                Access = access,
+                Mode = mode,
+                Share = share,
+            };
+
+            if (!OperatingSystem.IsWindows() && mode == FileMode.OpenOrCreate)
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            return new FileStream(path, options);
+#else
+            return new FileStream(path, mode, access, share);
+#endif
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (mode == FileMode.OpenOrCreate)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not open the owner file {path}", ex);
+            }
+
+            return null;
+        }
+    }
+
+    private static string ReadLeaseName(FileStream stream)
+    {
+        var buffer = new byte[stream.Length];
+        var offset = 0;
+
+        stream.Position = 0;
+
+        while (offset < buffer.Length)
+        {
+            var read = stream.Read(buffer, offset, buffer.Length - offset);
+
+            if (read == 0)
+            {
+                break;
+            }
+
+            offset += read;
+        }
+
+        return Encoding.UTF8.GetString(buffer, 0, offset);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It is removed when the storage is maintained if it is still in use now
+        }
+    }
+
 #if NET
     /// <summary>
     /// Creates a directory, and every directory in its path that does not exist, accessible to the current user only.
@@ -1446,5 +1565,113 @@ internal static class PersistentStorageHelper
         internal Func<string, string> ReadProcFile { get; } = readProcFile;
 
         internal Func<string, bool> CanChangeTimestamps { get; } = canChangeTimestamps;
+    }
+
+    private sealed class OwnedLease
+    {
+        private readonly string key;
+        private readonly FileStream stream;
+        private string? previousLeaseName;
+
+        public OwnedLease(string key, FileStream stream)
+        {
+            this.key = key;
+            this.stream = stream;
+            this.LeaseName = string.Empty;
+        }
+
+        /// <summary>
+        /// Gets the object used to synchronize access to the lease.
+        /// </summary>
+        public object Sync { get; } = new();
+
+        /// <summary>
+        /// Gets the name of the lease that is owned. Access is synchronized using <see cref="Sync"/>.
+        /// </summary>
+        public string LeaseName { get; private set; }
+
+        /// <summary>
+        /// Gets the number of leases that are being published. Access is synchronized using <see cref="Sync"/>.
+        /// </summary>
+        public int Pending { get; private set; }
+
+        public bool TryBegin(string leaseName)
+        {
+            var previous = this.LeaseName;
+
+            if (!this.TryWriteLeaseName(leaseName))
+            {
+                return false;
+            }
+
+            if (this.Pending++ == 0)
+            {
+                this.previousLeaseName = previous;
+            }
+
+            return true;
+        }
+
+        public void Commit()
+        {
+            lock (this.Sync)
+            {
+                this.Pending--;
+            }
+        }
+
+        public void Rollback()
+        {
+            lock (this.Sync)
+            {
+                this.Pending--;
+
+                if (this.previousLeaseName is { Length: > 0 } previous)
+                {
+                    // The lease that was owned before is still owned
+                    this.TryWriteLeaseName(previous);
+                }
+                else if (this.Pending == 0)
+                {
+                    // Nothing was owned before, so there is nothing that could have taken the blob
+                    this.Release(this.key, deleteOwnerFile: true);
+                }
+            }
+        }
+
+        public void Release(string ownerPath, bool deleteOwnerFile)
+        {
+            // Only this lease is removed, as another one may have taken its place if it was never added
+            ((ICollection<KeyValuePair<string, OwnedLease>>)OwnedLeases).Remove(new KeyValuePair<string, OwnedLease>(this.key, this));
+
+            if (deleteOwnerFile)
+            {
+                // The file is removed before the lock on it is released
+                TryDeleteFile(ownerPath);
+            }
+
+            this.stream.Dispose();
+        }
+
+        private bool TryWriteLeaseName(string leaseName)
+        {
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(leaseName);
+
+                this.stream.SetLength(0);
+                this.stream.Position = 0;
+                this.stream.Write(bytes, 0, bytes.Length);
+                this.stream.Flush();
+                this.LeaseName = leaseName;
+
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not write the owner file for {leaseName}", ex);
+                return false;
+            }
+        }
     }
 }

@@ -126,8 +126,10 @@ A lease also ends when the process that took it exits or is terminated, so a
 blob that was being processed when its process stopped can be read by the next
 process without waiting for the lease period to expire. This is done by holding
 a lock on a `.owner` file that is named after the blob until the lease is
-released, which the operating system releases when the process ends. A lease
-without a `.owner` file, such as one taken by an earlier version, is only
+released, which the operating system releases when the process ends. The
+`.owner` file contains the name of the lease it is for, so a lease that has
+since been replaced by one taken without an `.owner` file, such as by an earlier
+version, is not released early. A lease without a `.owner` file is only
 released when its lease period expires.
 
 ```csharp

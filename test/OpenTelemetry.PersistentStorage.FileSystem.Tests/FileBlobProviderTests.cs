@@ -1754,6 +1754,183 @@ public class FileBlobProviderTests
         }
     }
 
+    [Fact]
+    public void GetBlobs_LeaseThatWasReleasedAndLeasedAgainByProcessThatDoesNotOwnLeases_DoesNotReleaseLease()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        // A process exits without releasing its lease. A process of an earlier version then releases that lease once it
+        // has expired and leases the blob again, which does not give the new lease the owner file, or remove the old one.
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var blobPath = ((FileBlob)created).FullPath;
+        LeaseAsAnotherProcess(blobPath, holdOwner: false, out _);
+
+        File.Delete(Directory.GetFiles(temp.Path, "*.lock").Single());
+        var newLeasePath = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(10)) + ".lock";
+        File.WriteAllBytes(newLeasePath, [1, 2, 3]);
+
+        // The owner file is for a lease that no longer exists, so does not show that the lease that does is abandoned
+        Assert.False(provider.TryGetBlob(out _));
+        Assert.Equal([newLeasePath], GetFilesWithoutOwners(temp.Path));
+    }
+
+    [Fact]
+    public void TryLease_BlobDoesNotExist_DoesNotLeaveOwnerFile()
+    {
+        using var temp = new StorageDirectory();
+
+        var blob = new FileBlob(Path.Combine(temp.Path, PersistentStorageHelper.GetUniqueFileName(".blob")));
+
+        Assert.False(blob.TryLease(60_000));
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void TryLease_AlreadyLeased_KeepsOwnership()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+        using var other = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        var firstLeasePath = ((FileBlob)blob).FullPath;
+
+        Assert.True(blob.TryLease(120_000));
+        var secondLeasePath = ((FileBlob)blob).FullPath;
+
+        Assert.NotEqual(firstLeasePath, secondLeasePath);
+        Assert.Equal([secondLeasePath], GetFilesWithoutOwners(temp.Path));
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+
+        // The lease is owned by this process, and is only released when it is no longer
+        Assert.False(other.TryGetBlob(out _));
+        Assert.Equal([secondLeasePath], GetFilesWithoutOwners(temp.Path));
+
+        Assert.True(blob.TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void TryLease_LeaseCannotBePublished_KeepsOwnershipOfExistingLease()
+    {
+        // An open file can only be prevented from being moved on Windows
+        Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being moved on Windows.");
+
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        var leasePath = ((FileBlob)blob).FullPath;
+
+        using (new FileStream(leasePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.False(blob.TryLease(120_000));
+        }
+
+        Assert.Equal(leasePath, ((FileBlob)blob).FullPath);
+        Assert.Equal([leasePath], GetFilesWithoutOwners(temp.Path));
+
+        // The lease that was already owned still is
+        using var other = new FileBlobProvider(temp.Path);
+        Assert.False(other.TryGetBlob(out _));
+        Assert.True(File.Exists(leasePath));
+
+        Assert.True(blob.TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void TryDelete_BlobCannotBeClaimed_KeepsOwnership()
+    {
+        // An open file can only be prevented from being moved on Windows
+        Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being moved on Windows.");
+
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+        using var other = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        var leasePath = ((FileBlob)blob).FullPath;
+
+        using (new FileStream(leasePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.False(blob.TryDelete());
+        }
+
+        // The blob is still leased, so is still owned
+        Assert.True(File.Exists(leasePath));
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+        Assert.False(other.TryGetBlob(out _));
+        Assert.True(File.Exists(leasePath));
+
+        Assert.True(blob.TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void TryDelete_LeaseWasReleasedByAnotherProcess_DoesNotRemoveOwnerFileOfNewLease()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+        using var other = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var created));
+        var blob = (FileBlob)created;
+        var blobPath = PersistentStorageHelper.RemoveLeases(blob.FullPath);
+
+        // Another process released the lease once it had expired, and leased the blob itself
+        File.Move(blob.FullPath, blobPath);
+        var other1 = Assert.IsType<FileBlob>(other.GetBlobs().Single());
+        Assert.True(other1.TryLease(120_000));
+
+        // The blob that no longer has a lease does not remove what belongs to the lease that replaced it
+        Assert.False(blob.TryDelete());
+        Assert.True(File.Exists(other1.FullPath));
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+
+        Assert.True(other1.TryDelete());
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void Maintenance_LeaseWasReleasedAndRemovedByAnotherProcess_ReleasesOwnership()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var created));
+        var blob = (FileBlob)created;
+
+        // Another process released the lease once it had expired, and then processed the blob
+        File.Delete(blob.FullPath);
+
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+
+        // This process no longer sees the lease, so the lock on its owner file is not held for it any longer, which
+        // would otherwise leave a file open for each lease that is released by another process while the process runs
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public void Maintenance_LeaseThatIsOwned_DoesNotReleaseOwnership()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+        using var other = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        var leasePath = ((FileBlob)blob).FullPath;
+
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+        Assert.False(other.TryGetBlob(out _));
+        Assert.Equal([leasePath], GetFilesWithoutOwners(temp.Path));
+    }
+
     private static string LeaseAsAnotherProcess(string blobPath, bool holdOwner, out FileStream? owner, string? leasePath = null)
     {
         // The other process leases the blob, and holds the lock on its owner file until it exits
@@ -1761,6 +1938,9 @@ public class FileBlobProviderTests
         File.Move(blobPath, leasePath);
 
         owner = new FileStream(PersistentStorageHelper.GetOwnerPath(blobPath), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        var name = Encoding.UTF8.GetBytes(Path.GetFileName(leasePath));
+        owner.Write(name, 0, name.Length);
+        owner.Flush();
 
         if (!holdOwner)
         {

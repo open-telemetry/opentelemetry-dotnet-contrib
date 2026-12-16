@@ -102,6 +102,7 @@ public class FileBlob : PersistentBlob
 
         // If the blob has already been written, its content is replaced. Any leases are removed from its name
         // first, so that leases are never nested and the existing blob is not left behind alongside the new one.
+        var previousPath = this.FullPath;
         var released = PersistentStorageHelper.RemoveLeases(this.FullPath);
         var destination = released;
 
@@ -124,13 +125,13 @@ public class FileBlob : PersistentBlob
 
             try
             {
-                replacedSize = this.MoveIntoPlace(path, destination);
+                replacedSize = this.MoveIntoPlace(path, destination, leasePeriodMilliseconds > 0);
             }
             catch (IOException)
             {
                 // The lease may have expired and been released by the storage maintenance while the blob was
                 // being moved into place, so try again now that the blob's existing file has been moved.
-                replacedSize = this.MoveIntoPlace(path, destination);
+                replacedSize = this.MoveIntoPlace(path, destination, leasePeriodMilliseconds > 0);
             }
         }
         catch (Exception ex)
@@ -141,14 +142,10 @@ public class FileBlob : PersistentBlob
 
         this.FullPath = destination;
 
-        if (leasePeriodMilliseconds > 0)
-        {
-            PersistentStorageHelper.TryAcquireOwnership(destination);
-        }
-        else
+        if (leasePeriodMilliseconds <= 0)
         {
             // Writing without a lease releases any lease the blob had
-            PersistentStorageHelper.ReleaseOwnership(destination, deleteOwnerFile: true);
+            PersistentStorageHelper.ReleaseOwnership(previousPath, deleteOwnerFile: true);
         }
 
         this.directorySizeTracker?.FileAdded(buffer.Length);
@@ -176,7 +173,8 @@ public class FileBlob : PersistentBlob
 
         try
         {
-            PersistentStorageHelper.RenameFile(this.FullPath, path);
+            // The lease expires when its time has passed, or when this process exits, whichever is first
+            PersistentStorageHelper.PublishLease(path, () => PersistentStorageHelper.RenameFile(this.FullPath, path));
         }
         catch (Exception ex)
         {
@@ -185,9 +183,6 @@ public class FileBlob : PersistentBlob
         }
 
         this.FullPath = path;
-
-        // The lease expires when its time has passed, or when this process exits, whichever is first
-        PersistentStorageHelper.TryAcquireOwnership(path);
 
         return true;
     }
@@ -213,13 +208,27 @@ public class FileBlob : PersistentBlob
             PersistentStorageEventSource.Log.CouldNotDeleteFileBlob(this.FullPath, ex);
             return false;
         }
-        finally
-        {
-            // Whether the blob was removed or its lease had already been lost, the lease is no longer held
-            PersistentStorageHelper.ReleaseOwnership(this.FullPath, deleteOwnerFile: true);
-        }
+
+        // The lease is only given up once the blob has been removed, as the blob is still leased if it could not be claimed
+        PersistentStorageHelper.ReleaseOwnership(this.FullPath, deleteOwnerFile: true);
 
         return true;
+    }
+
+    private long MoveIntoPlace(string path, string destination, bool leased)
+    {
+        var replacedSize = 0L;
+
+        if (leased)
+        {
+            PersistentStorageHelper.PublishLease(destination, () => replacedSize = this.MoveIntoPlace(path, destination));
+        }
+        else
+        {
+            replacedSize = this.MoveIntoPlace(path, destination);
+        }
+
+        return replacedSize;
     }
 
     private long MoveIntoPlace(string path, string destination)

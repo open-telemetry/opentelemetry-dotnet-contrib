@@ -10,7 +10,7 @@ namespace OpenTelemetry.PersistentStorage.FileSystem.Tests;
 /// </summary>
 /// <remarks>
 /// A process holds a lock on the owner file of every blob it leases until the blob is deleted, which stops the
-/// directory being deleted on Windows, so the locks are released first.
+/// directory being deleted on Windows, so the leases are removed and the locks released first.
 /// </remarks>
 internal sealed class StorageDirectory : IDisposable
 {
@@ -20,10 +20,12 @@ internal sealed class StorageDirectory : IDisposable
 
     public void Dispose()
     {
-        foreach (var owner in Directory.GetFiles(this.Path, "*.owner"))
+        foreach (var file in Directory.GetFiles(this.Path, "*.lock"))
         {
-            PersistentStorageHelper.ReleaseOwnership(owner.Substring(0, owner.Length - ".owner".Length), deleteOwnerFile: false);
+            File.Delete(file);
         }
+
+        PersistentStorageHelper.ReleaseStaleOwnership(this.Path);
 
         this.directory.Dispose();
     }
