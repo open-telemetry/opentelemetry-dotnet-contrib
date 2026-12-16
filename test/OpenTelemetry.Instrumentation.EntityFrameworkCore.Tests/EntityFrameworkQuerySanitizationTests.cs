@@ -37,7 +37,7 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     public void Dispose() => this.connection.Dispose();
 
     [Fact]
-    public void ApostropheInMappedColumnName_InlinedConstantIsRedactedFromExportedQueryText()
+    public void ApostropheInMappedColumnName_DoesNotDisruptConservativeQueryTextRedaction()
     {
         var exported = new List<Activity>();
 
@@ -58,16 +58,15 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         var queryText = this.GetQueryText(exported[0]);
         var control = this.GetQueryText(exported[1]);
 
-        // The query executed against SQLite contains the column "Nom de l'enterprise"...
-        Assert.Contains("\"a\".\"Nom de l'enterprise\"", queryText, StringComparison.Ordinal);
-
-        // ...and the API key literal is replaced by the placeholder.
+        // SQLite can interpret a double-quoted token as a literal. The mapped column with an
+        // apostrophe must not change parsing of the later API key literal.
+        Assert.DoesNotContain("Nom de l'enterprise", queryText, StringComparison.Ordinal);
         Assert.DoesNotContain(ApiKey, queryText, StringComparison.Ordinal);
-        Assert.Contains("\"a\".\"ApiKey\" = ?", queryText, StringComparison.Ordinal);
+        Assert.Contains("WHERE ?.? = ?", queryText, StringComparison.Ordinal);
 
-        // Control: the same query shape without the apostrophe.
+        // Control: the same query shape without the apostrophe is sanitized identically.
         Assert.DoesNotContain(ApiKey, control, StringComparison.Ordinal);
-        Assert.Contains("\"p\".\"ApiKey\" = ?", control, StringComparison.Ordinal);
+        Assert.Equal(control, queryText);
     }
 
     [Theory]
@@ -114,6 +113,24 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         var control = this.GetQueryText(exported[1]);
         Assert.DoesNotContain("@example.com", control, StringComparison.Ordinal);
         Assert.DoesNotContain("@example.com", exported[1].DisplayName, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PostgresProvider_UnprefixedArrayRows_RedactAllLiterals()
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = new AccountsContext(OfflineOptions(b => b.UseNpgsql("Host=pg.internal;Database=crm")));
+            context.Database.ExecuteSqlRaw("SELECT * FROM unnest(ARRAY[['a','1'],['b','opaquevalue'],['c','3']])");
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.DoesNotContain("opaquevalue", this.GetQueryText(activity), StringComparison.Ordinal);
     }
 
     [Theory]

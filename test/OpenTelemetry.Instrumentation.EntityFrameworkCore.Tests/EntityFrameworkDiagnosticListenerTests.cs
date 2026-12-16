@@ -54,6 +54,9 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         names =
         [
             "IBM.EntityFrameworkCore",
+            "IBM.Data.DB2.Core.DB2Command",
+            "IBM.Data.DB2.DB2Command",
+            "IBM.Data.Db2.DB2Command",
             "IBM.EntityFrameworkCore-lnx",
             "IBM.EntityFrameworkCore-osx",
         ];
@@ -92,6 +95,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Devart.Data.MySql.Entity.EFCore",
             "Devart.Data.MySql.MySqlCommand",
+            "MySqlConnector.MySqlCommand",
             "MySql.Data.EntityFrameworkCore",
             "MySql.Data.MySqlClient.MySqlCommand",
             "MySql.EntityFrameworkCore",
@@ -135,6 +139,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         names =
         [
             "Devart.Data.SQLite.Entity.EFCore",
+            "Devart.Data.SQLite.SQLiteCommand",
             "Microsoft.Data.Sqlite.SqliteCommand",
             "Microsoft.EntityFrameworkCore.Sqlite",
         ];
@@ -197,6 +202,8 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
                 "gcp.spanner" => SqlProcessor.SqlDialect.GoogleSql,
                 "microsoft.sql_server" => SqlProcessor.SqlDialect.SqlServer,
                 "sqlite" => SqlProcessor.SqlDialect.Sqlite,
+                "postgresql" => SqlProcessor.SqlDialect.PostgreSql,
+                "ibm.db2" => SqlProcessor.SqlDialect.Db2,
                 "oracle.db" => SqlProcessor.SqlDialect.Oracle,
                 "firebirdsql" => SqlProcessor.SqlDialect.Firebird,
                 "teradata" => SqlProcessor.SqlDialect.Teradata,
@@ -219,16 +226,21 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Devart.Data.MySql.Entity.EFCore",
             "Devart.Data.MySql.MySqlCommand",
+            "MySqlConnector.MySqlCommand",
             "Devart.Data.Oracle.Entity.EFCore",
             "Devart.Data.Oracle.OracleCommand",
             "Devart.Data.PostgreSql.Entity.EFCore",
             "Devart.Data.PostgreSql.PgSqlCommand",
             "Devart.Data.SQLite.Entity.EFCore",
+            "Devart.Data.SQLite.SQLiteCommand",
             "FirebirdSql.Data.FirebirdClient.FbCommand",
             "FirebirdSql.EntityFrameworkCore.Firebird",
             "Google.Cloud.EntityFrameworkCore.Spanner",
             "Google.Cloud.Spanner.Data.SpannerCommand",
             "IBM.EntityFrameworkCore",
+            "IBM.Data.DB2.Core.DB2Command",
+            "IBM.Data.DB2.DB2Command",
+            "IBM.Data.Db2.DB2Command",
             "IBM.EntityFrameworkCore-lnx",
             "IBM.EntityFrameworkCore-osx",
             "Microsoft.Data.SqlClient.SqlCommand",

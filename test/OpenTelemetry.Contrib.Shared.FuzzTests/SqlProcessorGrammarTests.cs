@@ -71,8 +71,8 @@ public static class SqlProcessorGrammarTests
     {
         // Two statements which differ only in what their literals and comments contain are the same statement once sanitized,
         // so if they are not then something in a literal or a comment has changed how the rest of the statement was read.
-        var (first, _) = statement.Render(firstContentSeed);
-        var (second, _) = statement.Render(secondContentSeed);
+        var (first, _) = statement.Render(firstContentSeed, useStableMySqlQuotes: true);
+        var (second, _) = statement.Render(secondContentSeed, useStableMySqlQuotes: true);
 
         var firstActual = SqlProcessor.GetSanitizedSql(first, ToDialect(statement.UseBackslashEscapes));
         var secondActual = SqlProcessor.GetSanitizedSql(second, ToDialect(statement.UseBackslashEscapes));
@@ -98,7 +98,16 @@ public static class SqlProcessorGrammarTests
 
         foreach (var dialect in DialectPresets)
         {
-            foreach (var renderLiteral in LiteralRenderers(dialect))
+            var renderers = LiteralRenderers(dialect, useStableMySqlQuotes: true)
+                .Select(renderer => (Render: renderer, CompareNormalization: true));
+            if (dialect == SqlDialect.MySql)
+            {
+                // Backslash-escaped quotes may cause truncation in the unknown session mode.
+                // Exercise both forms for confidentiality, and compare normalization for matching boundaries.
+                renderers = renderers.Concat(LiteralRenderers(dialect).Select(renderer => (Render: renderer, CompareNormalization: false)));
+            }
+
+            foreach (var (renderLiteral, compareNormalization) in renderers)
             {
                 var tailLiteral = renderLiteral(TailLiteralMarker);
                 var firstSql = PlaceLiteral(renderLiteral(firstContent), tailLiteral, dialect, contextSelector);
@@ -107,12 +116,15 @@ public static class SqlProcessorGrammarTests
                 var second = SqlProcessor.GetSanitizedSql(secondSql, dialect);
                 var description = $"Dialect: {dialect}{Environment.NewLine}First: {firstSql}{Environment.NewLine}Second: {secondSql}";
 
-                Assert.True(
-                    string.Equals(first.SanitizedSql, second.SanitizedSql, StringComparison.Ordinal),
-                    $"The sanitized SQL depends on literal content.{Environment.NewLine}{description}{Environment.NewLine}First sanitized: {first.SanitizedSql}{Environment.NewLine}Second sanitized: {second.SanitizedSql}");
-                Assert.True(
-                    string.Equals(first.DbQuerySummary, second.DbQuerySummary, StringComparison.Ordinal),
-                    $"The summary depends on literal content.{Environment.NewLine}{description}{Environment.NewLine}First summary: {first.DbQuerySummary}{Environment.NewLine}Second summary: {second.DbQuerySummary}");
+                if (compareNormalization)
+                {
+                    Assert.True(
+                        string.Equals(first.SanitizedSql, second.SanitizedSql, StringComparison.Ordinal),
+                        $"The sanitized SQL depends on literal content.{Environment.NewLine}{description}{Environment.NewLine}First sanitized: {first.SanitizedSql}{Environment.NewLine}Second sanitized: {second.SanitizedSql}");
+                    Assert.True(
+                        string.Equals(first.DbQuerySummary, second.DbQuerySummary, StringComparison.Ordinal),
+                        $"The summary depends on literal content.{Environment.NewLine}{description}{Environment.NewLine}First summary: {first.DbQuerySummary}{Environment.NewLine}Second summary: {second.DbQuerySummary}");
+                }
 
                 foreach (var marker in new[] { FirstLiteralMarker, SecondLiteralMarker, TailLiteralMarker })
                 {
@@ -191,7 +203,7 @@ public static class SqlProcessorGrammarTests
         };
     }
 
-    private static IEnumerable<Func<string, string>> LiteralRenderers(SqlDialect dialect)
+    private static IEnumerable<Func<string, string>> LiteralRenderers(SqlDialect dialect, bool useStableMySqlQuotes = false)
     {
         if (dialect == SqlDialect.GoogleSql)
         {
@@ -207,8 +219,8 @@ public static class SqlProcessorGrammarTests
         }
         else if (dialect == SqlDialect.MySql)
         {
-            yield return static content => QuoteLiteral(content, '\'', backslashEscapes: true);
-            yield return static content => QuoteLiteral(content, '"', backslashEscapes: true);
+            yield return content => QuoteMySqlLiteral(content, '\'', useStableMySqlQuotes);
+            yield return content => QuoteMySqlLiteral(content, '"', useStableMySqlQuotes);
         }
         else
         {
@@ -234,6 +246,11 @@ public static class SqlProcessorGrammarTests
             yield return static content => "N" + QuoteLiteral(content, '\'');
         }
     }
+
+    private static string QuoteMySqlLiteral(string content, char delimiter, bool useStableQuotes) =>
+        useStableQuotes
+            ? QuoteLiteral(content.Replace("\\", "\\\\"), delimiter)
+            : QuoteLiteral(content, delimiter, backslashEscapes: true);
 
     private static string QuoteLiteral(string content, char delimiter, bool backslashEscapes = false, bool multiline = true)
     {

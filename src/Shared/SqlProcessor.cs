@@ -28,6 +28,9 @@ internal static partial class SqlProcessor
     // about as cheap as maintaining the per-thread entry.
     private const int LastStatementMinLength = 128;
 
+    // The boundary of a literal can depend on a database session mode, which is not available here.
+    private const int UnknownLiteralEnd = -2;
+
     private const char SanitizationPlaceholder = '?';
     private const char SpaceChar = ' ';
     private const char CommaChar = ',';
@@ -50,6 +53,8 @@ internal static partial class SqlProcessor
     private const char NewLineChar = '\n';
     private const char CarriageReturnChar = '\r';
     private const char TabChar = '\t';
+    private const char FormFeedChar = '\f';
+    private const char ByteOrderMarkChar = '\uFEFF';
     private const char UnicodePrefixChar = 'N';
     private const char EqualsChar = '=';
     private const char SemicolonChar = ';';
@@ -86,11 +91,14 @@ internal static partial class SqlProcessor
     private static readonly SearchValues<char> QuoteDollarOrCommentSearchValues = SearchValues.Create("'$-/");
     private static readonly SearchValues<char> LineBreakSearchValues = SearchValues.Create("\n\r");
     private static readonly SearchValues<char> WhitespaceSearchValues = SearchValues.Create(WhitespaceChars);
+    private static readonly SearchValues<char> SqliteWhitespaceSearchValues = SearchValues.Create([.. WhitespaceChars, FormFeedChar, ByteOrderMarkChar]);
     private static readonly SearchValues<char> InClauseScanSearchValues = SearchValues.Create(InClauseScanChars);
 #endif
 
 #if NET
-    private static readonly SearchValues<string> AccountWords = SearchValues.Create(["user", "login", "identified", "password"], StringComparison.OrdinalIgnoreCase);
+    private static readonly SearchValues<string> AccountWords = SearchValues.Create(
+        ["user", "login", "identified", "password", "privileges", "pragma", "attach", "encrypt", "decrypt"],
+        StringComparison.OrdinalIgnoreCase);
 #endif
 
     // This is not an exhaustive list but covers the majority of common reserved SQL keywords that may follow a FROM clause.
@@ -165,7 +173,7 @@ internal static partial class SqlProcessor
     /// <summary>
     /// The differences between the dialects of SQL which are sanitized. A statement is cached per combination of them.
     /// <para/>
-    /// The default is the dialect of PostgreSQL and Db2, and of the databases which are not known: block comments nest,
+    /// The default is the dialect of databases which are not known: block comments nest,
     /// a double-quoted value is an identifier, <c>[...]</c> can be an identifier, a list of values or the subscript of an
     /// array, and the words around a string with a prefix (e.g. <c>E'...'</c> or <c>q'[...]'</c>), a string in dollar quotes
     /// and a password which is a word are all recognized. Each flag is a difference from it, and the dialects of the
@@ -176,7 +184,7 @@ internal static partial class SqlProcessor
     internal enum SqlDialect
     {
         /// <summary>
-        /// The dialect of PostgreSQL and Db2, and of the databases which are not known.
+        /// The dialect of databases which are not known.
         /// </summary>
         Default = 0,
 
@@ -186,7 +194,7 @@ internal static partial class SqlProcessor
         BackslashEscapes = 1,
 
         /// <summary>
-        /// A double-quoted (<c>"..."</c>) value is a string literal rather than a quoted identifier.
+        /// A double-quoted (<c>"..."</c>) token may be a string literal and is redacted rather than copied as an identifier.
         /// </summary>
         DoubleQuotedStrings = 2,
 
@@ -248,6 +256,11 @@ internal static partial class SqlProcessor
         MySqlComments = 4096,
 
         /// <summary>
+        /// The database does not use brackets to delimit identifiers.
+        /// </summary>
+        NoBracketedIdentifiers = 8192,
+
+        /// <summary>
         /// MySQL and MariaDB.
         /// </summary>
         MySql = BackslashEscapes | DoubleQuotedStrings | HashComments | NonNestedComments |
@@ -259,29 +272,39 @@ internal static partial class SqlProcessor
         GoogleSql = TripleQuotedLiterals | BackslashEscapedIdentifiers | (MySql & ~MySqlComments),
 
         /// <summary>
+        /// PostgreSQL.
+        /// </summary>
+        PostgreSql = NoBracketedIdentifiers,
+
+        /// <summary>
+        /// Db2, where the SQL string delimiter can be configured to be a double quote.
+        /// </summary>
+        Db2 = NoBracketedIdentifiers | NoDollarQuotedStrings | DoubleQuotedStrings,
+
+        /// <summary>
         /// SQL Server.
         /// </summary>
-        SqlServer = BracketsDelimitIdentifiersOnly | NoDollarQuotedStrings,
+        SqlServer = BracketsDelimitIdentifiersOnly | NoDollarQuotedStrings | DoubleQuotedStrings,
 
         /// <summary>
         /// SQLite.
         /// </summary>
-        Sqlite = BracketsDelimitIdentifiersOnly | NonNestedComments | NoBracketEscape | NoDollarQuotedStrings,
+        Sqlite = BracketsDelimitIdentifiersOnly | NonNestedComments | NoBracketEscape | NoDollarQuotedStrings | DoubleQuotedStrings,
 
         /// <summary>
         /// Oracle.
         /// </summary>
-        Oracle = NonNestedComments | NoDollarQuotedStrings,
+        Oracle = NonNestedComments | NoDollarQuotedStrings | NoBracketedIdentifiers,
 
         /// <summary>
         /// Teradata, which has no strings in dollar quotes, nor the prefixes of PostgreSQL and Oracle.
         /// </summary>
-        Teradata = NonNestedComments | NoDollarQuotedStrings | NoStringPrefixes,
+        Teradata = NonNestedComments | NoDollarQuotedStrings | NoStringPrefixes | NoBracketedIdentifiers,
 
         /// <summary>
         /// Firebird, which supports alternative quoted strings, but has no dollar-quoted strings or nested comments.
         /// </summary>
-        Firebird = Oracle | UnrestrictedAlternativeQuoteDelimiters,
+        Firebird = Oracle | UnrestrictedAlternativeQuoteDelimiters | DoubleQuotedStrings,
 
         /// <summary>
         /// All of the flags, which is the largest value a dialect has.
@@ -298,7 +321,8 @@ internal static partial class SqlProcessor
               NoBareWordPasswords |
               BackslashEscapedIdentifiers |
               UnrestrictedAlternativeQuoteDelimiters |
-              MySqlComments,
+              MySqlComments |
+              NoBracketedIdentifiers,
     }
 
     private enum SqlKeyword
@@ -357,7 +381,7 @@ internal static partial class SqlProcessor
     /// </summary>
     /// <param name="sql">The SQL statement to sanitize.</param>
     /// <param name="dialect">The dialect of the source database.</param>
-    /// <returns>The sanitized SQL and query summary.</returns>
+    /// <returns>The sanitized SQL and query summary and whether the query text was suppressed.</returns>
     public static SqlStatementInfo GetSanitizedSql(string? sql, SqlDialect dialect = SqlDialect.Default)
     {
         if (sql == null)
@@ -464,12 +488,22 @@ internal static partial class SqlProcessor
 
     // Whether the character goes on with a word which has letters before it, so that they are not a whole word.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsWordContinuation(char c) =>
-        char.IsLetterOrDigit(c) || c is UnderscoreChar or DollarChar;
+    private static bool IsWordContinuation(char c, SqlDialect dialect) =>
+        char.IsLetterOrDigit(c) || c is UnderscoreChar or DollarChar ||
+        (c == ByteOrderMarkChar && dialect == SqlDialect.Sqlite);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsValidTokenCharacter(char currentChar, int indexInToken, in ParseState state)
+    private static bool IsValidTokenCharacter(ReadOnlySpan<char> sql, int index, int tokenStart, in ParseState state)
     {
+        var currentChar = sql[index];
+        var indexInToken = index - tokenStart;
+
+        // SQLite keeps a BOM or dollar sign inside an identifier. A dot starts a new name part.
+        if (currentChar is ByteOrderMarkChar or DollarChar && state.Dialect == SqlDialect.Sqlite)
+        {
+            return indexInToken != 0 && sql[index - 1] != DotChar;
+        }
+
         // PostgreSQL permits any non-ASCII character in an identifier. Splitting one before a digit would turn
         // that digit into a literal and incorrectly allow a following dollar sign to start a dollar-quoted string.
         if (currentChar >= '\u0080' &&
@@ -499,7 +533,12 @@ internal static partial class SqlProcessor
         sql.IndexOf("user".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
         sql.IndexOf("login".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
         sql.IndexOf("identified".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
-        sql.IndexOf("password".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0;
+        sql.IndexOf("password".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("privileges".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("pragma".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("attach".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("encrypt".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("decrypt".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0;
 #endif
 
     private static SqlStatementInfo SanitizeSql(string sql, SqlDialect dialect)
@@ -531,20 +570,27 @@ internal static partial class SqlProcessor
             // cannot be a comment, a literal or whitespace, so those checks are skipped for it.
             if (!char.IsAsciiLetter(sqlSpan[state.ParsePosition]))
             {
-                if (SkipComment(sqlSpan, ref state))
-                {
-                    continue;
-                }
-
-                // A password which is a word can start with a digit, which is otherwise the start of a number.
-                if (state.NextIsPassword && ParsePassword(sqlSpan, buffer, ref state))
+                if (ParseWhitespace(sqlSpan, buffer, ref state) || SkipComment(sqlSpan, ref state))
                 {
                     continue;
                 }
 
                 var literalStart = state.ParsePosition;
 
-                if (SanitizeStringLiteral(sqlSpan, buffer, ref state) ||
+                // A named bind parameter in ATTACH is a single value even when its name contains KEY.
+                var isAttachParameter = sqlSpan[literalStart] is AtChar or ':' or DollarChar &&
+                    state.Dialect == SqlDialect.Sqlite &&
+                    (state.Statement & StatementContext.SqliteAttachStatement) != 0 &&
+                    SanitizeSqliteAttachParameter(sqlSpan, buffer, ref state);
+
+                // A password which is a word can start with a digit, which is otherwise the start of a number.
+                if (!isAttachParameter && state.NextIsPassword && ParsePassword(sqlSpan, buffer, ref state))
+                {
+                    continue;
+                }
+
+                if (isAttachParameter ||
+                    SanitizeStringLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeDollarQuotedLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeBasePrefixedLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeNumericLiteral(sqlSpan, buffer, ref state))
@@ -567,6 +613,17 @@ internal static partial class SqlProcessor
                         literalWord = SqlWord.Password;
                         state.Pending = PendingToken.None;
                     }
+                    else if (state.Dialect == SqlDialect.Sqlite &&
+                             (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+                             sqlSpan[literalStart] == SingleQuoteChar &&
+                             state.ParsePosition > literalStart + 2 &&
+                             sqlSpan[state.ParsePosition - 1] == SingleQuoteChar &&
+                             IsSqliteKeyWord(ClassifyWord(sqlSpan.Slice(literalStart + 1, state.ParsePosition - literalStart - 2))))
+                    {
+                        // SQLite also accepts a single-quoted pragma name. The name itself was sanitized as a literal.
+                        literalWord = SqlWord.Key;
+                        state.Pending = PendingToken.Password;
+                    }
                     else if (state.PreviousWord == SqlWord.Uescape)
                     {
                         // The escape character of a name (e.g. the ! of U&"d!0061ta" UESCAPE '!') is part of it, so that
@@ -580,11 +637,6 @@ internal static partial class SqlProcessor
                         PushWord(literalWord, ref state);
                     }
 
-                    continue;
-                }
-
-                if (ParseWhitespace(sqlSpan, buffer, ref state))
-                {
                     continue;
                 }
             }
@@ -649,8 +701,9 @@ internal static partial class SqlProcessor
         var sanitizedSql = sanitizedSqlSpan.SequenceEqual(sqlSpan) ? sql : sanitizedSqlSpan.ToString();
 
         var sqlStatementInfo = new SqlStatementInfo(
-            sanitizedSql,
-            summary.Slice(0, summaryLength).ToString());
+            state.SuppressQuery ? string.Empty : sanitizedSql,
+            state.SuppressQuery ? string.Empty : summary.Slice(0, summaryLength).ToString(),
+            state.SuppressQuery);
 
         if (state.RentedSummaryBuffer != null)
         {
@@ -845,7 +898,7 @@ internal static partial class SqlProcessor
                 {
                     // A word which goes on after its letters (e.g. if123 or from_date) is an identifier, not a keyword which is followed by
                     // something else, which would split the name of a login or user and put what follows it in the summary.
-                    if (start + keywordLength < sql.Length && IsWordContinuation(sql[start + keywordLength]))
+                    if (start + keywordLength < sql.Length && IsWordContinuation(sql[start + keywordLength], state.Dialect))
                     {
                         break;
                     }
@@ -888,26 +941,28 @@ internal static partial class SqlProcessor
         }
 
         // If we get this far, we have not matched a keyword, so we copy the token as-is.
-        if (IsValidTokenCharacter(currentChar, 0, state))
+        if (IsValidTokenCharacter(sql, start, start, state))
         {
             // This first block handles identifiers (which start with a letter or underscore).
 
             // Scan the token once using indices, then bulk-copy to minimize per-char branching.
-            var i = start;
-            var position = -1;
-            while (i < sql.Length)
+            var i = start + 1;
+            while (i < sql.Length && IsValidTokenCharacter(sql, i, start, state))
             {
-                position++;
-
-                if (!IsValidTokenCharacter(sql[i], position, state))
-                {
-                    break;
-                }
-
                 i++;
             }
 
             var word = state.TracksAccounts && i > start ? ClassifyWord(sql.Slice(start, i - start)) : SqlWord.Other;
+            if (state.Dialect == SqlDialect.Sqlite && word == SqlWord.Other &&
+                (state.Statement & StatementContext.SqlitePragmaStatement) != 0)
+            {
+                // A schema-qualified pragma uses the name after the final period.
+                var separator = sql.Slice(start, i - start).LastIndexOf(DotChar);
+                if (separator >= 0)
+                {
+                    word = ClassifyWord(sql.Slice(start + separator + 1, i - start - separator - 1));
+                }
+            }
 
             // The whole name of a login or user is redacted, which can have characters which are not part of an
             // identifier elsewhere (e.g. acct$alice, or alice@host).
@@ -1018,7 +1073,9 @@ internal static partial class SqlProcessor
         {
             // Quoted identifiers (e.g. [Order Details]) are copied as a single token, so that any quote
             // characters they contain are never mistaken for the start of a string literal.
-            if ((currentChar is OpenSquareBracketChar or DoubleQuoteChar or BacktickChar) &&
+            var isQuotedIdentifierDelimiter = currentChar is OpenSquareBracketChar or DoubleQuoteChar ||
+                IsBacktickIdentifierDelimiter(currentChar, state.Dialect);
+            if (isQuotedIdentifierDelimiter &&
                 ParseQuotedIdentifier(sql, buffer, ref state))
             {
                 return;
@@ -1035,10 +1092,13 @@ internal static partial class SqlProcessor
                 (state.NextIsSummaryName && currentChar == DotChar);
 
             // A password is the next token, unless this is the start of a quoted one which is not terminated,
-            // or the equals sign of PASSWORD = password.
+            // the equals sign of PASSWORD = password, or a parenthesis opening a SQLite ATTACH key expression.
             if (state.NextIsPassword &&
-                currentChar is not (DoubleQuoteChar or BacktickChar or OpenSquareBracketChar) &&
-                !(currentChar == EqualsChar && state.PreviousWord == SqlWord.PasswordKeyword))
+                !isQuotedIdentifierDelimiter &&
+                !(currentChar == EqualsChar && state.PreviousWord is SqlWord.PasswordKeyword or SqlWord.Key or SqlWord.Rekey or SqlWord.Hexkey or SqlWord.Hexrekey or SqlWord.Textkey or SqlWord.Textrekey) &&
+                !(currentChar == OpenParenChar &&
+                  ((state.Dialect == SqlDialect.Sqlite && (state.Statement & StatementContext.SqliteAttachStatement) != 0) ||
+                   state.PreviousWord is SqlWord.Key or SqlWord.Rekey or SqlWord.Hexkey or SqlWord.Hexrekey or SqlWord.Textkey or SqlWord.Textrekey)))
             {
                 state.Pending = PendingToken.None;
             }
@@ -1049,14 +1109,43 @@ internal static partial class SqlProcessor
                 state.Pending = capturesNextName ? PendingToken.SummaryName : PendingToken.None;
             }
 
-            if (state.TracksAccounts && state.InLoginOrUserStatement)
+            if (state.TracksAccounts &&
+                (state.InLoginOrUserStatement || (state.Statement & StatementContext.DefaultPrivilegeTargets) != 0))
             {
                 ParseLoginOrUserStatementCharacter(currentChar, ref state);
+            }
+
+            if (state.TracksAccounts && currentChar == CommaChar &&
+                state.PreviousWord == SqlWord.Password &&
+                (state.Statement & StatementContext.PasswordList) != 0)
+            {
+                state.Pending = PendingToken.Password;
+            }
+
+            if (state.TracksAccounts && state.Dialect == SqlDialect.Sqlite &&
+                currentChar is EqualsChar or OpenParenChar)
+            {
+                // The pragma name ends before its value. A later KEY identifier is not another directive.
+                state.Statement &= ~StatementContext.SqlitePragmaStatement;
             }
 
             if (state.TracksAccounts && currentChar == SemicolonChar)
             {
                 state.Statement = StatementContext.None;
+                state.SqliteAttachAsSeen = false;
+                state.SqliteAttachParenthesisDepth = 0;
+            }
+            else if (state.TracksAccounts && state.Dialect == SqlDialect.Sqlite &&
+                     (state.Statement & StatementContext.SqliteAttachStatement) != 0)
+            {
+                if (currentChar == OpenParenChar)
+                {
+                    state.SqliteAttachParenthesisDepth++;
+                }
+                else if (currentChar == CloseParenChar && state.SqliteAttachParenthesisDepth > 0)
+                {
+                    state.SqliteAttachParenthesisDepth--;
+                }
             }
 
             // Punctuation is between the words around it, which are then not next to each other (e.g. alter, user).
@@ -1178,7 +1267,22 @@ internal static partial class SqlProcessor
         }
 
         state.ParsePosition = end + 1;
-        state.Pending = captureNextPartOfName ? PendingToken.SummaryName : PendingToken.None;
+
+        // SQLite accepts delimited pragma names. Only the pragma name can introduce a key value;
+        // quoted schema names in ATTACH remain ordinary identifiers.
+        var isSqliteKeyPragma = state.Dialect == SqlDialect.Sqlite &&
+            (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+            !state.NextIsPassword &&
+            length > 2 &&
+            IsSqliteKeyWord(ClassifyWord(sql.Slice(start + 1, length - 2)));
+        if (isSqliteKeyPragma)
+        {
+            word = SqlWord.Key;
+        }
+
+        state.Pending = isSqliteKeyPragma
+            ? PendingToken.Password
+            : captureNextPartOfName ? PendingToken.SummaryName : PendingToken.None;
         state.PreviousTokenStartPosition = start;
         state.PreviousTokenEndPosition = end + 1;
         PushWord(word, ref state);
@@ -1221,7 +1325,7 @@ internal static partial class SqlProcessor
     {
         while (position < sql.Length)
         {
-            if (sql[position] is SpaceChar or TabChar or CarriageReturnChar or NewLineChar)
+            if (IsWhitespace(sql[position], dialect))
             {
                 position++;
                 continue;
@@ -1251,11 +1355,20 @@ internal static partial class SqlProcessor
     /// </returns>
     private static int FindQuotedIdentifierEnd(ReadOnlySpan<char> sql, int start, ref ParseState state) => sql[start] switch
     {
-        OpenSquareBracketChar when !state.UseTripleQuotedLiterals => FindBracketedIdentifierEnd(sql, start, ref state),
-        BacktickChar => FindDelimitedIdentifierEnd(sql, start, BacktickChar, Has(state.Dialect, SqlDialect.BackslashEscapedIdentifiers), ref state.NoTerminatingBacktickQuotedIdentifierAhead),
-        DoubleQuoteChar when !Has(state.Dialect, SqlDialect.DoubleQuotedStrings) => FindDelimitedIdentifierEnd(sql, start, DoubleQuoteChar, false, ref state.NoTerminatingDoubleQuotedIdentifierAhead),
+        OpenSquareBracketChar when !state.UseTripleQuotedLiterals && !Has(state.Dialect, SqlDialect.NoBracketedIdentifiers) => FindBracketedIdentifierEnd(sql, start, ref state),
+        BacktickChar when IsBacktickIdentifierDelimiter(BacktickChar, state.Dialect) =>
+            FindDelimitedIdentifierEnd(sql, start, BacktickChar, Has(state.Dialect, SqlDialect.BackslashEscapedIdentifiers), ref state.NoTerminatingBacktickQuotedIdentifierAhead),
+        DoubleQuoteChar when !Has(state.Dialect, SqlDialect.DoubleQuotedStrings) ||
+                             (state.Dialect == SqlDialect.Sqlite &&
+                              (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+                              !state.NextIsPassword) =>
+            FindDelimitedIdentifierEnd(sql, start, DoubleQuoteChar, false, ref state.NoTerminatingDoubleQuotedIdentifierAhead),
         _ => -1,
     };
+
+    // PostgreSQL permits the backtick as part of an operator name.
+    private static bool IsBacktickIdentifierDelimiter(char c, SqlDialect dialect) =>
+        c == BacktickChar && dialect != SqlDialect.PostgreSql;
 
     private static int FindDelimitedIdentifierEnd(ReadOnlySpan<char> sql, int start, char delimiter, bool backslashEscapes, ref bool noTerminatingIdentifierAhead)
     {
@@ -1528,7 +1641,8 @@ internal static partial class SqlProcessor
                 {
                     if (c == DollarChar &&
                         !IsWordChar(previous) &&
-                        previous is not (SingleQuoteChar or DoubleQuoteChar or BacktickChar or DollarChar or CloseParenChar) &&
+                        previous is not (SingleQuoteChar or DoubleQuoteChar or DollarChar or CloseParenChar) &&
+                        !IsBacktickIdentifierDelimiter(previous, dialect) &&
                         TryFindDollarQuotedLiteralEnd(content, i, dialect, out _))
                     {
                         return true;
@@ -1564,9 +1678,9 @@ internal static partial class SqlProcessor
                         end = FindStringLiteralEnd(sql, i, dialect, out _);
                         if (end < 0)
                         {
-                            // The string is not terminated, so nothing after it can be outside a string.
+                            // A missing or ambiguous end does not establish a closing bracket outside the literal.
                             lookaheadLength += sql.Length - start;
-                            return false;
+                            return end == UnknownLiteralEnd ? null : false;
                         }
 
                         i = end;
@@ -1870,7 +1984,8 @@ internal static partial class SqlProcessor
             return state.PreviousKeywordEndPosition != start;
         }
 
-        if (previousChar is CloseParenChar or CloseSquareBracketChar or DoubleQuoteChar or BacktickChar)
+        if (previousChar is CloseParenChar or CloseSquareBracketChar or DoubleQuoteChar ||
+            IsBacktickIdentifierDelimiter(previousChar, state.Dialect))
         {
             return true;
         }
@@ -1898,12 +2013,19 @@ internal static partial class SqlProcessor
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsWhitespace(char value, SqlDialect dialect) =>
+        value is SpaceChar or TabChar or CarriageReturnChar or NewLineChar ||
+        ((value is FormFeedChar or ByteOrderMarkChar) && dialect == SqlDialect.Sqlite);
+
     private static bool ParseWhitespace(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
     {
         var start = state.ParsePosition;
 #if NET
+        // SQLite treats form feed and a BOM encountered at a token boundary as whitespace.
         var remaining = sql.Slice(start);
-        var length = remaining.IndexOfAnyExcept(WhitespaceSearchValues);
+        var whitespace = state.Dialect == SqlDialect.Sqlite ? SqliteWhitespaceSearchValues : WhitespaceSearchValues;
+        var length = remaining.IndexOfAnyExcept(whitespace);
         if (length == 0)
         {
             return false;
@@ -1917,8 +2039,7 @@ internal static partial class SqlProcessor
         var i = start;
         while (i < sql.Length)
         {
-            var currentChar = sql[i];
-            if (currentChar is not (SpaceChar or TabChar or CarriageReturnChar or NewLineChar))
+            if (!IsWhitespace(sql[i], state.Dialect))
             {
                 break;
             }
@@ -2006,7 +2127,7 @@ internal static partial class SqlProcessor
     private static int FindLineCommentEnd(ReadOnlySpan<char> sql, int start, SqlDialect dialect)
     {
         var next = start + 1;
-        var lineBreakIndex = Has(dialect, SqlDialect.MySqlComments)
+        var lineBreakIndex = Has(dialect, SqlDialect.MySqlComments) || dialect == SqlDialect.Sqlite
             ? sql.Slice(next).IndexOf(NewLineChar)
 #if NET
             : sql.Slice(next).IndexOfAny(LineBreakSearchValues);
@@ -2074,13 +2195,18 @@ internal static partial class SqlProcessor
                    SanitizeQuotedLiteral(sql, buffer, ref state, SingleQuoteChar);
         }
 
-        // MySQL/MariaDB and GoogleSQL (the same dialects for which DoubleQuotedStrings is set) also treat a
-        // double-quoted value as a string literal unless the ANSI_QUOTES sql_mode is enabled.
-        // The other dialects supported here use '"' exclusively to delimit a quoted identifier
-        // (e.g. "columnName"), so this must remain gated on the dialect flag: otherwise a quoted
-        // identifier in those dialects would be misidentified as a literal and redacted, and
-        // conversely a MySQL/MariaDB double-quoted literal would leak into the sanitized SQL
-        // verbatim (it is never recognized as an identifier or literal by any other check here).
+        // MySQL/MariaDB, GoogleSQL, SQL Server, SQLite, and Firebird can treat double-quoted
+        // tokens as string literals. Their mode or dialect is not always available here, so redact
+        // the token even when it could be an identifier. A quoted SQLite PRAGMA name is known to be
+        // an identifier; let its directive parser retain it and recognize key pragmas.
+        if (currentChar == DoubleQuoteChar &&
+            state.Dialect == SqlDialect.Sqlite &&
+            (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+            !state.NextIsPassword)
+        {
+            return false;
+        }
+
         return currentChar == DoubleQuoteChar &&
                Has(state.Dialect, SqlDialect.DoubleQuotedStrings) &&
                SanitizeQuotedLiteral(sql, buffer, ref state, DoubleQuoteChar);
@@ -2119,7 +2245,10 @@ internal static partial class SqlProcessor
     /// The number of characters which precede the opening quote and are part of the literal
     /// (e.g. the <c>N</c> of the Unicode literal <c>N'foo'</c>).
     /// </param>
-    /// <returns>The index of the closing quote, or -1 if the literal is not terminated.</returns>
+    /// <returns>
+    /// The index of the closing quote, -1 if the literal is not terminated, or <see cref="UnknownLiteralEnd"/>
+    /// if the MySQL session mode makes the literal boundary ambiguous.
+    /// </returns>
     private static int FindStringLiteralEnd(ReadOnlySpan<char> sql, int quotePosition, SqlDialect dialect, out int prefixLength)
     {
         prefixLength = 0;
@@ -2215,7 +2344,10 @@ internal static partial class SqlProcessor
     /// <summary>
     /// Finds the end of the quoted literal whose opening delimiter is at <paramref name="quotePosition"/>.
     /// </summary>
-    /// <returns>The index of the closing delimiter, or -1 if the literal is not terminated.</returns>
+    /// <returns>
+    /// The index of the closing delimiter, -1 if the literal is not terminated, or <see cref="UnknownLiteralEnd"/>
+    /// if the MySQL session mode makes the literal boundary ambiguous.
+    /// </returns>
     private static int FindQuotedLiteralEnd(ReadOnlySpan<char> sql, int quotePosition, char delimiter, SqlDialect dialect)
     {
         // GoogleSQL also has triple-quoted literals ('''...''' and """..."""), in which a quote does not
@@ -2242,16 +2374,17 @@ internal static partial class SqlProcessor
 
             searchPos += quoteIndex;
 
-            // Skip a backslash-escaped delimiter (\' or \"). MySQL/MariaDB (with the default
-            // NO_BACKSLASH_ESCAPES disabled) treat a backslash as a string escape character in
-            // both single- and double-quoted literals, as does PostgreSQL in an escape string
-            // (E'...'), so a delimiter preceded by an odd number of backslashes does not terminate
-            // the literal. Without this a value such as 'a\'secret' would be incorrectly parsed and
-            // the trailing "secret" copied into the sanitized SQL verbatim. This is gated on the
-            // dialect because '\' is not an escape in the other engines, where treating it as one
-            // would instead cause a doubled-quote-escaped literal to be incorrectly parsed.
-            if (Has(dialect, SqlDialect.BackslashEscapes) && IsBackslashEscaped(sql, searchPos, quotePosition))
+            // An odd number of backslashes before a quote changes its meaning in MySQL and
+            // PostgreSQL ordinary strings when their session modes differ. The setting is unknown
+            // here, so omit the remainder. PostgreSQL E'...' strings always use backslash escapes.
+            if ((Has(dialect, SqlDialect.BackslashEscapes) || dialect == SqlDialect.PostgreSql) &&
+                IsBackslashEscaped(sql, searchPos, quotePosition))
             {
+                if (dialect == SqlDialect.PostgreSql || Has(dialect, SqlDialect.MySqlComments))
+                {
+                    return UnknownLiteralEnd;
+                }
+
                 searchPos += 1;
                 continue;
             }
@@ -2857,6 +2990,9 @@ internal static partial class SqlProcessor
         // The number of characters which have been read in total looking for the bracket which ends a list of values.
         public int BracketLookaheadLength; // 4 bytes
 
+        // Parentheses can contain an expression or subquery in SQLite ATTACH's schema alias.
+        public int SqliteAttachParenthesisDepth;
+
         // The position after the most recent literal which was sanitized in the main loop, or zero if there was none.
         public int LastLiteralEnd; // 4 bytes
 
@@ -2865,11 +3001,15 @@ internal static partial class SqlProcessor
         // Set while finding the end of a bracket which could be a name or a list of values, if which could not be worked out.
         public bool RedactRemainder; // 1 byte
 
+        // When an ATTACH KEY clause cannot be separated from an expression alias, omit its query details.
+        public bool SuppressQuery;
+        public bool SqliteAttachAsSeen;
+
         // What the next token is expected to be.
         public PendingToken Pending; // 1 byte (enum, underlying byte)
 
         // The kinds of statement which the parser is in.
-        public StatementContext Statement; // 1 byte (enum, underlying byte)
+        public StatementContext Statement; // 2 bytes (enum, underlying ushort)
 
         /// <summary>
         /// The dialect of the source database.

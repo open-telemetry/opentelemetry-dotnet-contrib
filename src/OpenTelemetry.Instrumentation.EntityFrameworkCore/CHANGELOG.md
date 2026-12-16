@@ -12,6 +12,10 @@
 * Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
+* Improve SQL query sanitization across supported providers and omit query
+  text when the provider is unknown.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0-beta.2
 
 Released 2026-Nov-18

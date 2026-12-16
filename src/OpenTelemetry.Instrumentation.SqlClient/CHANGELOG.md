@@ -12,6 +12,9 @@
   queries that match the internal propagation query.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
+* Improve sanitization of credentials and quoted text in SQL queries.
+  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+
 ## 1.21.0
 
 Released 2026-Nov-11
