@@ -298,9 +298,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         public void TrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
         {
+            // The weak table keeps one entry for the lifetime of the command.
+            // Resolve it before taking the gate that protects its activity state and pending index.
+            var activities = this.activeCommands.GetValue(command, static _ => new());
             lock (this.gate)
             {
-                var activities = this.activeCommands.GetValue(command, static _ => new());
                 activities.Add(commandId, activity);
                 if (activities.PendingNode.List == null)
                 {
@@ -357,13 +359,13 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         private PendingActivity? TakeCommandActivities(DbCommand command, Guid commandId)
         {
+            if (!this.activeCommands.TryGetValue(command, out var activities))
+            {
+                return null;
+            }
+
             lock (this.gate)
             {
-                if (!this.activeCommands.TryGetValue(command, out var activities))
-                {
-                    return null;
-                }
-
                 var pending = activities.Take(commandId);
                 if (pending != null)
                 {
