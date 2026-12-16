@@ -180,10 +180,12 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref this.availableBuffers, null) == null)
+        if (this.availableBuffers == null)
         {
             return;
         }
+
+        this.availableBuffers = null;
 
         try
         {
