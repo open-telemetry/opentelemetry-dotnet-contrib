@@ -77,25 +77,30 @@ internal sealed class GcpResourceDetector : IResourceDetector
         [
             new(ResourceSemanticConventions.AttributeCloudProvider, ResourceAttributeConstants.GcpCloudProviderValue),
             new(ResourceSemanticConventions.AttributeCloudAccount, platform.ProjectId),
-            new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, platform.CloudRunDetails.Zone),
             new(ResourceSemanticConventions.AttributeCloudPlatform, ResourceAttributeConstants.GcpCloudRunPlatformValue),
-            new(ResourceSemanticConventions.AttributeCloudRegion, platform.CloudRunDetails.Region),
-            new(ResourceSemanticConventions.AttributeFaasName, platform.CloudRunDetails.ServiceName),
-            new(ResourceSemanticConventions.AttributeFaasVersion, platform.CloudRunDetails.RevisionName),
         ];
 
-        AddCloudResourceId(
-            attributeList,
-            platform.ProjectId,
-            platform.CloudRunDetails.Region,
-            "services",
-            platform.CloudRunDetails.ServiceName);
-
-        // For faas.instance, use the GCE instance ID from the metadata service
-        // This is the unique ID of the compute instance that the Cloud Run service is running on
-        if (platform.GceDetails != null && !string.IsNullOrEmpty(platform.GceDetails.InstanceId))
+        if (platform.CloudRunDetails is { } details)
         {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, platform.GceDetails.InstanceId));
+            var (instanceId, metadataRegion) = ExtractCloudRunInstanceMetadata(details.MetadataJson);
+            var region = metadataRegion ?? details.Region;
+
+            attributeList.Add(new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, details.Zone));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasName, details.ServiceName));
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasVersion, details.RevisionName));
+
+            if (instanceId is { Length: > 0 })
+            {
+                attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, instanceId));
+            }
+
+            AddCloudResourceId(
+                attributeList,
+                platform.ProjectId,
+                region,
+                "services",
+                details.ServiceName);
         }
 
         return attributeList;
@@ -113,12 +118,15 @@ internal sealed class GcpResourceDetector : IResourceDetector
         // Google.Api.Gax reports CloudRunJobDetails for this platform type; GceDetails is null.
         if (platform.CloudRunJobDetails is { } details)
         {
+            var (instanceId, metadataRegion) = ExtractCloudRunInstanceMetadata(details.MetadataJson);
+            var region = metadataRegion ?? details.Region;
+
             if (details.Zone is { Length: > 0 } zone)
             {
                 attributeList.Add(new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, zone));
             }
 
-            if (details.Region is { Length: > 0 } region)
+            if (region is { Length: > 0 })
             {
                 attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region));
             }
@@ -128,10 +136,15 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 attributeList.Add(new(ResourceSemanticConventions.AttributeFaasName, jobName));
             }
 
+            if (instanceId is { Length: > 0 })
+            {
+                attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, instanceId));
+            }
+
             AddCloudResourceId(
                 attributeList,
                 platform.ProjectId,
-                details.Region,
+                region,
                 "jobs",
                 details.JobName);
         }
@@ -245,6 +258,69 @@ internal sealed class GcpResourceDetector : IResourceDetector
                     clusterLocation.Substring(0, secondHyphen)));
             }
         }
+    }
+
+    private static (string? InstanceId, string? Region) ExtractCloudRunInstanceMetadata(string? metadataJson)
+    {
+        if (metadataJson is not { Length: > 0 })
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            using var metadata = JsonDocument.Parse(metadataJson);
+            if (metadata.RootElement.ValueKind != JsonValueKind.Object
+                || !metadata.RootElement.TryGetProperty("instance", out var instance)
+                || instance.ValueKind != JsonValueKind.Object)
+            {
+                return (null, null);
+            }
+
+            string? instanceId = null;
+            if (instance.TryGetProperty("id", out var idElement))
+            {
+                if (idElement.ValueKind == JsonValueKind.String
+                    && idElement.GetString()?.Trim() is { Length: > 0 } stringId)
+                {
+                    instanceId = stringId;
+                }
+                else if (idElement.ValueKind == JsonValueKind.Number
+                    && idElement.TryGetUInt64(out var numericId))
+                {
+                    instanceId = numericId.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+
+            string? region = null;
+            if (instance.TryGetProperty("region", out var regionElement)
+                && regionElement.ValueKind == JsonValueKind.String
+                && regionElement.GetString() is { Length: > 0 } rawRegion)
+            {
+                region = ParseRegionFromMetadata(rawRegion);
+            }
+
+            return (instanceId, region);
+        }
+        catch (JsonException ex)
+        {
+            GcpResourcesEventSource.Log.ResourceAttributesExtractException(nameof(GcpResourceDetector), ex);
+            return (null, null);
+        }
+    }
+
+    private static string? ParseRegionFromMetadata(string rawRegion)
+    {
+        // Cloud Run metadata server returns instance/region as
+        // "projects/<project-number>/regions/<region>" (or with a leading "/").
+        // https://cloud.google.com/run/docs/container-contract#metadata-server
+#if NET11_0_OR_GREATER
+        var lastSlash = rawRegion.LastIndexOf('/', StringComparison.Ordinal);
+#else
+        var lastSlash = rawRegion.LastIndexOf('/');
+#endif
+        var region = (lastSlash >= 0 ? rawRegion.Substring(lastSlash + 1) : rawRegion).Trim();
+        return region.Length > 0 ? region : null;
     }
 
     private static void AddCloudResourceId(
