@@ -1096,10 +1096,11 @@ internal static partial class SqlProcessor
             // the equals sign of PASSWORD = password, or a parenthesis opening a SQLite ATTACH key expression.
             if (state.NextIsPassword &&
                 !isQuotedIdentifierDelimiter &&
-                !(currentChar == EqualsChar && state.PreviousWord is SqlWord.PasswordKeyword or SqlWord.Key or SqlWord.Rekey or SqlWord.Hexkey or SqlWord.Hexrekey or SqlWord.Textkey or SqlWord.Textrekey) &&
+                !(currentChar == EqualsChar &&
+                  (state.PreviousWord == SqlWord.PasswordKeyword || IsSqliteKeyWord(state.PreviousWord))) &&
                 !(currentChar == OpenParenChar &&
                   ((state.Dialect == SqlDialect.Sqlite && (state.Statement & StatementContext.SqliteAttachStatement) != 0) ||
-                   state.PreviousWord is SqlWord.Key or SqlWord.Rekey or SqlWord.Hexkey or SqlWord.Hexrekey or SqlWord.Textkey or SqlWord.Textrekey)))
+                   IsSqliteKeyWord(state.PreviousWord))))
             {
                 state.Pending = PendingToken.None;
             }
