@@ -26,6 +26,8 @@ public static class SqlProcessorGrammarTests
         SqlDialect.GoogleSql,
         SqlDialect.SqlServer,
         SqlDialect.Sqlite,
+        SqlDialect.PostgreSql,
+        SqlDialect.Db2,
         SqlDialect.Oracle,
         SqlDialect.Firebird,
         SqlDialect.Teradata,
@@ -91,21 +93,17 @@ public static class SqlProcessorGrammarTests
     [Property(MaxTest = MaxValue)]
     public static void GetSanitizedSql_All_Dialect_Presets_Keep_Literal_Content_Private(int firstContentSeed, int secondContentSeed, byte contextSelector)
     {
-        // Every case exercises every preset. Changing only a literal's contents must leave both outputs unchanged,
-        // even when those contents resemble comments, identifiers or the end of an IN list.
+        // Every case exercises every preset for confidentiality. Compare normalization when
+        // the literal has the same boundaries in each supported session mode.
         var firstContent = RenderLiteralContent(firstContentSeed) + FirstLiteralMarker;
         var secondContent = RenderLiteralContent(secondContentSeed) + SecondLiteralMarker;
 
         foreach (var dialect in DialectPresets)
         {
-            var renderers = LiteralRenderers(dialect, useStableMySqlQuotes: true)
-                .Select(renderer => (Render: renderer, CompareNormalization: true));
-            if (dialect == SqlDialect.MySql)
-            {
-                // Backslash-escaped quotes may cause truncation in the unknown session mode.
-                // Exercise both forms for confidentiality, and compare normalization for matching boundaries.
-                renderers = renderers.Concat(LiteralRenderers(dialect).Select(renderer => (Render: renderer, CompareNormalization: false)));
-            }
+            var renderers = LiteralRenderers(dialect)
+                .Select(renderer => (Render: renderer, CompareNormalization: true))
+                .Concat(SessionDependentLiteralRenderers(dialect)
+                    .Select(renderer => (Render: renderer, CompareNormalization: false)));
 
             foreach (var (renderLiteral, compareNormalization) in renderers)
             {
@@ -203,7 +201,7 @@ public static class SqlProcessorGrammarTests
         };
     }
 
-    private static IEnumerable<Func<string, string>> LiteralRenderers(SqlDialect dialect, bool useStableMySqlQuotes = false)
+    private static IEnumerable<Func<string, string>> LiteralRenderers(SqlDialect dialect)
     {
         if (dialect == SqlDialect.GoogleSql)
         {
@@ -217,20 +215,30 @@ public static class SqlProcessorGrammarTests
             yield return static content => "BR" + QuoteLiteral(content, '"', backslashEscapes: true, multiline: false);
             yield return static content => "b" + TripleQuotedLiteral(content, '"');
         }
-        else if (dialect == SqlDialect.MySql)
+        else if (dialect is SqlDialect.MySql or SqlDialect.PostgreSql)
         {
-            yield return content => QuoteMySqlLiteral(content, '\'', useStableMySqlQuotes);
-            yield return content => QuoteMySqlLiteral(content, '"', useStableMySqlQuotes);
+            yield return static content => QuoteLiteral(content.Replace("\\", "\\\\"), '\'');
+
+            if (dialect == SqlDialect.MySql)
+            {
+                yield return static content => QuoteLiteral(content.Replace("\\", "\\\\"), '"');
+            }
         }
         else
         {
             yield return static content => QuoteLiteral(content, '\'');
+
+            if (dialect is SqlDialect.SqlServer or SqlDialect.Sqlite or SqlDialect.Firebird or SqlDialect.Db2)
+            {
+                yield return static content => QuoteLiteral(content, '"');
+            }
         }
 
-        if (dialect == SqlDialect.Default)
+        if (dialect is SqlDialect.Default or SqlDialect.PostgreSql)
         {
             yield return static content => "E" + QuoteLiteral(content, '\'', backslashEscapes: true);
             yield return static content => "$probe$" + content.Replace("$probe$", "$ probe$") + "$probe$";
+            yield return static content => "$$" + content.Replace("$$", "$ $ ") + "$$";
         }
         else if (dialect is SqlDialect.Oracle or SqlDialect.Firebird)
         {
@@ -247,10 +255,22 @@ public static class SqlProcessorGrammarTests
         }
     }
 
-    private static string QuoteMySqlLiteral(string content, char delimiter, bool useStableQuotes) =>
-        useStableQuotes
-            ? QuoteLiteral(content.Replace("\\", "\\\\"), delimiter)
-            : QuoteLiteral(content, delimiter, backslashEscapes: true);
+    private static IEnumerable<Func<string, string>> SessionDependentLiteralRenderers(SqlDialect dialect)
+    {
+        // An odd backslash before a quote can change where the literal ends.
+        // Exercise both escape modes for confidentiality because the sanitizer can truncate.
+        if (dialect is SqlDialect.MySql or SqlDialect.PostgreSql)
+        {
+            yield return static content => QuoteLiteral(content, '\'');
+            yield return static content => QuoteLiteral(content, '\'', backslashEscapes: true);
+        }
+
+        if (dialect == SqlDialect.MySql)
+        {
+            yield return static content => QuoteLiteral(content, '"');
+            yield return static content => QuoteLiteral(content, '"', backslashEscapes: true);
+        }
+    }
 
     private static string QuoteLiteral(string content, char delimiter, bool backslashEscapes = false, bool multiline = true)
     {
