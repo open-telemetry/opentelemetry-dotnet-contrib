@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
@@ -11,25 +10,12 @@ internal static class DeferredCommandActivity
 {
     private static readonly object Gate = new();
     private static readonly ConditionalWeakTable<Activity, WeakReference<Activity>> Pending = new();
-    private static readonly bool IsCollectible = EntityFrameworkDiagnosticListener.CompletionLifetime.IsCollectible;
 
     static DeferredCommandActivity()
     {
         // A child can restore a completed command after its tracer provider is disposed.
-        if (IsCollectible)
-        {
-            CollectibleObserverLease.ObserveBeforeUnload();
-        }
-        else
-        {
-            Activity.CurrentChanged += OnCurrentChanged;
-        }
+        Activity.CurrentChanged += OnCurrentChanged;
     }
-
-    public static void StopObservingWhenIdle() => CollectibleObserverLease.ReleaseIfIdle();
-
-    public static Activity? GetAmbientParent(Activity activity) =>
-        activity.Parent ?? (IsCollectible ? AmbientPredecessor.Get(activity) : null);
 
     public static void Complete(Activity activity)
     {
@@ -40,7 +26,7 @@ internal static class DeferredCommandActivity
             return;
         }
 
-        for (var child = current; child is { IsStopped: false } && GetAmbientParent(child) is { } parent; child = parent)
+        for (var child = current; child is { IsStopped: false, Parent: { } parent }; child = parent)
         {
             if (!ReferenceEquals(activity, parent))
             {
@@ -53,22 +39,14 @@ internal static class DeferredCommandActivity
                 activity.SetEndTime(DateTime.UtcNow);
             }
 
-            if (IsCollectible)
-            {
-                CollectibleObserverLease.Retain(child);
-            }
-
             var pendingEntry = new WeakReference<Activity>(child);
             Pending.Add(activity, pendingEntry);
 
             // A stop on another thread might already have restored the command.
             // If the observer did not claim it, let the completion path stop it.
-            if (child.IsStopped && TryTakePending(activity, pendingEntry, out var lease))
+            if (child.IsStopped && TryTakePending(activity, pendingEntry))
             {
-                using (lease)
-                {
-                    Stop(activity);
-                }
+                Stop(activity);
             }
 
             return;
@@ -102,15 +80,10 @@ internal static class DeferredCommandActivity
         }
     }
 
-    private static bool TryTakePending(
-        Activity activity,
-        WeakReference<Activity>? expectedEntry,
-        out CollectibleObserverLease? lease)
+    private static bool TryTakePending(Activity activity, WeakReference<Activity>? expectedEntry)
     {
         lock (Gate)
         {
-            lease = null;
-
             // A different callback may already have deferred this command to a new child.
             if (!Pending.TryGetValue(activity, out var entry)
                 || (expectedEntry != null && !ReferenceEquals(expectedEntry, entry)))
@@ -118,13 +91,7 @@ internal static class DeferredCommandActivity
                 return false;
             }
 
-            _ = Pending.Remove(activity);
-            if (IsCollectible && entry.TryGetTarget(out var child))
-            {
-                lease = CollectibleObserverLease.TakeUnderLock(child);
-            }
-
-            return true;
+            return Pending.Remove(activity);
         }
     }
 
@@ -173,24 +140,18 @@ internal static class DeferredCommandActivity
             {
                 // Activity.Stop can restore its start-time ambient predecessor even
                 // if the child detached or selected a different trace parent.
-                _ = TryTakePending(activity, expectedEntry: null, out var restorationLease);
-                using (restorationLease)
+                _ = TryTakePending(activity, expectedEntry: null);
+                if (ReferenceEquals(Activity.Current, activity))
                 {
-                    if (ReferenceEquals(Activity.Current, activity))
-                    {
-                        RestoreParent(activity);
-                    }
+                    RestoreParent(activity);
                 }
             }
             else if (Pending.TryGetValue(activity, out var childReference)
                 && (!childReference.TryGetTarget(out var child) || child.IsStopped)
-                && TryTakePending(activity, childReference, out var completionLease))
+                && TryTakePending(activity, childReference))
             {
-                using (completionLease)
-                {
-                    // An earlier observer may have selected a different live child.
-                    Complete(activity);
-                }
+                // An earlier observer may have selected a different live child.
+                Complete(activity);
             }
         }
         catch (Exception ex)
@@ -208,112 +169,5 @@ internal static class DeferredCommandActivity
 
         // Start calls MoveNext synchronously. This callback never registers a continuation.
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new NotSupportedException();
-    }
-
-    private static class AmbientPredecessor
-    {
-        // DiagnosticSource saves the ambient activity even when the new activity has an
-        // explicit trace parent. Use the same predecessor that Activity.Stop will restore.
-        // https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Diagnostics.DiagnosticSource/src/System/Diagnostics/Activity.cs
-        private static readonly FieldInfo? PreviousActiveActivity =
-            typeof(Activity).GetField("_previousActiveActivity", BindingFlags.Instance | BindingFlags.NonPublic);
-
-        internal static Activity? Get(Activity activity) => PreviousActiveActivity?.FieldType == typeof(Activity)
-            ? (Activity?)PreviousActiveActivity.GetValue(activity)
-            : null;
-    }
-
-    private sealed class CollectibleObserverLease : IDisposable
-    {
-        private static readonly ConditionalWeakTable<Activity, CollectibleObserverLease> Leases = new();
-        private static readonly EventHandler<ActivityChangedEventArgs> Handler = OnCurrentChanged;
-        private static int leaseCount;
-        private static bool observing;
-
-        ~CollectibleObserverLease() => Release();
-
-        public void Dispose()
-        {
-            GC.SuppressFinalize(this);
-            Release();
-        }
-
-        internal static void ObserveBeforeUnload()
-        {
-            lock (Gate)
-            {
-                if (!EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
-                {
-                    ObserveUnderLock();
-                }
-            }
-        }
-
-        internal static void Retain(Activity child)
-        {
-            lock (Gate)
-            {
-                // An abandoned child can be collected without pinning its instrumentation.
-                CollectibleObserverLease? lease = new();
-                leaseCount++;
-                try
-                {
-                    Leases.Add(child, lease);
-                    lease = null;
-                }
-                finally
-                {
-                    lease?.Dispose();
-                }
-
-                // A completion already in progress can defer after the unload callback ran.
-                ObserveUnderLock();
-            }
-        }
-
-        internal static CollectibleObserverLease? TakeUnderLock(Activity child)
-        {
-            if (Leases.TryGetValue(child, out var lease))
-            {
-                _ = Leases.Remove(child);
-            }
-
-            return lease;
-        }
-
-        internal static void ReleaseIfIdle()
-        {
-            lock (Gate)
-            {
-                ReleaseIfIdleUnderLock();
-            }
-        }
-
-        private static void Release()
-        {
-            lock (Gate)
-            {
-                leaseCount--;
-                ReleaseIfIdleUnderLock();
-            }
-        }
-
-        private static void ObserveUnderLock()
-        {
-            if (!observing)
-            {
-                Activity.CurrentChanged += Handler;
-                observing = true;
-            }
-        }
-
-        private static void ReleaseIfIdleUnderLock()
-        {
-            if (observing && leaseCount == 0 && EntityFrameworkDiagnosticListener.CompletionLifetime.IsUnloading)
-            {
-                Activity.CurrentChanged -= Handler;
-                observing = false;
-            }
-        }
     }
 }

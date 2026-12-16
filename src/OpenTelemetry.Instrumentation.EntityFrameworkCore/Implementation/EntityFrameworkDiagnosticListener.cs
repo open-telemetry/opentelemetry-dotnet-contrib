@@ -21,11 +21,11 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
     internal const string EntityFrameworkCoreCommandError = "Microsoft.EntityFrameworkCore.Database.Command.CommandError";
 
     internal static readonly Version SemanticConventionsVersion = new(1, 24, 0);
-    internal static readonly ActivitySource ActivitySource = CompletionLifetime.CreateActivitySource(SemanticConventionsVersion);
+    internal static readonly ActivitySource ActivitySource = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersion);
 
     private static readonly Version SemanticConventionsVersionNew = new(1, 45, 0);
-    private static readonly ActivitySource ActivitySourceNew = CompletionLifetime.CreateActivitySource(SemanticConventionsVersionNew);
-    private static readonly ActivitySource ActivitySourceBoth = CompletionLifetime.CreateActivitySource(null);
+    private static readonly ActivitySource ActivitySourceNew = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(SemanticConventionsVersionNew);
+    private static readonly ActivitySource ActivitySourceBoth = ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(null);
     private static readonly string ActivityName = ActivitySource.Name + ".Execute";
 
     private readonly PropertyFetcher<DbCommand> commandFetcher = new("Command");
@@ -42,7 +42,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         this.options = options ?? new EntityFrameworkInstrumentationOptions();
 
         // The source owns completion for commands that outlive their TracerProvider.
-        this.completionListener = CompletionLifetime.GetCompletionListener(source);
+        this.completionListener = CompletionListener.GetOrCreate(source);
     }
 
     public override bool SupportsNullActivity => true;
@@ -63,20 +63,13 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         || ReferenceEquals(source, ActivitySourceNew)
         || ReferenceEquals(source, ActivitySourceBoth);
 
-    private static void DiscardCommandActivity(Activity activity, bool deferUntilChildStops = false)
+    private static void DiscardCommandActivity(Activity activity)
     {
         if (activity.Id != null && !activity.IsStopped)
         {
             activity.IsAllDataRequested = false;
             activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
-            if (deferUntilChildStops)
-            {
-                DeferredCommandActivity.Complete(activity);
-            }
-            else
-            {
-                DeferredCommandActivity.Stop(activity);
-            }
+            DeferredCommandActivity.Stop(activity);
         }
     }
 
@@ -108,11 +101,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
         try
         {
-            if (CompletionLifetime.IsCollectible)
-            {
-                CollectibleActivityRestoration.Track(activity);
-            }
-
             activity.Start();
 
             var connection = command.Connection;
@@ -126,10 +114,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 return;
             }
 
-            if (!this.completionListener.TryTrackCommandActivity(command, commandId, activity))
-            {
-                DiscardCommandActivity(activity);
-            }
+            this.completionListener.TrackCommandActivity(command, commandId, activity);
         }
         catch
         {
@@ -251,72 +236,13 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         this.AddTag(activity, (SemanticConventions.AttributeDbSystem, SemanticConventions.AttributeDbSystemName), values);
     }
 
-    internal static class CompletionLifetime
-    {
-        private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> CompletionListeners = new();
-
-        static CompletionLifetime()
-        {
-            if (EntityFrameworkLoadContext.IsCollectible)
-            {
-                EntityFrameworkLoadContext.RegisterCleanup(ReleaseSubscriptions);
-            }
-        }
-
-        internal static bool IsCollectible => EntityFrameworkLoadContext.IsCollectible;
-
-        internal static bool IsUnloading => EntityFrameworkLoadContext.IsUnloading;
-
-        // Initialize this holder before ActivitySource calls external listeners. The unload
-        // callback can then run independently of the EF listener's static initialization.
-        internal static ActivitySource CreateActivitySource(Version? version) =>
-            ActivitySourceFactory.Create<EntityFrameworkDiagnosticListener>(version);
-
-        internal static CompletionListener GetCompletionListener(DiagnosticListener source)
-        {
-            var listener = CompletionListeners.GetValue(source, static diagnosticListener => new(() => new(diagnosticListener))).Value;
-            if (IsUnloading)
-            {
-                // Unloading can start while Lazy is still publishing the subscription.
-                _ = CompletionListeners.Remove(source);
-                listener.ReleaseOnUnload();
-            }
-
-            return listener;
-        }
-
-        private static void ReleaseSubscriptions()
-        {
-            try
-            {
-                // Discarding an unfinished command can resume a detached child from an ActivityStopped callback.
-                CollectibleActivityRestoration.EnableForUnload();
-
-                // A shared EF diagnostic source can outlive every tracer provider and this assembly.
-                // The .NET runtime implements table enumeration for both assets.
-                var registrations = (IEnumerable<KeyValuePair<DiagnosticListener, Lazy<CompletionListener>>>)(object)CompletionListeners;
-                foreach (var registration in registrations)
-                {
-                    _ = CompletionListeners.Remove(registration.Key);
-                    if (registration.Value.IsValueCreated)
-                    {
-                        registration.Value.Value.ReleaseOnUnload();
-                    }
-                }
-            }
-            finally
-            {
-                DeferredCommandActivity.StopObservingWhenIdle();
-            }
-        }
-    }
-
     internal sealed class CompletionListener : ListenerHandler
     {
         private const int MinimumPruneThreshold = 64;
 
+        private static readonly ConditionalWeakTable<DiagnosticListener, Lazy<CompletionListener>> Listeners = new();
+
         private readonly object gate = new();
-        private readonly DiagnosticListener source;
         private readonly LinkedList<WeakReference<CommandActivities>> pendingCommands = new();
 
         // A shared completion listener can outlive the collectible types of its payloads.
@@ -328,21 +254,20 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         private readonly ConditionalWeakTable<DbCommand, CommandActivities> activeCommands = new();
 #endif
 
-        private IDisposable? subscription;
         private volatile bool hasPendingCommands;
         private int pruneThreshold = MinimumPruneThreshold;
 
         public CompletionListener(DiagnosticListener source)
             : base(source.Name)
         {
-            this.source = source;
-            if (!CompletionLifetime.IsCollectible)
-            {
-                _ = this.Subscribe();
-            }
+            var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
+            _ = source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
         }
 
         public override bool SupportsNullActivity => true;
+
+        public static CompletionListener GetOrCreate(DiagnosticListener source) =>
+            Listeners.GetValue(source, static diagnosticListener => new(() => new(diagnosticListener))).Value;
 
         public override void OnEventWritten(string name, object? payload)
         {
@@ -364,14 +289,9 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             // all spans for this command in reverse order so a later span never reattaches a stopped one.
             for (var pending = this.TakeCommandActivities(command, commandId); pending != null; pending = pending.Previous)
             {
-                if (pending.Activity is not { } activity)
-                {
-                    continue;
-                }
-
                 try
                 {
-                    this.CompleteActivity(activity, name, payload);
+                    this.CompleteActivity(pending.Activity, name, payload);
                 }
                 catch (Exception ex)
                 {
@@ -380,16 +300,10 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             }
         }
 
-        public bool TryTrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
+        public void TrackCommandActivity(DbCommand command, Guid commandId, Activity activity)
         {
-            bool subscribeWhilePending;
             lock (this.gate)
             {
-                if (CompletionLifetime.IsUnloading)
-                {
-                    return false;
-                }
-
                 var activities = this.activeCommands.GetValue(command, static _ => new());
                 activities.Add(commandId, activity);
                 if (activities.PendingNode.List == null)
@@ -406,187 +320,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 }
 
                 this.hasPendingCommands = true;
-                subscribeWhilePending = CompletionLifetime.IsCollectible && this.subscription == null;
-            }
-
-            if (subscribeWhilePending)
-            {
-                try
-                {
-                    this.SubscribeWhilePending();
-                }
-                finally
-                {
-                    // Unload can stop the tracked activity while the subscription is being published.
-                    if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
-                    {
-                        DeferredCommandActivity.Stop(activity);
-                    }
-                }
-            }
-
-            return true;
-        }
-
-        public void ReleaseOnUnload()
-        {
-            var current = Activity.Current;
-            var threadId = Environment.CurrentManagedThreadId;
-            List<PendingActivity>? unfinished = null;
-            IDisposable? subscriptionToDispose;
-            lock (this.gate)
-            {
-                // Claim unfinished executions in reverse order so nested spans unwind first.
-                for (var entry = this.pendingCommands.Last; entry != null;)
-                {
-                    var previous = entry.Previous;
-                    if (!entry.Value.TryGetTarget(out var command))
-                    {
-                        this.pendingCommands.Remove(entry);
-                    }
-                    else if (this.subscription != null && !command.ContainsInCurrentFlow(current, threadId))
-                    {
-                        // Another thread may have inherited the activity without owning its ambient state.
-                        if (!command.IsRetainedAfterUnload)
-                        {
-                            command.RetainAfterUnload(new AbandonedCommandCleanup(this, entry));
-                        }
-                    }
-                    else
-                    {
-                        if (command.TakeAll() is { } activities)
-                        {
-                            (unfinished ??= []).Add(activities);
-                        }
-
-                        this.pendingCommands.Remove(entry);
-                    }
-
-                    entry = previous;
-                }
-
-                subscriptionToDispose = this.DetachSubscriptionWhenIdle();
-            }
-
-            try
-            {
-                if (unfinished == null)
-                {
-                    return;
-                }
-
-                foreach (var activities in unfinished)
-                {
-                    for (var pending = activities; pending != null; pending = pending.Previous)
-                    {
-                        if (pending.Activity is not { } activity)
-                        {
-                            continue;
-                        }
-
-                        try
-                        {
-                            DiscardCommandActivity(activity, deferUntilChildStops: true);
-                        }
-                        catch (Exception ex)
-                        {
-                            EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, nameof(this.ReleaseOnUnload), ex);
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                subscriptionToDispose?.Dispose();
-            }
-        }
-
-        private IDisposable Subscribe()
-        {
-            var observer = new DiagnosticSourceListener(this, EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent);
-            return this.source.Subscribe(observer, (name, _, _) => IsCompletionEvent(name) && this.HasPendingCommands());
-        }
-
-        private void SubscribeWhilePending()
-        {
-            // Subscribing can call external code. It may unload the context or complete a
-            // command before Subscribe returns, so adopt the token only if still needed.
-            var candidate = this.Subscribe();
-            lock (this.gate)
-            {
-                if (!CompletionLifetime.IsUnloading && this.hasPendingCommands && this.subscription == null)
-                {
-                    this.subscription = candidate;
-                    return;
-                }
-            }
-
-            candidate.Dispose();
-        }
-
-        private void UpdatePendingCommands()
-        {
-            // A retained token also owns older observers. Release the collectible
-            // subscription when the last command completes, including after disposal.
-            this.DetachSubscriptionWhenIdle()?.Dispose();
-        }
-
-        private IDisposable? DetachSubscriptionWhenIdle()
-        {
-            this.hasPendingCommands = this.pendingCommands.Count != 0;
-            if (this.hasPendingCommands)
-            {
-                return null;
-            }
-
-            var idleSubscription = this.subscription;
-            this.subscription = null;
-            return idleSubscription;
-        }
-
-        private bool MightStillOwnCommand(LinkedListNode<WeakReference<CommandActivities>> entry)
-        {
-            if (!Monitor.TryEnter(this.gate))
-            {
-                return true;
-            }
-
-            try
-            {
-                return entry.List == this.pendingCommands;
-            }
-            finally
-            {
-                Monitor.Exit(this.gate);
-            }
-        }
-
-        private void ReleaseAbandonedCommand(LinkedListNode<WeakReference<CommandActivities>> entry)
-        {
-            IDisposable? subscriptionToDispose;
-            lock (this.gate)
-            {
-                if (entry.List != this.pendingCommands)
-                {
-                    return;
-                }
-
-                if (entry.Value.TryGetTarget(out var command))
-                {
-                    _ = command.TakeAll();
-                }
-
-                this.pendingCommands.Remove(entry);
-                subscriptionToDispose = this.DetachSubscriptionWhenIdle();
-            }
-
-            try
-            {
-                subscriptionToDispose?.Dispose();
-            }
-            catch (Exception ex)
-            {
-                EntityFrameworkInstrumentationEventSource.Log.UnknownErrorProcessingEvent(this.SourceName, nameof(this.ReleaseAbandonedCommand), ex);
             }
         }
 
@@ -606,7 +339,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                     this.pendingCommands.RemoveFirst();
                 }
 
-                this.UpdatePendingCommands();
+                this.hasPendingCommands = this.pendingCommands.Count != 0;
                 return this.hasPendingCommands;
             }
         }
@@ -639,7 +372,7 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 if (pending != null)
                 {
                     this.pendingCommands.Remove(activities.PendingNode);
-                    this.UpdatePendingCommands();
+                    this.hasPendingCommands = this.pendingCommands.Count != 0;
                 }
 
                 return pending;
@@ -680,28 +413,12 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
 
             public PropertyFetcher<Exception> Exception { get; } = new(nameof(Exception));
         }
-
-        private sealed class AbandonedCommandCleanup(CompletionListener listener, LinkedListNode<WeakReference<CommandActivities>> entry)
-        {
-            ~AbandonedCommandCleanup()
-            {
-                // A custom subscription can run application code when disposed.
-                if (listener.MightStillOwnCommand(entry))
-                {
-                    _ = ThreadPool.UnsafeQueueUserWorkItem(static state => ((AbandonedCommandCleanup)state!).Release(), this);
-                }
-            }
-
-            private void Release() => listener.ReleaseAbandonedCommand(entry);
-        }
     }
 
     private sealed class CommandActivities
     {
         private Guid id;
         private PendingActivity? latest;
-        private ConditionalWeakTable<Activity, object>? retainedActivities;
-        private int trackingThreadId;
 
         public CommandActivities()
         {
@@ -709,8 +426,6 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
         }
 
         public LinkedListNode<WeakReference<CommandActivities>> PendingNode { get; }
-
-        public bool IsRetainedAfterUnload => this.retainedActivities != null;
 
         public void Add(Guid commandId, Activity activity)
         {
@@ -721,80 +436,26 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
                 this.latest = null;
             }
 
-            if (this.latest == null && CompletionLifetime.IsCollectible)
-            {
-                this.trackingThreadId = Environment.CurrentManagedThreadId;
-            }
-
             this.latest = new PendingActivity(activity, this.latest);
         }
 
-        public PendingActivity? Take(Guid commandId) => this.id == commandId ? this.TakeAll() : null;
-
-        public bool ContainsInCurrentFlow(Activity? current, int threadId)
+        public PendingActivity? Take(Guid commandId)
         {
-            if (this.trackingThreadId != threadId)
+            if (this.id != commandId)
             {
-                return false;
+                return null;
             }
 
-            for (var activity = current; activity != null; activity = DeferredCommandActivity.GetAmbientParent(activity))
-            {
-                for (var pending = this.latest; pending != null; pending = pending.Previous)
-                {
-                    if (ReferenceEquals(pending.Activity, activity))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
-        }
-
-        public void RetainAfterUnload(object cleanup)
-        {
-            // Both the command owner and at least one of its activities must stay reachable.
-            this.retainedActivities = new();
-            for (var pending = this.latest; pending != null; pending = pending.Previous)
-            {
-                if (pending.Activity is { } activity)
-                {
-                    this.retainedActivities.Add(activity, cleanup);
-                    pending.Weaken(activity);
-                }
-            }
-        }
-
-        public PendingActivity? TakeAll()
-        {
             var pending = this.latest;
             this.latest = null;
-            this.retainedActivities = null;
             return pending;
         }
     }
 
     private sealed class PendingActivity(Activity activity, PendingActivity? previous)
     {
-        private object activityReference = activity;
-
-        public Activity? Activity
-        {
-            get
-            {
-                if (this.activityReference is Activity strongActivity)
-                {
-                    return strongActivity;
-                }
-
-                _ = ((WeakReference<Activity>)this.activityReference).TryGetTarget(out var target);
-                return target;
-            }
-        }
+        public Activity Activity { get; } = activity;
 
         public PendingActivity? Previous { get; } = previous;
-
-        public void Weaken(Activity target) => this.activityReference = new WeakReference<Activity>(target);
     }
 }

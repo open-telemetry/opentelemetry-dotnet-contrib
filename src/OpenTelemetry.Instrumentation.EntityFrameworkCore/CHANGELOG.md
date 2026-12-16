@@ -6,7 +6,7 @@
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 * Start command spans after the connection opens and preserve the caller's
-  trace context when commands finish or the instrumentation unloads.
+  trace context when commands finish, including after tracer provider disposal.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
 * Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
