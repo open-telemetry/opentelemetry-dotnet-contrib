@@ -547,6 +547,11 @@ internal partial class AWSSemanticConventions
         public virtual string AttributeAWSStepFunctionsActivityArn => string.Empty;
 
         /// <summary>
+        /// The name of the Kinesis stream the request targets.
+        /// </summary>
+        public virtual string AttributeAWSKinesisStreamName => string.Empty;
+
+        /// <summary>
         /// The AWS extended request ID as returned in the response header <c>x-amz-id-2</c>.
         /// </summary>
         public virtual string AttributeAWSExtendedRequestId => string.Empty;
