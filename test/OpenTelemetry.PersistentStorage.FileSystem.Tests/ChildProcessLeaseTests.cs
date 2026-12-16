@@ -109,7 +109,12 @@ public class ChildProcessLeaseTests
 
     private static Process StartChild(string directory)
     {
-        var processPath = Process.GetCurrentProcess().MainModule!.FileName;
+#if NET
+        var processPath = Environment.ProcessPath!;
+#else
+        using var current = Process.GetCurrentProcess();
+        var processPath = current.MainModule!.FileName;
+#endif
         var entryAssembly = Assembly.GetEntryAssembly()!.Location;
         var method = $"{typeof(ChildProcessLeaseTests).FullName}.{nameof(LeaseChild)}";
         var arguments = $"-noLogo -method \"{method}\"";
