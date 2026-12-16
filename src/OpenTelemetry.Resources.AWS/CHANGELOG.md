@@ -20,7 +20,7 @@
 * Add `SemanticConventionVersion.V1_46_0`, which
   `SemanticConventionVersion.Latest` now maps to. There are no changes to the
   attributes emitted by the resource detectors.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
 
 ## 1.21.0
 

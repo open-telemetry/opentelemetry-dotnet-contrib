@@ -34,7 +34,7 @@
   (`SemanticConventionVersion.V1_46_0`). Spans now use
   `faas.invocation.cold_start` instead of `faas.coldstart`, and both spans and
   the resource now use `faas.instance.id` instead of `faas.instance`.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
 
 ## 1.21.0
 
