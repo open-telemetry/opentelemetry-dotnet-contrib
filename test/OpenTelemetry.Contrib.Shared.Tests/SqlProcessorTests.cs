@@ -314,6 +314,9 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData("PRAGMA \"main\".\uFEFFkey = example", "PRAGMA \"main\".\uFEFFkey = ?")]
     [InlineData("SELECT 1;\uFEFFPRAGMA key = example", "SELECT ?;\uFEFFPRAGMA key = ?")]
     [InlineData("ATTACH DATABASE 'other.db' AS reports KEY\fexample", "ATTACH DATABASE ? AS reports KEY\f?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY opaquevalue", "ATTACH DATABASE ? AS backup KEY ?")]
+    [InlineData("PRAGMA grant . key = opaquevalue", "PRAGMA grant . key = ?")]
+    [InlineData("PRAGMA backup . key(opaquevalue); SELECT key FROM sample", "PRAGMA backup . key(?); SELECT key FROM sample")]
     public void GetSanitizedSql_SqliteCredentialSeparators_PreserveRedaction(string sql, string expected)
     {
         var result = GetSanitizedSql(sql, SqlDialect.Sqlite);

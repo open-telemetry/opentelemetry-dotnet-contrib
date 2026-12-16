@@ -502,14 +502,13 @@ internal static partial class SqlProcessor
 
         state.Statement &= ~StatementContext.LeadingAccountList;
 
-        // Another statement starts, which does not have the names of the statement which precedes it.
+        // SQLite directive identifiers can match statement keywords from other dialects.
+        // Keep the directive context until its own terminator is parsed.
         if (state.Statement != StatementContext.None && !pendingName &&
             (state.Dialect != SqlDialect.Teradata || !state.InLoginOrUserStatement) && IsStatementStart(word) &&
-            ((state.Statement & StatementContext.SqliteAttachStatement) == 0 || state.SqliteAttachParenthesisDepth == 0))
+            (state.Statement & (StatementContext.SqliteAttachStatement | StatementContext.SqlitePragmaStatement)) == 0)
         {
             EndStatementContext(word, ref state);
-            state.SqliteAttachAsSeen = false;
-            state.SqliteAttachParenthesisDepth = 0;
         }
 
         if (word == SqlWord.Grant)
