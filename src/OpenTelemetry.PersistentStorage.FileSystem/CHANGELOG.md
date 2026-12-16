@@ -4,7 +4,7 @@
 
 * The lease of a blob is now released when the process that leased it exits or
   is terminated, rather than only when the lease period expires.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6242](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6242))
 
 ## 1.3.0
 
