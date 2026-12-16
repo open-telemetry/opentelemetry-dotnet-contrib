@@ -32,7 +32,7 @@ internal sealed class OperatingSystemDetector : IResourceDetector
     ];
 #endif
 
-    private static readonly Version SemanticConventionsVersion = new(1, 45, 0);
+    private static readonly Version SemanticConventionsVersion = new(1, 46, 0);
 
     private readonly string? osType;
     private readonly string? registryKey;
