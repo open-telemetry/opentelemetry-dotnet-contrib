@@ -205,6 +205,8 @@ internal sealed class EntityFrameworkDiagnosticListener : ListenerHandler
             case CommandType.Text:
                 EntityFrameworkQueryTextProcessor.Apply(activity, command.CommandText, providerOrCommandName, this.options.EmitOldAttributes, this.options.EmitNewAttributes);
                 break;
+            default:
+                break;
         }
 
         try
