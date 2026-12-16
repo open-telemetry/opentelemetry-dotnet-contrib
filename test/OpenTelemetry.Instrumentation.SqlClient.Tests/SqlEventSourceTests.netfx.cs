@@ -204,6 +204,73 @@ public class SqlEventSourceTests
     }
 
     [Theory]
+    [InlineData(typeof(FakeBehavingAdoNetSqlEventSource), false, false)]
+    [InlineData(typeof(FakeBehavingAdoNetSqlEventSource), true, false)]
+    [InlineData(typeof(FakeBehavingMdsSqlEventSource), false, false)]
+    [InlineData(typeof(FakeBehavingMdsSqlEventSource), true, false)]
+    [InlineData(typeof(FakeBehavingMdsSqlEventSource), false, true)]
+    public void StoppedCallerDoesNotChainCommands(Type eventSourceType, bool asynchronous, bool suppressFlow)
+    {
+        using var events = (IFakeBehavingSqlEventSource)Activator.CreateInstance(eventSourceType);
+        var activities = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddSqlClientInstrumentation()
+            .AddInMemoryExporter(activities)
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        var callerContext = ExecutionContext.Capture()!;
+        caller.Stop();
+
+        using var completion = new Activity("completion").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var completionContext = ExecutionContext.Capture()!;
+        completion.Stop();
+
+        ExecutionContext.Run(
+            callerContext,
+            _ =>
+            {
+                using AsyncFlowControl? flowControl = suppressFlow ? ExecutionContext.SuppressFlow() : null;
+                Assert.Same(caller, Activity.Current);
+
+                for (var id = 1; id <= 3; id++)
+                {
+                    events.WriteBeginExecuteEvent(id, "localhost", "master", "sp_who");
+
+                    var afterBegin = Activity.Current;
+                    if (asynchronous)
+                    {
+                        ExecutionContext.Run(
+                            completionContext.CreateCopy(),
+                            _ =>
+                            {
+                                events.WriteEndExecuteEvent(id, compositeState: 1, sqlExceptionNumber: 0);
+                                Assert.Same(completion, Activity.Current);
+                            },
+                            null);
+                    }
+                    else
+                    {
+                        events.WriteEndExecuteEvent(id, compositeState: 5, sqlExceptionNumber: 0);
+                    }
+
+                    Assert.Same(caller, afterBegin);
+                    Assert.Same(caller, Activity.Current);
+                    Assert.Equal(suppressFlow, ExecutionContext.IsFlowSuppressed());
+                }
+            },
+            null);
+
+        Assert.Equal(3, activities.Count);
+        Assert.All(activities, activity =>
+        {
+            Assert.True(activity.IsStopped);
+            Assert.Same(caller, activity.Parent);
+        });
+    }
+
+    [Theory]
     [InlineData(typeof(FakeBehavingAdoNetSqlEventSource))]
     [InlineData(typeof(FakeBehavingMdsSqlEventSource))]
     public void InterleavedEventSourceCommandsUseObjectIdForMetricCorrelation(Type eventSourceType)

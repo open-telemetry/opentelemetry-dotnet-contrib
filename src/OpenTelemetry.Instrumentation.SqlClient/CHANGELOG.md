@@ -5,6 +5,13 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Keep command spans and duration metrics tied to the correct execution.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
+* Prevent recursive trace context propagation. Keep tracing application
+  queries that match the internal propagation query.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
 ## 1.21.0
 
 Released 2026-Nov-11

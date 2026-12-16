@@ -5,6 +5,13 @@
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
+* Start command spans after the connection opens and preserve the caller's
+  trace context when commands finish, including after tracer provider disposal.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
+* Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
+  ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
 ## 1.21.0-beta.2
 
 Released 2026-Nov-18
