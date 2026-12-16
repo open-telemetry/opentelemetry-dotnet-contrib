@@ -22,10 +22,10 @@
 * **Breaking change**: The `faas.instance` resource attribute emitted when
   running on Google Cloud Run services has been renamed to `faas.instance.id`
   to align with Semantic Conventions `1.46.0`.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
 * Updated Semantic Conventions version to `1.46.0`.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
 ## 1.0.0-alpha.10
 
