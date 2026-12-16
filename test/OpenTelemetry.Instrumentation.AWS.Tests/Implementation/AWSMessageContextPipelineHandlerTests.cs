@@ -103,7 +103,10 @@ public class AWSMessageContextPipelineHandlerTests
 
     [Fact]
     public void ExtractCreationContext_NoAttributes_ReturnsDefault()
-        => Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext((Dictionary<string, SQS.MessageAttributeValue>?)null));
+    {
+        Dictionary<string, SQS.MessageAttributeValue>? attributes = null;
+        Assert.Equal(default, AWSMessageContextPipelineHandler.ExtractCreationContext(attributes));
+    }
 
     [Theory]
     [InlineData(true, 0, false, true)]
@@ -268,6 +271,10 @@ public class AWSMessageContextPipelineHandlerTests
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
         Assert.Empty(sendContext.CreationContexts);
         Assert.False(sendContext.CanInjectContext);
+
+        // The span is a client span, so the message does not take its context.
+        Assert.NotNull(sendContext.CanInjectMessages);
+        Assert.DoesNotContain(true, sendContext.CanInjectMessages);
     }
 
     [Theory]
@@ -283,7 +290,15 @@ public class AWSMessageContextPipelineHandlerTests
                 Entries =
                 [
                     new() { Id = "1", MessageBody = "Hello" },
-                    new() { Id = "2", MessageBody = "Hello", MessageAttributes = new(comparer) { ["application"] = new() { DataType = "String", StringValue = "value" } } },
+                    new()
+                    {
+                        Id = "2",
+                        MessageBody = "Hello",
+                        MessageAttributes = new(comparer)
+                        {
+                            ["application"] = new() { DataType = "String", StringValue = "value" },
+                        },
+                    },
                 ],
             }
             : new SNS.PublishBatchRequest
@@ -291,7 +306,15 @@ public class AWSMessageContextPipelineHandlerTests
                 PublishBatchRequestEntries =
                 [
                     new() { Id = "1", Message = "Hello" },
-                    new() { Id = "2", Message = "Hello", MessageAttributes = new(comparer) { ["application"] = new() { DataType = "String", StringValue = "value" } } },
+                    new()
+                    {
+                        Id = "2",
+                        Message = "Hello",
+                        MessageAttributes = new(comparer)
+                        {
+                            ["application"] = new() { DataType = "String", StringValue = "value" },
+                        },
+                    },
                 ],
             };
 
@@ -334,6 +357,53 @@ public class AWSMessageContextPipelineHandlerTests
     }
 
     [Theory]
+    [InlineData(true, new[] { 131_072, 131_072 }, new[] { false, false })] // Batch at the default limit of 256 KiB
+    [InlineData(false, new[] { 131_072, 131_072 }, new[] { false, false })]
+    [InlineData(true, new[] { 5, 5 }, new[] { true, true })]
+    [InlineData(false, new[] { 5, 5 }, new[] { true, true })]
+    public void TryGetSendContext_PropagatorInjectsOnlyBaggage_BatchEntriesTakeItWithinSizeLimits(
+        bool isSqs,
+        int[] bodySizes,
+        bool[] expected)
+    {
+        var previousPropagator = Propagators.DefaultTextMapPropagator;
+        var previousBaggage = Baggage.Current;
+
+        try
+        {
+            Sdk.SetDefaultTextMapPropagator(new BaggagePropagator());
+            Baggage.Current = Baggage.Create(new Dictionary<string, string> { ["key"] = "value" });
+
+            AmazonWebServiceRequest request = isSqs
+                ? new SQS.SendMessageBatchRequest
+                {
+                    Entries =
+                    [
+                        .. bodySizes.Select((size, i) =>
+                            new SQS.SendMessageBatchRequestEntry { Id = $"{i}", MessageBody = new string('a', size) }),
+                    ],
+                }
+                : new SNS.PublishBatchRequest
+                {
+                    PublishBatchRequestEntries =
+                    [
+                        .. bodySizes.Select((size, i) =>
+                            new SNS.PublishBatchRequestEntry { Id = $"{i}", Message = new string('a', size) }),
+                    ],
+                };
+
+            Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(request, out var sendContext));
+            Assert.False(sendContext.CanInjectContext);
+            Assert.Equal(expected, sendContext.CanInjectMessages);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+            Sdk.SetDefaultTextMapPropagator(previousPropagator);
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Send_PropagatorInjectsOnlyBaggage_BaggageInjectedIntoClientSpanMessage(bool isSqs)
@@ -357,9 +427,20 @@ public class AWSMessageContextPipelineHandlerTests
 
                 if (isSqs)
                 {
-                    using var sqs = new Amazon.SQS.AmazonSQSClient(new AnonymousAWSCredentials(), Amazon.RegionEndpoint.USEast1);
-                    CustomResponses.SetResponse(sqs, """{ "MessageId": "567910cd-659e-55d4-bc19-f29d9g3b2378" }""", RequestId, "extended-request-id", true);
-                    var request = new SQS.SendMessageRequest { QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue", MessageBody = "Hello" };
+                    using var sqs = new Amazon.SQS.AmazonSQSClient(
+                        new AnonymousAWSCredentials(),
+                        Amazon.RegionEndpoint.USEast1);
+                    CustomResponses.SetResponse(
+                        sqs,
+                        """{ "MessageId": "567910cd-659e-55d4-bc19-f29d9g3b2378" }""",
+                        RequestId,
+                        "extended-request-id",
+                        true);
+                    var request = new SQS.SendMessageRequest
+                    {
+                        QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue",
+                        MessageBody = "Hello",
+                    };
 #if NETFRAMEWORK
                     sqs.SendMessage(request);
 #else
@@ -369,7 +450,9 @@ public class AWSMessageContextPipelineHandlerTests
                 }
                 else
                 {
-                    using var sns = new Amazon.SimpleNotificationService.AmazonSimpleNotificationServiceClient(new AnonymousAWSCredentials(), Amazon.RegionEndpoint.USEast1);
+                    using var sns = new Amazon.SimpleNotificationService.AmazonSimpleNotificationServiceClient(
+                        new AnonymousAWSCredentials(),
+                        Amazon.RegionEndpoint.USEast1);
                     CustomResponses.SetResponse(
                         sns,
                         """
@@ -381,7 +464,11 @@ public class AWSMessageContextPipelineHandlerTests
                         RequestId,
                         "extended-request-id",
                         true);
-                    var request = new SNS.PublishRequest { TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic", Message = "Hello" };
+                    var request = new SNS.PublishRequest
+                    {
+                        TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+                        Message = "Hello",
+                    };
 #if NETFRAMEWORK
                     sns.Publish(request);
 #else
@@ -395,7 +482,8 @@ public class AWSMessageContextPipelineHandlerTests
         {
             Baggage.Current = previousBaggage;
             Sdk.SetDefaultTextMapPropagator(previousPropagator);
-            Amazon.Runtime.Internal.RuntimePipelineCustomizerRegistry.Instance.Deregister(AWSTracingPipelineCustomizer.UniqueName);
+            Amazon.Runtime.Internal.RuntimePipelineCustomizerRegistry.Instance
+                .Deregister(AWSTracingPipelineCustomizer.UniqueName);
         }
 
         // The span is not the creation context of the message, but the baggage is still propagated.
@@ -470,6 +558,22 @@ public class AWSMessageContextPipelineHandlerTests
         Assert.True(AWSMessageContextPipelineHandler.TryGetSendContext(nullEntry, out var nullEntryContext));
         Assert.Empty(nullEntryContext.CreationContexts);
         Assert.True(nullEntryContext.CanInjectContext);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FitsWithinSizeLimits_BatchWithNullEntries_NullsSkipped(bool isSqs)
+    {
+        AmazonWebServiceRequest noEntries = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = null }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = null };
+        AmazonWebServiceRequest nullEntry = isSqs
+            ? new SQS.SendMessageBatchRequest { Entries = [null!, new() { MessageBody = "Hello" }] }
+            : new SNS.PublishBatchRequest { PublishBatchRequestEntries = [null!, new() { Message = "Hello" }] };
+
+        Assert.True(AWSMessageContextPipelineHandler.FitsWithinSizeLimits(noEntries, [], injectedSize: 100));
+        Assert.True(AWSMessageContextPipelineHandler.FitsWithinSizeLimits(nullEntry, [false, true], injectedSize: 100));
     }
 
     [Fact]

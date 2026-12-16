@@ -56,8 +56,7 @@ internal class SqsRequestContextHelper
     // Adds the specified propagation attributes to each message of the request, replacing any added by an earlier send
     // of the same request. An empty set of attributes only removes attributes added by an earlier send.
     // If canInjectMessages is specified, only the messages at the indexes it marks take the attributes.
-    // Returns the action that gives a batch request back the entries of the application once the call completes, if any.
-    internal static Action? AddAttributes(
+    internal static void AddAttributes(
         IRequestContext context,
         IReadOnlyDictionary<string, string> attributes,
         IReadOnlyList<bool>? canInjectMessages = null)
@@ -68,9 +67,9 @@ internal class SqsRequestContextHelper
                 request.MessageAttributes = AddAttributes(request.MessageAttributes, AttributesFor(0));
                 break;
             case SendMessageBatchRequest { Entries: { } entries } batchRequest:
-                // The entries and their list belong to the application, which can share them between requests or refill
-                // the list before sending the request again, so the call is given its own list with a copy of each entry
-                // that changes. The SDK also validates the response against the entries of the request.
+                // The entries and their list belong to the application, which can share them between requests
+                // or refill the list before sending the request again, so the call is given its own list with
+                // a copy of each entry that changes.
                 List<SendMessageBatchRequestEntry>? requestEntries = null;
                 for (var i = 0; i < entries.Count; i++)
                 {
@@ -92,21 +91,16 @@ internal class SqsRequestContextHelper
 
                 if (requestEntries != null)
                 {
-                    batchRequest.Entries = requestEntries;
-                    return () =>
-                    {
-                        // Entries the application assigned while the request was being sent are kept.
-                        if (ReferenceEquals(batchRequest.Entries, requestEntries))
-                        {
-                            batchRequest.Entries = entries;
-                        }
-                    };
+                    // The SDK marshals the request of the call, and validates the response against it, so the
+                    // call sends its own copy and the request of the application, which can be sent again
+                    // meanwhile, is unchanged.
+                    var sentRequest = AWSMessagingUtils.ShallowCopy(batchRequest);
+                    sentRequest.Entries = requestEntries;
+                    context.OriginalRequest = sentRequest;
                 }
 
                 break;
         }
-
-        return null;
 
         IReadOnlyDictionary<string, string> AttributesFor(int index)
             => canInjectMessages is null || (index < canInjectMessages.Count && canInjectMessages[index])
@@ -114,7 +108,8 @@ internal class SqsRequestContextHelper
                 : NoAttributes;
     }
 
-    // Gets the size of a message as SQS counts it: the body, and the name, data type and value of each message attribute.
+    // Gets the size of a message as SQS counts it: the body, and the name, data type and value of each
+    // message attribute.
     // Values injected by an earlier send of the same request are not counted, as they are replaced.
     internal static long GetSize(string? body, Dictionary<string, MessageAttributeValue>? attributes)
     {

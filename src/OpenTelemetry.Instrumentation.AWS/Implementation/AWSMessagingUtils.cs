@@ -31,8 +31,7 @@ internal static class AWSMessagingUtils
         => size + added <= (size <= DefaultMaximumMessageSize ? DefaultMaximumMessageSize : MaximumMessageSize);
 
     // Gets the size that the specified propagation attributes add to a message as string attributes,
-    // counting the name, data type and value of each, as SQS and SNS do. A trace state that a sampler adds
-    // after the attributes are predicted is not counted.
+    // counting the name, data type and value of each, as SQS and SNS do.
     internal static long GetSize(IReadOnlyDictionary<string, string> attributes)
     {
         var size = 0L;

@@ -8,7 +8,7 @@ namespace OpenTelemetry.Instrumentation.AWS.Implementation;
 
 internal class AWSServiceHelper
 {
-    // The semantic conventions for AWS SNS and AWS SQS describe sending a single message as a producer span
+    // The semantic conventions for AWS SNS and AWS SQS describe the span for sending messages as a producer span
     // that preserves any existing message creation context, rather than a client span, since v1.44.0.
     private static readonly Version MessageSendProducerSpanVersion = new(1, 44, 0);
 

@@ -19,8 +19,10 @@ internal static class TestsHelper
     /// </summary>
     internal static Action<IRequestContext, IReadOnlyDictionary<string, string>>? CreateAddAttributesAction(string serviceType) => serviceType switch
     {
-        AWSServiceType.SQSService => (context, attributes) => SqsRequestContextHelper.AddAttributes(context, attributes),
-        AWSServiceType.SNSService => (context, attributes) => SnsRequestContextHelper.AddAttributes(context, attributes),
+        AWSServiceType.SQSService => (context, attributes) =>
+            SqsRequestContextHelper.AddAttributes(context, attributes),
+        AWSServiceType.SNSService => (context, attributes) =>
+            SnsRequestContextHelper.AddAttributes(context, attributes),
         _ => throw new NotSupportedException($"Tests for service type {serviceType} not supported."),
     };
 
