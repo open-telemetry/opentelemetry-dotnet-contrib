@@ -231,16 +231,10 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
 
         var created = new SerializationBuffer();
-
-        // Concurrent callers can pick the same empty slot. Try the others before giving up on caching.
-        for (var i = 0; empty >= 0 && i < buffers.Length; i++)
+        if (empty >= 0)
         {
-            if (Interlocked.CompareExchange(ref buffers[empty], created, null) == null)
-            {
-                break;
-            }
-
-            empty = empty + 1 == buffers.Length ? 0 : empty + 1;
+            // If callers race for the same slot, each keeps its own lease and only the last buffer is cached.
+            buffers[empty] = created;
         }
 
         return created;
