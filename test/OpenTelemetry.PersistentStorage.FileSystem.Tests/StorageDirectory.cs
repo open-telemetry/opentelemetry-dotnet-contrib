@@ -9,8 +9,8 @@ namespace OpenTelemetry.PersistentStorage.FileSystem.Tests;
 /// A temporary directory for storing blobs, which can be deleted even if blobs in it were leased.
 /// </summary>
 /// <remarks>
-/// A process holds a lock on the owner file of every blob it leases until the blob is deleted, which stops the
-/// directory being deleted on Windows, so the leases are removed and the locks released first.
+/// A process holds a lock on a file in every directory it leases blobs in, which stops the directory being
+/// deleted on Windows, so the lock is released first.
 /// </remarks>
 internal sealed class StorageDirectory : IDisposable
 {
@@ -20,12 +20,7 @@ internal sealed class StorageDirectory : IDisposable
 
     public void Dispose()
     {
-        foreach (var file in Directory.GetFiles(this.Path, "*.lock"))
-        {
-            File.Delete(file);
-        }
-
-        PersistentStorageHelper.ReleaseStaleOwnership(this.Path);
+        PersistentStorageHelper.ReleaseProcessFile(this.Path);
 
         this.directory.Dispose();
     }

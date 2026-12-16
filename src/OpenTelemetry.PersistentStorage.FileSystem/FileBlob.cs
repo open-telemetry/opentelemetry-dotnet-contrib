@@ -142,11 +142,8 @@ public class FileBlob : PersistentBlob
 
         this.FullPath = destination;
 
-        if (leasePeriodMilliseconds <= 0)
-        {
-            // Writing without a lease releases any lease the blob had
-            PersistentStorageHelper.ReleaseOwnership(previousPath, deleteOwnerFile: true);
-        }
+        // The lease the blob had, if any, was replaced
+        PersistentStorageHelper.ReleaseOwnership(previousPath);
 
         this.directorySizeTracker?.FileAdded(buffer.Length);
 
@@ -182,6 +179,9 @@ public class FileBlob : PersistentBlob
             return false;
         }
 
+        // The lease that was replaced is no longer owned
+        PersistentStorageHelper.ReleaseOwnership(this.FullPath);
+
         this.FullPath = path;
 
         return true;
@@ -210,7 +210,7 @@ public class FileBlob : PersistentBlob
         }
 
         // The lease is only given up once the blob has been removed, as the blob is still leased if it could not be claimed
-        PersistentStorageHelper.ReleaseOwnership(this.FullPath, deleteOwnerFile: true);
+        PersistentStorageHelper.ReleaseOwnership(this.FullPath);
 
         return true;
     }

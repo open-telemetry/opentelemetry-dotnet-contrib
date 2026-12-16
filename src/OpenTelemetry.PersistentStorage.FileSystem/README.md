@@ -124,13 +124,14 @@ extension to `.lock`.
 
 A lease also ends when the process that took it exits or is terminated, so a
 blob that was being processed when its process stopped can be read by the next
-process without waiting for the lease period to expire. This is done by holding
-a lock on a `.owner` file that is named after the blob until the lease is
-released, which the operating system releases when the process ends. The
-`.owner` file contains the name of the lease it is for, so a lease that has
-since been replaced by one taken without an `.owner` file, such as by an earlier
-version, is not released early. A lease without a `.owner` file is only
-released when its lease period expires.
+process without waiting for the lease period to expire. This is done by each
+process holding a lock on a `.process` file in the directory, named with a
+token that is unique to the process, for as long as it runs, which the
+operating system releases when the process ends. Each lease that a process takes
+has a `.owner` file, named after the lease, that contains the token of the
+process. A lease whose process has exited is released the next time blobs are
+read. A lease without a `.owner` file, such as one taken by an earlier version,
+is only released when its lease period expires.
 
 ```csharp
 blob.TryLease(1000);
@@ -208,7 +209,8 @@ Example file names:
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob`
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock`
 * `2024-05-15T175941.2228167Z-6649ff8ce55144b88a99c440a0b9feea.blob.tmp`
-* `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob.owner`
+* `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock.owner`
+* `c1d8f1a0e0c64d7f9a6e7d0c2b8f3a11.process`
 
 ### Data format and security
 
