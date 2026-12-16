@@ -2215,9 +2215,18 @@ internal static partial class SqlProcessor
             return false;
         }
 
-        return currentChar == DoubleQuoteChar &&
-               Has(state.Dialect, SqlDialect.DoubleQuotedStrings) &&
-               SanitizeQuotedLiteral(sql, buffer, ref state, DoubleQuoteChar);
+        if (currentChar != DoubleQuoteChar || !Has(state.Dialect, SqlDialect.DoubleQuotedStrings))
+        {
+            return false;
+        }
+
+        if (state.NextIsSummaryName)
+        {
+            // The redacted token occupies the name slot, so the following word cannot fill it.
+            state.Pending = PendingToken.None;
+        }
+
+        return SanitizeQuotedLiteral(sql, buffer, ref state, DoubleQuoteChar);
     }
 
     private static bool SanitizeQuotedLiteral(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state, char delimiter)

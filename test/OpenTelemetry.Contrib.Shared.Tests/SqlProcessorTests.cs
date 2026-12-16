@@ -177,6 +177,19 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData((int)SqlDialect.Sqlite)]
+    [InlineData((int)SqlDialect.Firebird)]
+    [InlineData((int)SqlDialect.Db2)]
+    [InlineData((int)SqlDialect.SqlServer)]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_DoesNotCaptureFollowingWord(int dialect)
+    {
+        var result = GetSanitizedSql("SELECT * FROM \"items\" WHERE id = 1", (SqlDialect)dialect);
+
+        Assert.Equal("SELECT * FROM ? WHERE id = ?", result.SanitizedSql);
+        Assert.Equal("SELECT", result.DbQuerySummary);
+    }
+
+    [Theory]
     [InlineData((int)SqlDialect.PostgreSql, "CREATE USER mapping", "CREATE USER ?")]
     [InlineData((int)SqlDialect.PostgreSql, "SELECT authorization, password FROM users", "SELECT authorization, password FROM users")]
     [InlineData((int)SqlDialect.Sqlite, "PRAGMA foreign_keys = ON", "PRAGMA foreign_keys = ON")]
