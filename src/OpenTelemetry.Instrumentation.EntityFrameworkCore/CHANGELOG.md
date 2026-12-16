@@ -12,8 +12,11 @@
 * Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
-* Improve SQL query sanitization across supported providers and omit query
-  text when the provider is unknown.
+* **Breaking Change** The default SQL sanitizer redacts double-quoted SQL
+  identifiers for SQLite, Firebird, Db2, and SQL Server because those tokens
+  can also be string literals. Ambiguous quoting can truncate query text.
+  Queries from unknown providers and ambiguous SQLite ATTACH statements omit
+  query text and summary.
   ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
 ## 1.21.0-beta.2
