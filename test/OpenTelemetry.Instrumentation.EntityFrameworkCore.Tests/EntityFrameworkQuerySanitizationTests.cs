@@ -168,6 +168,39 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("\uFEFF")]
+    [InlineData("EXPLAIN PLAN FOR ")]
+    public void OracleProvider_FailedKeyManagementCommand_RedactsSecretFromBothQueryTextAttributes(string prefix)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            // Use an invalid SQLite command with the Oracle provider name to exercise CommandError.
+            RenamedSqliteDatabaseProvider.NameOverride = "Oracle.EntityFrameworkCore";
+            using var context = CreateSqliteContext(this.connection, renameProvider: true);
+
+            var commandText = prefix + "ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first";
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        var expected = prefix + "ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?";
+
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal("oracle", activity.GetTagValue(SemanticConventions.AttributeDbSystem));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
     [InlineData(
         "EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
         "EXPLAIN ATTACH DATABASE ? AS [reports]")]

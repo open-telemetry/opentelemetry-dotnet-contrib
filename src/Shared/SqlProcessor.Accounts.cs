@@ -486,12 +486,6 @@ internal static partial class SqlProcessor
             word = SqlWord.CreateOrReplace;
         }
 
-        if (word == SqlWord.Administer &&
-            (previous != SqlWord.StatementEnd || state.Dialect is not (SqlDialect.Oracle or SqlDialect.Default)))
-        {
-            word = SqlWord.Other;
-        }
-
         PushWord(word, ref state);
 
         // The name of a login or user which has been redacted does not start anything.
@@ -564,7 +558,10 @@ internal static partial class SqlProcessor
             state.SqliteAttachAsSeen = true;
         }
 
-        if (word == SqlWord.Management && previous == SqlWord.Key && previousPrevious == SqlWord.Administer)
+        // A server can reject the command while its credentials still need redaction.
+        // Look for the full clause even after an unsupported prefix such as EXPLAIN PLAN FOR.
+        if (word == SqlWord.Management && previous == SqlWord.Key && previousPrevious == SqlWord.Administer &&
+            state.Dialect is SqlDialect.Oracle or SqlDialect.Default)
         {
             state.Statement |= StatementContext.OracleKeyManagement;
         }

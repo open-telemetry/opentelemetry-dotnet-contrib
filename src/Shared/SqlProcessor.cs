@@ -99,7 +99,7 @@ internal static partial class SqlProcessor
 
 #if NET
     private static readonly SearchValues<string> AccountWords = SearchValues.Create(
-        ["user", "login", "identified", "password", "privileges", "pragma", "attach", "encrypt", "decrypt"],
+        ["user", "login", "identified", "password", "privileges", "pragma", "attach", "encrypt", "decrypt", "administer"],
         StringComparison.OrdinalIgnoreCase);
 #endif
 
@@ -541,7 +541,8 @@ internal static partial class SqlProcessor
         sql.IndexOf("pragma".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
         sql.IndexOf("attach".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
         sql.IndexOf("encrypt".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
-        sql.IndexOf("decrypt".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0;
+        sql.IndexOf("decrypt".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+        sql.IndexOf("administer".AsSpan(), StringComparison.OrdinalIgnoreCase) >= 0;
 #endif
 
     private static SqlStatementInfo SanitizeSql(string sql, SqlDialect dialect)
@@ -2121,6 +2122,15 @@ internal static partial class SqlProcessor
     private static bool ParseWhitespace(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
     {
         var start = state.ParsePosition;
+        if (sql[start] == ByteOrderMarkChar && state.TracksAccounts &&
+            state.Dialect is SqlDialect.Oracle or SqlDialect.Default)
+        {
+            // Keep a BOM at a token boundary without merging it into the following word.
+            buffer[state.SanitizedPosition++] = ByteOrderMarkChar;
+            state.ParsePosition++;
+            return true;
+        }
+
 #if NET
         // SQLite treats form feed and a BOM encountered at a token boundary as whitespace.
         var remaining = sql.Slice(start);

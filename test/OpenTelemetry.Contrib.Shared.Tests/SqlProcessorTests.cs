@@ -317,16 +317,17 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData((int)SqlDialect.SqlServer)]
-    [InlineData((int)SqlDialect.Oracle)]
-    [InlineData((int)SqlDialect.Default)]
-    public void GetSanitizedSql_MergeWithMigrateAlias_PreservesSourceIdentifier(int dialect)
+    [InlineData((int)SqlDialect.SqlServer, "users")]
+    [InlineData((int)SqlDialect.Oracle, "users")]
+    [InlineData((int)SqlDialect.Default, "users")]
+    [InlineData((int)SqlDialect.Oracle, "\"administer key management\"")]
+    public void GetSanitizedSql_MergeWithMigrateAlias_PreservesSourceIdentifier(int dialect, string target)
     {
-        const string sql = "MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42";
+        var sql = $"MERGE INTO {target} migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42";
 
         var result = GetSanitizedSql(sql, (SqlDialect)dialect);
 
-        Assert.Equal("MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?", result.SanitizedSql);
+        Assert.Equal($"MERGE INTO {target} migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?", result.SanitizedSql);
     }
 
     [Theory]
@@ -336,6 +337,12 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY first SET opaquevalue WITH BACKUP", "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY ? SET ? WITH BACKUP")]
     [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"opaquevalue\" FROM '/tmp/k' IDENTIFIED BY first", "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"?\" FROM ? IDENTIFIED BY ?")]
     [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?")]
+    [InlineData((int)SqlDialect.Oracle, "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Default, "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "SELECT 1;\n\uFEFF/* note */ ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "SELECT ?;\n\uFEFF ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "EXPLAIN PLAN FOR ADMINISTER /* note */ KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "EXPLAIN PLAN FOR ADMINISTER  KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
+    [InlineData((int)SqlDialect.Default, "EXPLAIN PLAN FOR \uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "EXPLAIN PLAN FOR \uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
+    [InlineData((int)SqlDialect.Default, "ADMINISTER \uFEFFKEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "ADMINISTER \uFEFFKEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
     public void GetSanitizedSql_OracleKeyManagementCredentials_AreRedacted(int dialect, string sql, string expected)
     {
         var result = GetSanitizedSql(sql, (SqlDialect)dialect);
