@@ -83,6 +83,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Microsoft.Data.SqlClient.SqlCommand",
             "Microsoft.EntityFrameworkCore.SqlServer",
+            "System.Data.SqlClient.SqlCommand",
         ];
 
         foreach (var name in names)
@@ -255,6 +256,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
             "Oracle.EntityFrameworkCore",
             "Oracle.ManagedDataAccess.Client.OracleCommand",
             "Pomelo.EntityFrameworkCore.MySql",
+            "System.Data.SqlClient.SqlCommand",
             "Teradata.Client.Provider.TdCommand",
             "Teradata.EntityFrameworkCore",
         ];

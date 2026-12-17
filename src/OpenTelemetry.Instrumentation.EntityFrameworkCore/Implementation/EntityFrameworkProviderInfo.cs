@@ -19,7 +19,8 @@ internal static class EntityFrameworkProviderInfo
         {
             //// These names are defined in the Semantic Conventions
             "Microsoft.Data.SqlClient.SqlCommand" or
-            "Microsoft.EntityFrameworkCore.SqlServer"
+            "Microsoft.EntityFrameworkCore.SqlServer" or
+            "System.Data.SqlClient.SqlCommand"
                 => (DbSystems.Mssql, DbSystemNames.MicrosoftSqlServer),
             "Microsoft.EntityFrameworkCore.Cosmos"
                 => (DbSystems.Cosmosdb, DbSystemNames.AzureCosmosDb),
