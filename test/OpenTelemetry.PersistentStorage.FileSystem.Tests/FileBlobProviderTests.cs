@@ -2544,6 +2544,28 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void GetBlobs_ProcessFileOfAnotherMachineIsLocked_IsNotRemoved()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        var thisMachine = PersistentStorageHelper.CreateToken().Substring(0, 16);
+        var foreignMachine = thisMachine == "0000000000000000" ? "1111111111111111" : "0000000000000000";
+        var foreign = foreignMachine + Guid.NewGuid().ToString("N").Remove(0, 16);
+        var processPath = Path.Combine(temp.Path, foreign + ".process");
+
+        File.WriteAllBytes(processPath, []);
+        File.SetLastWriteTimeUtc(processPath, DateTime.UtcNow.AddHours(-2));
+
+        // A lock that is seen shows that the process is running, even if nothing refers to its file
+        using var locked = new FileStream(processPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        Assert.False(provider.TryGetBlob(out _));
+
+        Assert.True(File.Exists(processPath));
+    }
+
+    [Fact]
     public void GetBlobs_ManyLeasesNewerThanBlob_ReturnsNewestFirst()
     {
         using var temp = new StorageDirectory();

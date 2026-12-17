@@ -1936,23 +1936,23 @@ internal static class PersistentStorageHelper
         }
 
         var info = new FileInfo(processPath);
+        var period = ProcessFileGracePeriod;
 
         if (!IsThisMachine(token))
         {
-            if (referenced != null &&
-                !referenced.Contains(token) &&
-                info.Exists &&
-                IsProcessFile(info) &&
-                info.LastWriteTimeUtc < DateTime.UtcNow - ForeignProcessFilePeriod)
+            // Whether the process of another machine is running cannot be told, as locks are not necessarily seen by
+            // this machine, so its file is only removed once nothing refers to it, and for much longer than it takes
+            // to take a lease. It is also only removed if it can be locked, as a lock that is seen shows it is in use.
+            if (referenced == null || referenced.Contains(token))
             {
-                TryDeleteFile(processPath);
+                return;
             }
 
-            return;
+            period = ForeignProcessFilePeriod;
         }
 
         // A file that was only just created may not be locked yet, so is left until it is certain that it is not in use
-        if (!info.Exists || !IsProcessFile(info) || info.LastWriteTimeUtc > DateTime.UtcNow - ProcessFileGracePeriod)
+        if (!info.Exists || !IsProcessFile(info) || info.LastWriteTimeUtc > DateTime.UtcNow - period)
         {
             return;
         }
