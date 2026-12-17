@@ -699,23 +699,27 @@ internal static partial class SqlProcessor
             }
         }
 
-        var sanitizedSqlSpan = buffer.Slice(0, state.SanitizedPosition);
-
-        // If the sanitized SQL is identical to the input SQL, we can reuse the original string instance.
-        var sanitizedSql = sanitizedSqlSpan.SequenceEqual(sqlSpan) ? sql : sanitizedSqlSpan.ToString();
-
-        var sqlStatementInfo = new SqlStatementInfo(
-            state.SuppressQuery ? string.Empty : sanitizedSql,
-            state.SuppressQuery ? string.Empty : summary.Slice(0, summaryLength).ToString(),
-            state.SuppressQuery);
-
-        if (state.RentedSummaryBuffer != null)
+        SqlStatementInfo sqlStatementInfo;
+        if (state.SuppressQuery)
         {
-            ArrayPool<char>.Shared.Return(state.RentedSummaryBuffer);
+            sqlStatementInfo = new(string.Empty, string.Empty, suppressQueryText: true);
+        }
+        else
+        {
+            var sanitizedSqlSpan = buffer.Slice(0, state.SanitizedPosition);
+
+            // If the sanitized SQL is identical to the input SQL, we can reuse the original string instance.
+            var sanitizedSql = sanitizedSqlSpan.SequenceEqual(sqlSpan) ? sql : sanitizedSqlSpan.ToString();
+            sqlStatementInfo = new(sanitizedSql, summary.Slice(0, summaryLength).ToString());
         }
 
-        // We don't clear the buffer as we know the content has been sanitized
-        ArrayPool<char>.Shared.Return(rentedBuffer);
+        // Clear buffers when the query was suppressed before sanitization was complete.
+        if (state.RentedSummaryBuffer != null)
+        {
+            ArrayPool<char>.Shared.Return(state.RentedSummaryBuffer, clearArray: state.SuppressQuery);
+        }
+
+        ArrayPool<char>.Shared.Return(rentedBuffer, clearArray: state.SuppressQuery);
 
         return sqlStatementInfo;
     }

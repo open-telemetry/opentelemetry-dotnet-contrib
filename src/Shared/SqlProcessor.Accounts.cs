@@ -611,7 +611,9 @@ internal static partial class SqlProcessor
                 }
             }
 
+            // The query will be omitted. Do not copy the unresolved credential into the buffer.
             state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
             return PendingToken.None;
         }
 

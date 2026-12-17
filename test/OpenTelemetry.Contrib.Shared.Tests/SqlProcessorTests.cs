@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using static OpenTelemetry.Instrumentation.SqlProcessor;
@@ -546,6 +547,27 @@ public class SqlProcessorTests(ITestOutputHelper output)
 
         Assert.Equal(string.Empty, result.SanitizedSql);
         Assert.Equal(string.Empty, result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SuppressedSqliteAttach_DoesNotLeaveCredentialInSharedBuffer()
+    {
+        var credential = $"opaque{Guid.NewGuid():N}";
+        var sql = $"ATTACH DATABASE 'other.db' AS ('reports' || '2026') KEY {credential}";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+        var buffer = ArrayPool<char>.Shared.Rent(sql.Length * 2);
+        try
+        {
+            Assert.True(result.SuppressQueryText);
+            Assert.Empty(result.SanitizedSql);
+            Assert.Empty(result.DbQuerySummary);
+            Assert.True(buffer.AsSpan().IndexOf(credential.AsSpan(), StringComparison.Ordinal) < 0);
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
     [Theory]
