@@ -11,7 +11,8 @@ Released 2026-Dec-17
 
 * Raise the minimum `StackExchange.Redis` version to `2.13.26`. Applications
   using `StackExchange.Redis` 3.x need `3.5.15` or later for the security fix.
-  ([GHSA-xwcw-j975-4rq6](https://github.com/seredis/StackExchange.Redis/security/advisories/GHSA-xwcw-j975-4rq6))
+  Mitigates [GHSA-xwcw-j975-4rq6](https://github.com/seredis/StackExchange.Redis/security/advisories/GHSA-xwcw-j975-4rq6).
+  ([#6255](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6255))
 
 ## 1.21.0-beta.1
 
