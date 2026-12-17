@@ -2392,6 +2392,65 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void TryReleaseAbandonedLease_AnotherProcessStartedToTakeTheLeaseSinceItWasListed_DoesNotReleaseLease()
+    {
+        using var temp = new StorageDirectory();
+
+        var leasePath = CreateLeasePath(temp.Path);
+        File.WriteAllBytes(leasePath, [1]);
+        AddProcess(leasePath, holdProcess: false, out _);
+
+        var owner = Assert.Single(GetOwnerFiles(temp.Path, leasePath));
+        var parts = Path.GetFileName(owner).Split('.');
+        var token = parts[parts.Length - 2];
+
+        // Another process took the lease, which would not have been listed
+        AddProcess(leasePath, holdProcess: true, out var running);
+
+        using (running)
+        {
+            Assert.False(PersistentStorageHelper.TryReleaseAbandonedLease(leasePath, [token]));
+        }
+
+        Assert.True(File.Exists(leasePath));
+        Assert.Equal(2, GetOwnerFiles(temp.Path, leasePath).Length);
+    }
+
+    [Fact]
+    public void GetBlobs_OwnerFileIsNotEmpty_IsNotTreatedAsOwnerFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
+        var leasePath = LeaseAsAnotherProcess(((FileBlob)created).FullPath, holdProcess: false, out _);
+
+        // A file that is named like an owner file, but has content, is not one that was created for a lease
+        var owner = Assert.Single(GetOwnerFiles(temp.Path, leasePath));
+        File.WriteAllBytes(owner, [1, 2, 3]);
+
+        var other = CreateLeasePath(temp.Path) + "." + PersistentStorageHelper.CreateToken() + ".owner";
+        File.WriteAllBytes(other, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(other, DateTime.UtcNow.AddMinutes(-10));
+
+        Assert.False(provider.TryGetBlob(out _));
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        Assert.True(File.Exists(leasePath));
+        Assert.True(File.Exists(owner));
+        Assert.True(File.Exists(other));
+    }
+
+    [Fact]
+    public void GetMachineKey_NamesWhoseHashesOf32BitsCollide_AreDifferent()
+    {
+        // These two names have the same 32-bit FNV-1a hash
+        Assert.NotEqual(PersistentStorageHelper.GetMachineKey("HOST-139599"), PersistentStorageHelper.GetMachineKey("HOST-322382"));
+        Assert.Equal(PersistentStorageHelper.GetMachineKey("host-1"), PersistentStorageHelper.GetMachineKey("HOST-1"));
+        Assert.Equal(16, PersistentStorageHelper.GetMachineKey("host").Length);
+    }
+
+    [Fact]
     public void PublishLease_LeaseIsNotNamedLikeALeaseOfTheProvider_DoesNotCreateFiles()
     {
         using var temp = new StorageDirectory();
@@ -2469,6 +2528,33 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void Maintenance_OwnerFilesRemovedByAnotherProcessAndByThisOne_ReleasesProcessFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var first));
+        Assert.True(provider.TryCreateBlob([4, 5, 6], 60_000, out var second));
+        var firstPath = ((FileBlob)first).FullPath;
+        var secondPath = ((FileBlob)second).FullPath;
+
+        // Another process expires the lease of the first, and removes its owner file, which this process does not see
+        File.Delete(firstPath);
+        File.Delete(Assert.Single(GetOwnerFiles(temp.Path, firstPath)));
+
+        // The owner file of the second is one that is removed by this process, as its lease is gone, and it is old
+        var owner = Assert.Single(GetOwnerFiles(temp.Path, secondPath));
+        File.Delete(secondPath);
+        File.SetLastWriteTimeUtc(owner, DateTime.UtcNow.AddMinutes(-10));
+
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        // The number of owner files that it has is corrected, even though it removed one itself
+        Assert.Empty(GetFilesWithoutOwners(temp.Path));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.process"));
+    }
+
+    [Fact]
     public void PublishLease_DirectoryDidNotExistWhenFirstUsed_OwnsLeasesOnceItDoes()
     {
         using var temp = new StorageDirectory();
@@ -2500,8 +2586,8 @@ public class FileBlobProviderTests
 
         // The directory is shared with another machine, whose locks are not necessarily seen by this one, so the process
         // of the lease cannot be told to have exited, whether or not its file is locked here
-        var thisMachine = PersistentStorageHelper.CreateToken().Substring(0, 8);
-        var foreign = (thisMachine == "00000000" ? "11111111" : "00000000") + Guid.NewGuid().ToString("N").Remove(0, 8);
+        var thisMachine = PersistentStorageHelper.CreateToken().Substring(0, 16);
+        var foreign = (thisMachine == "0000000000000000" ? "1111111111111111" : "0000000000000000") + Guid.NewGuid().ToString("N").Remove(0, 16);
         var processPath = Path.Combine(temp.Path, foreign + ".process");
 
         File.WriteAllBytes(processPath, []);

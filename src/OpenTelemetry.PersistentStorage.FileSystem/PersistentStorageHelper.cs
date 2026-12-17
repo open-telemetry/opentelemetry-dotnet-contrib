@@ -27,6 +27,7 @@ internal static class PersistentStorageHelper
     private const string TimestampFormat = "yyyy-MM-ddTHHmmss.fffffffZ";
     private const int GuidLength = 32;
     private const int TokenLength = GuidLength;
+    private const int MachineKeyLength = 16;
 
 #if NET
     private const int MaximumSymbolicLinks = 40;
@@ -178,16 +179,16 @@ internal static class PersistentStorageHelper
         // The owner files are found once, rather than for each lease that expires, which would look at every file for each
         var ownerFiles = new Dictionary<string, List<string>>(StringComparer.Ordinal);
 
-        foreach (var file in files)
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles("*" + OwnerExtension))
         {
-            if (TryParseOwnerFileName(Path.GetFileName(file), out var leaseName, out _))
+            if (IsOwnerFile(info, out var leaseName, out _))
             {
                 if (!ownerFiles.TryGetValue(leaseName, out var owners))
                 {
                     ownerFiles[leaseName] = owners = [];
                 }
 
-                owners.Add(file);
+                owners.Add(info.FullName);
             }
         }
 
@@ -383,6 +384,19 @@ internal static class PersistentStorageHelper
     internal static string CreateToken()
         => MachineKey + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture).Remove(0, MachineKey.Length);
 
+    internal static string GetMachineKey(string name)
+    {
+        // FNV-1a, as the value must be the same for every process, which the hash codes of strings are not
+        var hash = 14695981039346656037;
+
+        foreach (var c in name.ToUpperInvariant())
+        {
+            hash = (hash ^ c) * 1099511628211;
+        }
+
+        return hash.ToString("x16", CultureInfo.InvariantCulture);
+    }
+
     internal static bool IsOwnershipFileName(string fileName)
         => TryParseOwnerFileName(fileName, out _, out _) || TryParseProcessFileName(fileName, out _);
 
@@ -501,11 +515,12 @@ internal static class PersistentStorageHelper
         var ownerFiles = new List<string>();
         var owners = new Dictionary<string, List<string>>(StringComparer.Ordinal);
 
-        foreach (var file in Directory.EnumerateFiles(directoryPath))
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles())
         {
-            var fileName = Path.GetFileName(file);
+            var file = info.FullName;
+            var fileName = info.Name;
 
-            if (TryParseOwnerFileName(fileName, out var leaseName, out var token))
+            if (IsOwnerFile(info, out var leaseName, out var token))
             {
                 if (!owners.TryGetValue(leaseName, out var tokens))
                 {
@@ -525,11 +540,14 @@ internal static class PersistentStorageHelper
             }
         }
 
+        // A process that owns many leases is only looked at once, rather than for each of them
+        var running = new HashSet<string>(StringComparer.Ordinal);
+
         foreach (var lease in leases)
         {
             if (owners.TryGetValue(Path.GetFileName(lease), out var tokens))
             {
-                TryReleaseAbandonedLease(lease, tokens);
+                TryReleaseAbandonedLease(lease, tokens, running);
             }
         }
 
@@ -541,7 +559,7 @@ internal static class PersistentStorageHelper
         {
             if (TryParseOwnerFileName(Path.GetFileName(ownerFile), out var lease, out var token) && !leaseNames.Contains(lease))
             {
-                RemoveOrphanedOwnerFile(ownerFile, Path.Combine(GetDirectory(ownerFile), lease), token);
+                RemoveOrphanedOwnerFile(ownerFile, Path.Combine(GetDirectory(ownerFile), lease), token, out _, running);
             }
         }
 
@@ -551,7 +569,7 @@ internal static class PersistentStorageHelper
         }
     }
 
-    internal static bool TryReleaseAbandonedLease(string leasePath, IReadOnlyCollection<string> tokens)
+    internal static bool TryReleaseAbandonedLease(string leasePath, IReadOnlyCollection<string> tokens, HashSet<string>? running = null)
     {
         try
         {
@@ -563,14 +581,14 @@ internal static class PersistentStorageHelper
                 () =>
                 {
                     // The owners were listed before the files of the processes were locked, so the lease may have been
-                    // released by another process since, and taken again with the same name, which the owner files
-                    // that were listed, which are removed when it is released, would no longer be there to show
-                    foreach (var token in tokens)
+                    // released by another process since, and taken again with the same name, or another process may have
+                    // since started to take it, which the owner files that were listed would not show, so the owners
+                    // are listed again, and the lease is only released if they are the same
+                    var current = GetOwnerTokens(leasePath);
+
+                    if (current.Count != tokens.Count || !tokens.All(current.Contains))
                     {
-                        if (!File.Exists(GetOwnerPath(leasePath, token)))
-                        {
-                            return false;
-                        }
+                        return false;
                     }
 
                     RenameFile(leasePath, RemoveLeases(leasePath));
@@ -581,7 +599,8 @@ internal static class PersistentStorageHelper
                     }
 
                     return true;
-                });
+                },
+                running);
         }
         catch (Exception ex)
         {
@@ -605,25 +624,32 @@ internal static class PersistentStorageHelper
         }
 
         ProcessFile? own;
-        long created;
+        long changes;
 
         lock (ProcessFilesSync)
         {
             ProcessFiles.TryGetValue(directory, out own);
-            created = own?.Created ?? 0;
+            changes = own?.Changes ?? 0;
         }
 
         var ownFiles = 0;
+        var ownRemoved = 0;
 
-        foreach (var file in Directory.EnumerateFiles(directoryPath))
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles())
         {
-            var fileName = Path.GetFileName(file);
+            var file = info.FullName;
+            var fileName = info.Name;
 
-            if (TryParseOwnerFileName(fileName, out var leaseName, out var token))
+            if (IsOwnerFile(info, out var leaseName, out var token))
             {
-                var removed = RemoveOrphanedOwnerFile(file, Path.Combine(GetDirectory(file), leaseName), token);
+                var removed = RemoveOrphanedOwnerFile(file, Path.Combine(GetDirectory(file), leaseName), token, out var counted);
 
-                if (!removed && own != null && string.Equals(token, own.Token, StringComparison.Ordinal))
+                if (counted)
+                {
+                    // The count of the process was changed by it, which is not a change to what was listed
+                    ownRemoved++;
+                }
+                else if (!removed && own != null && string.Equals(token, own.Token, StringComparison.Ordinal))
                 {
                     ownFiles++;
                 }
@@ -642,9 +668,10 @@ internal static class PersistentStorageHelper
         lock (ProcessFilesSync)
         {
             // The owner files of the process are removed by other processes when its leases expire, which it does not
-            // see, so the number it has is corrected, unless it has since created any, which may not have been listed.
+            // see, so the number it has is corrected, unless it has since created or removed any, other than those
+            // removed here, which may not have been listed, or may have been counted.
             // The file that is locked is released if it has none, as it would otherwise stop the directory being removed.
-            if (ProcessFiles.TryGetValue(directory, out var current) && ReferenceEquals(current, own) && own.Created == created)
+            if (ProcessFiles.TryGetValue(directory, out var current) && ReferenceEquals(current, own) && own.Changes == changes + ownRemoved)
             {
                 own.Leases = ownFiles;
 
@@ -1255,18 +1282,10 @@ internal static class PersistentStorageHelper
         if (string.IsNullOrEmpty(name))
         {
             // Nothing is known that processes could have in common, so none is taken to be of the same machine as another
-            return Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture).Remove(8);
+            return Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture).Remove(MachineKeyLength);
         }
 
-        // FNV-1a, as the value must be the same for every process, which the hash codes of strings are not
-        var hash = 2166136261;
-
-        foreach (var c in name.ToUpperInvariant())
-        {
-            hash = (hash ^ c) * 16777619;
-        }
-
-        return hash.ToString("x8", CultureInfo.InvariantCulture);
+        return GetMachineKey(name);
     }
 
     private static bool TryParseProcessFileName(string fileName, out string token)
@@ -1487,6 +1506,8 @@ internal static class PersistentStorageHelper
             }
             catch (IOException) when (File.Exists(ownerPath) || Directory.Exists(ownerPath))
             {
+                ReleaseUnusedProcessFile(directory, process);
+
                 if (File.Exists(leasePath))
                 {
                     // The lease is replaced by one with the same name, such as when a blob is written to again before the
@@ -1500,23 +1521,27 @@ internal static class PersistentStorageHelper
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not create the owner file {ownerPath}", ex);
+                ReleaseUnusedProcessFile(directory, process);
                 return null;
             }
 
             process.Leases++;
-            process.Created++;
+            process.Changes++;
 
             return ownerPath;
         }
     }
 
-    private static void RemoveOwnerFile(string ownerPath)
+    private static bool RemoveOwnerFile(string ownerPath)
     {
         lock (ProcessFilesSync)
         {
-            if (!File.Exists(ownerPath))
+            // Only a file that is empty, as they are created, is one of them, and not another that is named like one
+            var info = new FileInfo(ownerPath);
+
+            if (!info.Exists || !IsEmpty(info))
             {
-                return;
+                return false;
             }
 
             TryDeleteFile(ownerPath);
@@ -1524,22 +1549,36 @@ internal static class PersistentStorageHelper
             // The lease is still owned if the file could not be removed, as it is then removed when the storage is maintained
             if (File.Exists(ownerPath))
             {
-                return;
+                return false;
             }
 
             if (!TryParseOwnerFileName(Path.GetFileName(ownerPath), out _, out var token)
                 || !ProcessFiles.TryGetValue(GetDirectory(ownerPath), out var process)
                 || !string.Equals(process.Token, token, StringComparison.Ordinal))
             {
-                return;
+                return false;
             }
 
             // The file that is locked is no longer of any use once the last lease that it was for has gone, and
             // would otherwise stop the directory being removed, or be left behind, for each directory that is used
+            process.Changes++;
+
             if (--process.Leases <= 0)
             {
                 ReleaseProcessFile(GetDirectory(ownerPath), process);
             }
+
+            return true;
+        }
+    }
+
+    private static void ReleaseUnusedProcessFile(string directory, ProcessFile process)
+    {
+        // Nothing would otherwise close a file that was created for an owner file that could not be, which would
+        // stop the directory being removed, as there is no owner file for the process that could be removed
+        if (process.Leases <= 0)
+        {
+            ReleaseProcessFile(directory, process);
         }
     }
 
@@ -1554,6 +1593,48 @@ internal static class PersistentStorageHelper
     {
         // The files are created empty, so anything else is not one, nor is a link to something else
         return (file.Attributes & FileAttributes.ReparsePoint) == 0 && file.Length == 0;
+    }
+
+    private static HashSet<string> GetOwnerTokens(string leasePath)
+    {
+        var leaseName = Path.GetFileName(leasePath);
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var file in new DirectoryInfo(GetDirectory(leasePath)).EnumerateFiles(leaseName + ".*" + OwnerExtension))
+        {
+            if (IsOwnerFile(file, out var name, out var token) && string.Equals(name, leaseName, StringComparison.Ordinal))
+            {
+                tokens.Add(token);
+            }
+        }
+
+        return tokens;
+    }
+
+    private static bool IsEmpty(FileInfo file)
+    {
+        try
+        {
+            return file.Length == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The file was removed, such as by another process, since it was listed
+            return false;
+        }
+    }
+
+    private static bool IsOwnerFile(FileInfo file, out string leaseName, out string token)
+    {
+        // The files are created empty, so anything else is not one that was created for a lease
+        if (TryParseOwnerFileName(file.Name, out leaseName, out token) && IsEmpty(file))
+        {
+            return true;
+        }
+
+        leaseName = string.Empty;
+        token = string.Empty;
+        return false;
     }
 
     private static void RemoveOwnerFiles(string leasePath, Dictionary<string, List<string>>? known)
@@ -1620,8 +1701,9 @@ internal static class PersistentStorageHelper
     /// <param name="tokens">The tokens of the processes.</param>
     /// <param name="directory">The path of the storage directory.</param>
     /// <param name="action">The action to run, which returns whether it did what it is for.</param>
+    /// <param name="running">The tokens of processes that have been found to be running, which is added to.</param>
     /// <returns><see langword="true"/> if every process has exited and the action did what it is for; otherwise <see langword="false"/>.</returns>
-    private static bool WhileExited(IEnumerable<string> tokens, string directory, Func<bool> action)
+    private static bool WhileExited(IEnumerable<string> tokens, string directory, Func<bool> action, HashSet<string>? running = null)
     {
         var processFiles = new List<FileStream>();
 
@@ -1629,9 +1711,16 @@ internal static class PersistentStorageHelper
         {
             foreach (var token in tokens)
             {
+                if (running != null && running.Contains(token))
+                {
+                    // The process was found to be running already, which is not looked at again for each of its leases
+                    return false;
+                }
+
                 if (!IsThisMachine(token))
                 {
                     // Whether the process is running cannot be told, as locks are not necessarily seen by other machines
+                    running?.Add(token);
                     return false;
                 }
 
@@ -1647,6 +1736,7 @@ internal static class PersistentStorageHelper
                     if (processFile.Length != 0 || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                     {
                         // The file is not one that was created by a process
+                        running?.Add(token);
                         return false;
                     }
 
@@ -1660,6 +1750,7 @@ internal static class PersistentStorageHelper
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     // The file is locked by the process that created it
+                    running?.Add(token);
                     return false;
                 }
                 finally
@@ -1679,8 +1770,10 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static bool RemoveOrphanedOwnerFile(string ownerPath, string leasePath, string token)
+    private static bool RemoveOrphanedOwnerFile(string ownerPath, string leasePath, string token, out bool counted, HashSet<string>? running = null)
     {
+        counted = false;
+
         if (File.Exists(leasePath))
         {
             return false;
@@ -1692,12 +1785,14 @@ internal static class PersistentStorageHelper
         // longer needed, such as because it was in use at the time.
         if (File.GetLastWriteTimeUtc(ownerPath) < DateTime.UtcNow - ProcessFileGracePeriod)
         {
-            RemoveOwnerFile(ownerPath);
+            counted = RemoveOwnerFile(ownerPath);
             return !File.Exists(ownerPath);
         }
 
         // A process that has exited cannot publish a lease, but could have done so just before, so the lease is checked for again
-        return WhileExited(
+        var removed = false;
+
+        var gone = WhileExited(
             [token],
             GetDirectory(ownerPath),
             () =>
@@ -1707,10 +1802,14 @@ internal static class PersistentStorageHelper
                     return false;
                 }
 
-                TryDeleteFile(ownerPath);
+                removed = RemoveOwnerFile(ownerPath);
 
                 return true;
-            });
+            },
+            running);
+
+        counted = removed;
+        return gone;
     }
 
     private static void RemoveExitedProcessFile(string processPath)
@@ -2113,9 +2212,9 @@ internal static class PersistentStorageHelper
         public int Leases { get; set; }
 
         /// <summary>
-        /// Gets or sets the number of owner files that the process has created in the directory.
+        /// Gets or sets the number of times that the process has created or removed an owner file in the directory.
         /// Access is synchronized using <see cref="ProcessFilesSync"/>.
         /// </summary>
-        public long Created { get; set; }
+        public long Changes { get; set; }
     }
 }
