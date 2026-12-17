@@ -827,8 +827,10 @@ internal static partial class SqlProcessor
 
             if (end == sql.Length || sql[end] != CloseParenChar)
             {
+                // The query will be omitted. Stop before another token can rescan the same suffix.
                 state.SuppressQuery = true;
-                return false;
+                state.ParsePosition = sql.Length;
+                return true;
             }
 
             end++;

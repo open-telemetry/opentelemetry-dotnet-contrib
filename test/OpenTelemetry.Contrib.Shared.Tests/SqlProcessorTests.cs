@@ -42,6 +42,17 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void GetSanitizedSql_SqliteAttachRepeatedUnterminatedParameters_SuppressesQueryDetails()
+    {
+        var parameters = string.Concat(Enumerable.Repeat("$a(", 16_384));
+        var result = GetSanitizedSql($"ATTACH DATABASE {parameters}", SqlDialect.Sqlite);
+
+        Assert.True(result.SuppressQueryText);
+        Assert.Empty(result.SanitizedSql);
+        Assert.Empty(result.DbQuerySummary);
+    }
+
+    [Fact]
     public void GetSanitizedSql_SqliteLineCommentWithCarriageReturn_RedactsFollowingLiteral()
     {
         var sql = "-- note\r' text\nSELECT 'opaquevalue'";
