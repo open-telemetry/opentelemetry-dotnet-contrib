@@ -3,6 +3,7 @@
 
 using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using Google.Protobuf;
 using OpAmp.Proto.V1;
 using OpenTelemetry.OpAmp.Client.Internal;
@@ -48,7 +49,7 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     [Fact]
     public async Task OpAmpPipe_DrainsSynchronouslyCompletedBurstOnSingleThreadInFifoOrder()
     {
-        const int customMessageCount = 64;
+        const int customMessageCount = OpAmpPipe.MaxConsecutiveSynchronousSends - 2;
 
         using var transport = new InlineCompletionTransport();
         var settings = new OpAmpClientSettings();
@@ -80,6 +81,42 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     }
 
     [Fact]
+    public async Task OpAmpPipe_ReschedulesAndPreservesFifoOrder_WhenSynchronousBurstExceedsBatchLimit()
+    {
+        const int customMessageCount = (OpAmpPipe.MaxConsecutiveSynchronousSends * 2) + 5;
+
+        using var transport = new InlineCompletionTransport();
+        var settings = new OpAmpClientSettings
+        {
+            MaxPendingCustomMessages = customMessageCount + 10,
+        };
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        AppendHeartbeat(pipe);
+
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.Equal(customMessageCount + 2, transport.SendCount);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 2).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
     public async Task OpAmpPipe_ContinuesDrainingBurst_WhenSynchronousSendFails()
     {
         const int customMessageCount = 8;
@@ -87,6 +124,39 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
         using var transport = new InlineCompletionTransport(
             syncThrowOnSendNumber: 3,
             faultedTaskOnSendNumber: 6);
+        var settings = new OpAmpClientSettings();
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.Equal(customMessageCount + 1, transport.SendCount);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 1).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
+    public async Task OpAmpPipe_ContinuesDrainingBurst_WhenSendExceptionToStringThrows()
+    {
+        const int customMessageCount = 4;
+
+        using var eventListener = new OpAmpErrorEventListener();
+        using var transport = new InlineCompletionTransport(
+            throwingToStringExceptionOnSendNumber: 2);
         var settings = new OpAmpClientSettings();
         var processor = new FrameProcessor();
         using var pipe = new OpAmpPipe(settings, processor, transport);
@@ -130,12 +200,18 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
             AppendCustomMessage(pipe, i);
         }
 
+        // Leave accumulated data intact (Dispose clears pendingFrames, not hasAccumulatedData)
+        // so this test exercises the drain loop's disposal guard.
+        AppendHeartbeat(pipe);
+
         var flushTask = pipe.FlushAsync(TestContext.Current.CancellationToken);
+        var drainTask = pipe.DrainTask;
 
         pipe.Dispose();
         await flushTask;
 
         transport.CompleteFirstSend();
+        await drainTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
         Assert.Equal(1, transport.SendCount);
     }
@@ -179,14 +255,19 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
         private readonly List<ulong> sequenceNumbers = [];
         private readonly int? syncThrowOnSendNumber;
         private readonly int? faultedTaskOnSendNumber;
+        private readonly int? throwingToStringExceptionOnSendNumber;
         private int maximumStackDepth;
         private int minimumStackDepth = int.MaxValue;
         private int sendCount;
 
-        public InlineCompletionTransport(int? syncThrowOnSendNumber = null, int? faultedTaskOnSendNumber = null)
+        public InlineCompletionTransport(
+            int? syncThrowOnSendNumber = null,
+            int? faultedTaskOnSendNumber = null,
+            int? throwingToStringExceptionOnSendNumber = null)
         {
             this.syncThrowOnSendNumber = syncThrowOnSendNumber;
             this.faultedTaskOnSendNumber = faultedTaskOnSendNumber;
+            this.throwingToStringExceptionOnSendNumber = throwingToStringExceptionOnSendNumber;
         }
 
         public int SendCount => Volatile.Read(ref this.sendCount);
@@ -261,6 +342,11 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
                 return Task.FromException(new InvalidOperationException($"Simulated faulted task on send #{currentSend}."));
             }
 
+            if (currentSend == this.throwingToStringExceptionOnSendNumber)
+            {
+                throw new ThrowingToStringException();
+            }
+
             return Task.CompletedTask;
         }
 
@@ -301,6 +387,22 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
         {
             this.sendStarted.Dispose();
             this.sent.Dispose();
+        }
+    }
+
+    private sealed class ThrowingToStringException : Exception
+    {
+        public override string ToString() => throw new InvalidOperationException("Simulated ToString failure.");
+    }
+
+    private sealed class OpAmpErrorEventListener : EventListener
+    {
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "OpenTelemetry-OpAmp-Client")
+            {
+                this.EnableEvents(eventSource, EventLevel.Error);
+            }
         }
     }
 }

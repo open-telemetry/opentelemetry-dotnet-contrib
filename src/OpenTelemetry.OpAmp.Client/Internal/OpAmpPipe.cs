@@ -14,6 +14,8 @@ namespace OpenTelemetry.OpAmp.Client.Internal;
 
 internal sealed class OpAmpPipe : IDisposable
 {
+    internal const int MaxConsecutiveSynchronousSends = 64;
+
     private static readonly byte[] EmptyInstanceUid = new byte[16];
 
     private readonly IOpAmpTransport transport;
@@ -39,6 +41,7 @@ internal sealed class OpAmpPipe : IDisposable
     private ByteString? assignedInstanceUid;
     private long framesBuilt;
     private long framesCompleted;
+    private Task drainTask = Task.CompletedTask;
 
     public OpAmpPipe(OpAmpClientSettings settings, FrameProcessor processor)
         : this(settings, processor, ConstructTransport(settings, processor))
@@ -56,6 +59,17 @@ internal sealed class OpAmpPipe : IDisposable
         this.frameHandler = new(this.OnServerFrameReceived);
         this.processor.Subscribe(this.frameHandler);
         this.applyAssignedInstanceUid = this.ApplyAssignedInstanceUid;
+    }
+
+    internal Task DrainTask
+    {
+        get
+        {
+            lock (this.frameLock)
+            {
+                return this.drainTask;
+            }
+        }
     }
 
     public async Task StartAsync(CancellationToken token = default)
@@ -313,7 +327,7 @@ internal sealed class OpAmpPipe : IDisposable
         // transport cannot overflow the call stack and queued frames do not pay a Task.Run
         // dispatch per message. The drain task must start even when token is canceled so it
         // can release the busy state.
-        _ = Task.Run(
+        this.drainTask = Task.Run(
             () => this.DrainMessagesAsync(firstMessage, token),
             CancellationToken.None);
     }
@@ -331,24 +345,37 @@ internal sealed class OpAmpPipe : IDisposable
     private async Task DrainMessagesAsync(AgentToServer firstMessage, CancellationToken token)
     {
         var message = firstMessage;
+        var consecutiveSyncSends = 0;
 
         try
         {
             while (true)
             {
+                var completedSynchronously = true;
+
                 try
                 {
                     OpAmpClientEventSource.Log.SendingMessage();
 
                     // HTTP sends include synchronous response dispatch. Keep the slot busy until
                     // every listener has returned so later responses cannot overtake this one.
-                    await this.transport.SendAsync(message, token, this.applyAssignedInstanceUid)
-                        .ConfigureAwait(false);
+                    var sendTask = this.transport.SendAsync(message, token, this.applyAssignedInstanceUid);
+                    completedSynchronously = sendTask.IsCompleted;
+                    await sendTask.ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
-                    OpAmpClientEventSource.Log.SendMessageException(ex);
+                    try
+                    {
+                        OpAmpClientEventSource.Log.SendMessageException(ex);
+                    }
+                    catch
+                    {
+                        // Isolate diagnostic logging failures so frame completion and draining still run.
+                    }
                 }
+
+                consecutiveSyncSends = completedSynchronously ? consecutiveSyncSends + 1 : 0;
 
                 lock (this.frameLock)
                 {
@@ -358,6 +385,16 @@ internal sealed class OpAmpPipe : IDisposable
                     if (this.isDisposed || this.DequeueNextMessageLocked() is not { } nextMessage)
                     {
                         this.isBusy = false;
+                        return;
+                    }
+
+                    if (consecutiveSyncSends >= MaxConsecutiveSynchronousSends)
+                    {
+                        // Yield the thread-pool worker after a bounded synchronous batch while
+                        // keeping isBusy reserved so ordering is preserved and other work is not starved.
+                        this.drainTask = Task.Run(
+                            () => this.DrainMessagesAsync(nextMessage, token),
+                            CancellationToken.None);
                         return;
                     }
 
