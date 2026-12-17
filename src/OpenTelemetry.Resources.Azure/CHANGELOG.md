@@ -7,7 +7,7 @@
 
 * The Azure VM detector no longer emits an empty `cloud.resource_id` resource
   attribute when the instance metadata does not contain a resource ID.
-  ([#NNNN](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/NNNN))
+  ([#6258](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6258))
 
 ## 1.21.0-beta.2
 
