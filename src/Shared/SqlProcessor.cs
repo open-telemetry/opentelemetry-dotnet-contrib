@@ -581,10 +581,11 @@ internal static partial class SqlProcessor
 
                 var literalStart = state.ParsePosition;
 
-                if (state.Pending == PendingToken.SqlitePragmaPassword &&
-                    (sqlSpan[literalStart] is '+' or '-' or DotChar || char.IsAsciiDigit(sqlSpan[literalStart])))
+                if (state.NextIsSqlitePassword &&
+                    (sqlSpan[literalStart] is '+' or '-' or DotChar || char.IsAsciiDigit(sqlSpan[literalStart]) ||
+                     (state.Pending == PendingToken.SqliteAttachPassword && sqlSpan[literalStart] == '?')))
                 {
-                    if (!SanitizeSqlitePragmaNumber(sqlSpan, buffer, ref state))
+                    if (!SanitizeSqlitePasswordNumberOrParameter(sqlSpan, buffer, ref state))
                     {
                         state.SuppressQuery = true;
                         break;
@@ -628,7 +629,7 @@ internal static partial class SqlProcessor
                     }
                     else if (state.NextIsPassword)
                     {
-                        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sqlSpan, state.ParsePosition))
+                        if (state.NextIsSqlitePassword && !IsAtSqlitePasswordEnd(sqlSpan, state.ParsePosition, in state))
                         {
                             state.SuppressQuery = true;
                             break;
@@ -1141,7 +1142,7 @@ internal static partial class SqlProcessor
                   ((state.Dialect == SqlDialect.Sqlite && (state.Statement & StatementContext.SqliteAttachStatement) != 0) ||
                    IsSqliteKeyWord(state.PreviousWord))))
             {
-                if (state.Pending == PendingToken.SqlitePragmaPassword)
+                if (state.NextIsSqlitePassword)
                 {
                     // After unexpected punctuation we cannot identify the key value reliably.
                     state.SuppressQuery = true;
@@ -1254,7 +1255,7 @@ internal static partial class SqlProcessor
             return true;
         }
 
-        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sql, end + 1))
+        if (state.NextIsSqlitePassword && !IsAtSqlitePasswordEnd(sql, end + 1, in state))
         {
             state.SuppressQuery = true;
             state.ParsePosition = sql.Length;
@@ -1446,10 +1447,23 @@ internal static partial class SqlProcessor
             (sql[next] != DotChar || position == pragmaNameEnd);
     }
 
-    private static bool IsAtSqlitePragmaValueEnd(ReadOnlySpan<char> sql, int position)
+    private static bool IsAtSqlitePasswordEnd(ReadOnlySpan<char> sql, int position, in ParseState state)
     {
         position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
-        if (position < sql.Length && sql[position] == CloseParenChar)
+        if (state.Pending == PendingToken.SqliteAttachPassword)
+        {
+            // Keep balanced wrappers around a scalar key. A compound expression could contain further key material.
+            for (var depth = state.SqliteAttachParenthesisDepth; depth > 0; depth--)
+            {
+                if (position == sql.Length || sql[position] != CloseParenChar)
+                {
+                    return false;
+                }
+
+                position = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
+            }
+        }
+        else if (position < sql.Length && sql[position] == CloseParenChar)
         {
             position = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
         }
@@ -2862,8 +2876,21 @@ internal static partial class SqlProcessor
         };
     }
 
-    private static bool SanitizeSqlitePragmaNumber(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
+    private static bool SanitizeSqlitePasswordNumberOrParameter(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
     {
+        if (sql[state.ParsePosition] == '?')
+        {
+            var end = state.ParsePosition + 1;
+            while (end < sql.Length && char.IsAsciiDigit(sql[end]))
+            {
+                end++;
+            }
+
+            buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
+            state.ParsePosition = end;
+            return IsAtSqlitePasswordEnd(sql, end, in state);
+        }
+
         // SQLite permits trivia between the sign and the number.
         if (sql[state.ParsePosition] is '+' or '-')
         {
@@ -2872,7 +2899,7 @@ internal static partial class SqlProcessor
 
         return state.ParsePosition < sql.Length &&
             (SanitizeBasePrefixedLiteral(sql, buffer, ref state) || SanitizeNumericLiteral(sql, buffer, ref state)) &&
-            IsAtSqlitePragmaValueEnd(sql, state.ParsePosition);
+            IsAtSqlitePasswordEnd(sql, state.ParsePosition, in state);
     }
 
     private static bool SanitizeNumericLiteral(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
@@ -3350,7 +3377,9 @@ internal static partial class SqlProcessor
 
         public readonly bool NextIsAccountName => this.Pending == PendingToken.AccountName;
 
-        public readonly bool NextIsPassword => this.Pending is PendingToken.Password or PendingToken.SqlitePragmaPassword;
+        public readonly bool NextIsPassword => this.Pending == PendingToken.Password || this.NextIsSqlitePassword;
+
+        public readonly bool NextIsSqlitePassword => this.Pending is PendingToken.SqlitePragmaPassword or PendingToken.SqliteAttachPassword;
 
         public readonly bool InLoginOrUserStatement => (this.Statement & StatementContext.LoginOrUser) != 0;
 

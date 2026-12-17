@@ -126,6 +126,9 @@ internal static partial class SqlProcessor
 
         // The value of a SQLite key pragma, whose argument must be a single value.
         SqlitePragmaPassword,
+
+        // The value of a SQLite ATTACH KEY clause.
+        SqliteAttachPassword,
     }
 
     /// <summary>
@@ -611,7 +614,7 @@ internal static partial class SqlProcessor
 
                 if (previousPrevious == SqlWord.As)
                 {
-                    return PendingToken.Password;
+                    return PendingToken.SqliteAttachPassword;
                 }
             }
 
@@ -914,28 +917,29 @@ internal static partial class SqlProcessor
     {
         var start = state.ParsePosition;
 
+        var sqlitePassword = state.NextIsSqlitePassword;
+
         // A variable is not a password, nor is a string in dollar quotes (e.g. $$password$$), which is a literal.
-        if (!IsWordChar(sql[start]) ||
-            sql[start] == AtChar ||
+        if (!IsPasswordWordChar(sql[start], sqlitePassword) ||
             TryFindDollarQuotedLiteralEnd(sql, start, state.Dialect, out _))
         {
             return false;
         }
 
         var end = start + 1;
-        while (end < sql.Length && IsWordChar(sql[end]) && sql[end] != AtChar)
+        while (end < sql.Length && IsPasswordWordChar(sql[end], sqlitePassword))
         {
             end++;
         }
 
-        // A word directly followed by a quote can be a literal prefix. For SQLite key pragmas, only X'...' is such a literal.
+        // A word directly followed by a quote can be a literal prefix. SQLite supports X'...'.
         if (end < sql.Length && sql[end] == SingleQuoteChar &&
-            (state.Pending != PendingToken.SqlitePragmaPassword || (end == start + 1 && sql[start] is 'x' or 'X')))
+            (!sqlitePassword || (end == start + 1 && sql[start] is 'x' or 'X')))
         {
             return false;
         }
 
-        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sql, end))
+        if (sqlitePassword && !IsAtSqlitePasswordEnd(sql, end, in state))
         {
             state.SuppressQuery = true;
             state.ParsePosition = sql.Length;
@@ -966,5 +970,8 @@ internal static partial class SqlProcessor
         state.PreviousTokenEndPosition = end;
 
         return true;
+
+        static bool IsPasswordWordChar(char value, bool sqlite) =>
+            sqlite ? IsSqliteIdentifierCharacter(value) : IsWordChar(value) && value != AtChar;
     }
 }

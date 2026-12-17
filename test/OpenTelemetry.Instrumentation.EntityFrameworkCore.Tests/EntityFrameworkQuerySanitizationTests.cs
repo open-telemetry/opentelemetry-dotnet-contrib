@@ -277,7 +277,10 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     [InlineData(
         "ATTACH DATABASE (private_filename)/* no alias */; SELECT 42",
         "ATTACH DATABASE (?); SELECT ?")]
-    public void SqliteProvider_FailedAttachWithoutAlias_RedactsFilenameFromBothQueryTextAttributes(string commandText, string expected)
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY -opaquevalue", null)]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY (1 - opaquevalue)", null)]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY 'sample' || opaquevalue", null)]
+    public void SqliteProvider_FailedAttach_ProtectsBothQueryTextAttributes(string commandText, string? expected)
     {
         var exported = new List<Activity>();
 
