@@ -671,6 +671,29 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("PRAGMA key \"opaquevalue\"", "PRAGMA key ?")]
+    [InlineData("PRAGMA key opaquevalue", "PRAGMA key ?")]
+    [InlineData("PRAGMA \"main\".\"hexkey\" opaquevalue", "PRAGMA \"main\".\"hexkey\" ?")]
+    [InlineData("PRAGMA key; SELECT opaquevalue FROM items", "PRAGMA key; SELECT opaquevalue FROM items")]
+    [InlineData("PRAGMA main.key \"opaque\"\"value\"", "PRAGMA main.key ?")]
+    [InlineData("PRAGMA \"main\"/* qualifier */ . [rekey] [opaquevalue]", "PRAGMA \"main\" . [rekey] ?")]
+    [InlineData("PRAGMA [main].`key` `opaquevalue`", "PRAGMA [main].`key` ?")]
+    [InlineData("PRAGMA 'main'.'key' \"opaquevalue\"", "PRAGMA ?.? ?")]
+    [InlineData("PRAGMA foreign_keys \"opaquevalue\"; SELECT [key]", "PRAGMA foreign_keys ?; SELECT [key]")]
+    [InlineData("PRAGMA main \"rekey\" = opaquevalue", "PRAGMA main ? = ?")]
+    [InlineData("PRAGMA main [rekey](opaquevalue)", "PRAGMA main ?(?)")]
+    [InlineData("PRAGMA main..\"opaquevalue\"", "PRAGMA main..?")]
+    [InlineData("PRAGMA \"main\" . \"opaquevalue", "PRAGMA \"main\" . ?")]
+    [InlineData("PRAGMA \"main\" . \"foreign_keys\"; PRAGMA \"page_size\"", "PRAGMA \"main\" . \"foreign_keys\"; PRAGMA \"page_size\"")]
+    public void GetSanitizedSql_SqlitePragma_RecognizesOnlyQuotedNameComponents(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
     [InlineData("EXPLAIN PRAGMA main.\"key\" = example", "EXPLAIN PRAGMA main.\"key\" = ?")]
     [InlineData("EXPLAIN QUERY PLAN PRAGMA key(example)", "EXPLAIN QUERY PLAN PRAGMA key(?)")]
     [InlineData(

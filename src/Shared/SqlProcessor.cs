@@ -618,13 +618,13 @@ internal static partial class SqlProcessor
                     }
                     else if (state.Dialect == SqlDialect.Sqlite &&
                              (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
-                             sqlSpan[literalStart] == SingleQuoteChar &&
+                             sqlSpan[literalStart] is SingleQuoteChar or DoubleQuoteChar or OpenSquareBracketChar or BacktickChar &&
                              state.ParsePosition > literalStart + 2 &&
-                             sqlSpan[state.ParsePosition - 1] == SingleQuoteChar &&
+                             sqlSpan[state.ParsePosition - 1] == (sqlSpan[literalStart] == OpenSquareBracketChar ? CloseSquareBracketChar : sqlSpan[literalStart]) &&
                              IsSqliteKeyWord(ClassifyWord(sqlSpan.Slice(literalStart + 1, state.ParsePosition - literalStart - 2))) &&
                              IsFollowedBySqlitePragmaValue(sqlSpan, state.ParsePosition))
                     {
-                        // SQLite also accepts a single-quoted pragma name. The name itself was sanitized as a literal.
+                        // Keep redacting the key value when the quoted directive itself was sanitized as a literal.
                         literalWord = SqlWord.Key;
                         state.Pending = PendingToken.Password;
                     }
@@ -1343,10 +1343,57 @@ internal static partial class SqlProcessor
         position < sql.Length &&
         (sql[position] is OpenSquareBracketChar or UnderscoreChar || char.IsLetter(sql[position]));
 
+    private static int FindSqlitePragmaNameEnd(ReadOnlySpan<char> sql, int position)
+    {
+        var start = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
+        var end = FindNamePartEnd(sql, start);
+        var separator = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
+
+        // SQLite PRAGMA takes a name with at most one optional schema qualifier.
+        return end > start && separator < sql.Length && sql[separator] == DotChar
+            ? FindNamePartEnd(sql, SkipWhitespaceAndComments(sql, separator + 1, SqlDialect.Sqlite))
+            : end;
+
+        static int FindNamePartEnd(ReadOnlySpan<char> sql, int start)
+        {
+            if (start >= sql.Length)
+            {
+                return start;
+            }
+
+            var firstChar = sql[start];
+            switch (firstChar)
+            {
+                case SingleQuoteChar or DoubleQuoteChar or BacktickChar:
+                    var end = FindQuotedLiteralEnd(sql, start, firstChar, SqlDialect.Sqlite);
+                    return end < 0 ? start : end + 1;
+                case OpenSquareBracketChar:
+                    var closingBracket = sql.Slice(start + 1).IndexOf(CloseSquareBracketChar);
+                    return closingBracket < 0 ? start : start + closingBracket + 2;
+                default:
+                    if (!IsSqliteIdentifierCharacter(firstChar) || char.IsAsciiDigit(firstChar) || firstChar == DollarChar)
+                    {
+                        return start;
+                    }
+
+                    var position = start + 1;
+                    while (position < sql.Length && IsSqliteIdentifierCharacter(sql[position]))
+                    {
+                        position++;
+                    }
+
+                    return position;
+            }
+        }
+    }
+
     private static bool IsFollowedBySqlitePragmaValue(ReadOnlySpan<char> sql, int position)
     {
         position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
-        return position < sql.Length && sql[position] is EqualsChar or OpenParenChar;
+
+        // A bare value without a separator is invalid, but the failed command can still be recorded.
+        return position < sql.Length &&
+            (sql[position] is EqualsChar or OpenParenChar || IsSqliteIdentifierCharacter(sql[position]));
     }
 
     private static int FindSqliteAttachFilenameStart(ReadOnlySpan<char> sql, int position)
@@ -1465,9 +1512,7 @@ internal static partial class SqlProcessor
         BacktickChar when IsBacktickIdentifierDelimiter(BacktickChar, state.Dialect) =>
             FindDelimitedIdentifierEnd(sql, start, BacktickChar, Has(state.Dialect, SqlDialect.BackslashEscapedIdentifiers), ref state.NoTerminatingBacktickQuotedIdentifierAhead),
         DoubleQuoteChar when !Has(state.Dialect, SqlDialect.DoubleQuotedStrings) ||
-                             (state.Dialect == SqlDialect.Sqlite &&
-                              (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
-                              !state.NextIsPassword) =>
+                             (state.IsInSqlitePragmaName(start) && !state.NextIsPassword) =>
             FindDelimitedIdentifierEnd(sql, start, DoubleQuoteChar, false, ref state.NoTerminatingDoubleQuotedIdentifierAhead),
         _ => -1,
     };
@@ -2312,22 +2357,22 @@ internal static partial class SqlProcessor
 
         // SQLite can interpret bracketed and backtick-quoted tokens as filenames before the
         // top-level AS. URI filenames may contain encryption keys.
-        var isSqliteAttachFilename = currentChar is OpenSquareBracketChar or BacktickChar &&
-            state.InSqliteAttachFilename;
+        // These delimiters can also surround a pragma value when its separator is missing.
+        var isSqlitePragmaName = state.IsInSqlitePragmaName(state.ParsePosition);
+        var isSqliteDelimitedValue = currentChar is OpenSquareBracketChar or BacktickChar &&
+            (state.InSqliteAttachFilename ||
+             ((state.Statement & StatementContext.SqlitePragmaStatement) != 0 && !isSqlitePragmaName));
 
         // MySQL/MariaDB, GoogleSQL, SQL Server, SQLite, and Firebird can treat double-quoted
         // tokens as string literals. Their mode or dialect is not always available here, so redact
         // the token even when it could be an identifier. A quoted SQLite PRAGMA name is known to be
         // an identifier; let its directive parser retain it and recognize key pragmas.
-        if (currentChar == DoubleQuoteChar &&
-            state.Dialect == SqlDialect.Sqlite &&
-            (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
-            !state.NextIsPassword)
+        if (currentChar == DoubleQuoteChar && isSqlitePragmaName && !state.NextIsPassword)
         {
             return false;
         }
 
-        if (!isSqliteAttachFilename &&
+        if (!isSqliteDelimitedValue &&
             (currentChar != DoubleQuoteChar || !Has(state.Dialect, SqlDialect.DoubleQuotedStrings)))
         {
             return false;
@@ -3174,6 +3219,9 @@ internal static partial class SqlProcessor
         // Parentheses can contain an expression or subquery in SQLite ATTACH's schema alias.
         public int SqliteAttachParenthesisDepth;
 
+        // The position after the SQLite PRAGMA name, including any schema qualifier.
+        public int SqlitePragmaNameEnd;
+
         // The first token of the SQLite ATTACH filename expression after DATABASE and any opening parentheses.
         public int SqliteAttachFilenameStart;
 
@@ -3241,6 +3289,9 @@ internal static partial class SqlProcessor
         /// nothing further is appended to it.
         /// </summary>
         public readonly bool SummaryIsComplete => this.SummaryPosition >= MaxSummaryLength;
+
+        public readonly bool IsInSqlitePragmaName(int position) =>
+            (this.Statement & StatementContext.SqlitePragmaStatement) != 0 && position < this.SqlitePragmaNameEnd;
     }
 
     private sealed class LastSanitizedStatement

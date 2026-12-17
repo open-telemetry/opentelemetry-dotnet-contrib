@@ -201,6 +201,33 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("PRAGMA key \"opaquevalue\"")]
+    [InlineData("PRAGMA key opaquevalue")]
+    public void SqliteProvider_FailedKeyPragma_RedactsValueFromBothQueryTextAttributes(string commandText)
+    {
+        const string Expected = "PRAGMA key ?";
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
     [InlineData(
         "EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
         "EXPLAIN ATTACH DATABASE ? AS [reports]")]

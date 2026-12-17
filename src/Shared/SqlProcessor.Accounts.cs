@@ -541,6 +541,7 @@ internal static partial class SqlProcessor
             if (word == SqlWord.Pragma)
             {
                 state.Statement |= StatementContext.SqlitePragmaStatement;
+                state.SqlitePragmaNameEnd = FindSqlitePragmaNameEnd(sql, end);
             }
             else if (word == SqlWord.Attach)
             {
