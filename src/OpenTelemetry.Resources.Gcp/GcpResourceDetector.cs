@@ -61,11 +61,24 @@ internal sealed class GcpResourceDetector : IResourceDetector
 
         if (platform.GkeDetails is { } details)
         {
-            AddGkeClusterLocation(attributeList, details.ClusterLocation);
+            var validClusterLocation = AddGkeClusterLocation(attributeList, details.ClusterLocation);
             attributeList.Add(new(ResourceSemanticConventions.AttributeHostId, details.InstanceId));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sCluster, details.ClusterName));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sNamespace, details.NamespaceId));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sPod, details.HostName));
+
+            // The resource is the cluster, e.g. //container.googleapis.com/projects/{project}/locations/{location}/clusters/{cluster}.
+            // The location is only used if it is a well-formed region or zone.
+            if (validClusterLocation)
+            {
+                AddFullResourceName(
+                    attributeList,
+                    "container.googleapis.com",
+                    $"projects/{platform.ProjectId}/locations/{details.ClusterLocation}/clusters/{details.ClusterName}",
+                    platform.ProjectId,
+                    details.ClusterLocation,
+                    details.ClusterName);
+            }
         }
 
         return attributeList;
@@ -159,6 +172,20 @@ internal sealed class GcpResourceDetector : IResourceDetector
             new(ResourceSemanticConventions.AttributeCloudAccount, platform.ProjectId),
             new(ResourceSemanticConventions.AttributeCloudPlatform, ResourceAttributeConstants.GcpGaePlatformValue),
         ];
+
+        if (platform.GaeDetails is { } details)
+        {
+            // The resource is the service version that the instance belongs to,
+            // e.g. //appengine.googleapis.com/apps/{project}/services/{service}/versions/{version}.
+            AddFullResourceName(
+                attributeList,
+                "appengine.googleapis.com",
+                $"apps/{platform.ProjectId}/services/{details.ServiceId}/versions/{details.VersionId}",
+                platform.ProjectId,
+                details.ServiceId,
+                details.VersionId);
+        }
+
         return attributeList;
     }
 
@@ -176,19 +203,19 @@ internal sealed class GcpResourceDetector : IResourceDetector
             attributeList.Add(new(ResourceSemanticConventions.AttributeHostId, details.InstanceId));
             attributeList.Add(new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, details.Location));
 
-            AddGceInstanceAttributes(attributeList, details.MetadataJson);
+            AddGceInstanceAttributes(attributeList, details.MetadataJson, platform.ProjectId, details.Location);
         }
 
         return attributeList;
     }
 
-    private static void AddGkeClusterLocation(
+    private static bool AddGkeClusterLocation(
         List<KeyValuePair<string, object>> attributeList,
         string? clusterLocation)
     {
         if (clusterLocation is not { Length: > 0 })
         {
-            return;
+            return false;
         }
 
         // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud.md
@@ -215,20 +242,23 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 }
                 else
                 {
-                    return;
+                    return false;
                 }
             }
             else if (ch is not ((>= 'a' and <= 'z') or (>= '0' and <= '9')))
             {
-                return;
+                return false;
             }
         }
+
+        var valid = false;
 
         if (hyphenCount == 1)
         {
             if (firstHyphen > 0 && firstHyphen < clusterLocation.Length - 1)
             {
                 attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, clusterLocation));
+                valid = true;
             }
         }
         else if (hyphenCount == 2)
@@ -243,8 +273,11 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 attributeList.Add(new(
                     ResourceSemanticConventions.AttributeCloudRegion,
                     clusterLocation.Substring(0, secondHyphen)));
+                valid = true;
             }
         }
+
+        return valid;
     }
 
     private static void AddCloudResourceId(
@@ -263,7 +296,27 @@ internal sealed class GcpResourceDetector : IResourceDetector
         }
     }
 
-    private static void AddGceInstanceAttributes(List<KeyValuePair<string, object>> attributeList, string? metadataJson)
+    private static void AddFullResourceName(
+        List<KeyValuePair<string, object>> attributeList,
+        string service,
+        string path,
+        params string?[] requiredParts)
+    {
+        // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud.md
+        // https://docs.cloud.google.com/asset-inventory/docs/asset-names
+        // Only emit the full resource name if every part used to build it is known.
+        foreach (var part in requiredParts)
+        {
+            if (part is not { Length: > 0 })
+            {
+                return;
+            }
+        }
+
+        attributeList.Add(new(ResourceSemanticConventions.AttributeCloudResourceId, $"//{service}/{path}"));
+    }
+
+    private static void AddGceInstanceAttributes(List<KeyValuePair<string, object>> attributeList, string? metadataJson, string? projectId, string? zone)
     {
         if (metadataJson is not { Length: > 0 })
         {
@@ -310,6 +363,15 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 && nameElement.GetString() is { Length: > 0 } name)
             {
                 attributeList.Add(new(ResourceAttributeConstants.AttributeGcpGceInstanceName, name));
+
+                // The resource is the instance, e.g. //compute.googleapis.com/projects/{project}/zones/{zone}/instances/{name}.
+                AddFullResourceName(
+                    attributeList,
+                    "compute.googleapis.com",
+                    $"projects/{projectId}/zones/{zone}/instances/{name}",
+                    projectId,
+                    zone,
+                    name);
             }
         }
         catch (JsonException ex)

@@ -65,6 +65,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.account.id        | auto                       |
 | cloud.availability_zone | auto (zonal clusters only) |
 | cloud.region            | auto                       |
+| cloud.resource_id       | auto                       |
 | host.id                 | auto                       |
 | k8s.cluster.name        | auto                       |
 | k8s.namespace.name      | auto                       |
@@ -77,6 +78,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.provider          | gcp            |
 | cloud.platform          | gcp_app_engine |
 | cloud.account.id        | auto           |
+| cloud.resource_id       | auto           |
 
 ### Google Cloud Run
 
@@ -111,6 +113,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.platform          | gcp_compute_engine |
 | cloud.account.id        | auto               |
 | cloud.availability_zone | auto               |
+| cloud.resource_id       | auto               |
 | gcp.gce.instance.name   | auto               |
 | host.id                 | auto               |
 | host.image.name         | auto               |

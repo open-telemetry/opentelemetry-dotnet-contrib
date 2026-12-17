@@ -27,6 +27,11 @@
 * Updated Semantic Conventions version to `1.46.0`.
   ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
+* Add the `cloud.resource_id` resource attribute when running on Google
+  Kubernetes Engine (the cluster), Google App Engine (the service version)
+  and Google Compute Engine (the instance).
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
+
 ## 1.0.0-alpha.10
 
 Released 2026-Nov-11
