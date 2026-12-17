@@ -508,7 +508,24 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("ATTACH DATABASE private_filename", "ATTACH DATABASE ?")]
+    [InlineData("EXPLAIN ATTACH ((private_filename)/* no alias */)", "EXPLAIN ATTACH ((?))")]
+    [InlineData("ATTACH DATABASE (private_filename-- no alias or closing parenthesis", "ATTACH DATABASE (?")]
+    [InlineData(
+        "ATTACH DATABASE (/* filename */private_filename); SELECT private_filename FROM items WHERE id = 42",
+        "ATTACH DATABASE (?); SELECT private_filename FROM items WHERE id = ?")]
+    [InlineData("ATTACH DATABASE (private_filename; SELECT 1", "ATTACH DATABASE (?; SELECT ?")]
+    public void GetSanitizedSql_SqliteAttachBareFilenameWithoutAlias_RedactsFilename(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
     [InlineData("ATTACH DATABASE lower(':memory:') AS reports", "ATTACH DATABASE lower(?) AS reports")]
+    [InlineData("ATTACH DATABASE (lower(':memory:')); SELECT 1", "ATTACH DATABASE (lower(?)); SELECT ?")]
     [InlineData("ATTACH DATABASE CURRENT_TIME AS reports", "ATTACH DATABASE CURRENT_TIME AS reports")]
     [InlineData(
         "ATTACH (SELECT filename FROM (SELECT ':memory:' AS filename)) AS reports",

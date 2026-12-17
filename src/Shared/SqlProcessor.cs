@@ -1382,19 +1382,18 @@ internal static partial class SqlProcessor
         }
 
         // SQLite treats a bare identifier as a string only if it is the entire filename expression.
-        // Allow redundant parentheses, but leave function calls and subqueries to the normal parser.
         var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
-        for (var depth = state.SqliteAttachParenthesisDepth; depth > 0; depth--)
+        var depth = state.SqliteAttachParenthesisDepth;
+        while (depth > 0 && next < sql.Length && sql[next] == CloseParenChar)
         {
-            if (next == sql.Length || sql[next] != CloseParenChar)
-            {
-                return false;
-            }
-
             next = SkipWhitespaceAndComments(sql, next + 1, SqlDialect.Sqlite);
+            depth--;
         }
 
-        if (!IsSqliteKeywordAt(sql, next, "as"))
+        // Failed statements can end before AS and before closing parentheses.
+        if (next < sql.Length &&
+            sql[next] != SemicolonChar &&
+            (depth > 0 || !IsSqliteKeywordAt(sql, next, "as")))
         {
             return false;
         }

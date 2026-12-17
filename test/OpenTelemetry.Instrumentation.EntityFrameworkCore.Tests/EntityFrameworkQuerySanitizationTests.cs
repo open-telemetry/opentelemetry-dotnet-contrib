@@ -233,6 +233,34 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
+    [InlineData("ATTACH DATABASE private_filename", "ATTACH DATABASE ?")]
+    [InlineData(
+        "ATTACH DATABASE (private_filename)/* no alias */; SELECT 42",
+        "ATTACH DATABASE (?); SELECT ?")]
+    public void SqliteProvider_FailedAttachWithoutAlias_RedactsFilenameFromBothQueryTextAttributes(string commandText, string expected)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
     [InlineData("SELECT Id, Name AS ['Tis the season] FROM Accounts WHERE ApiKey = 'sk_test_hunter-two'", "SELECT Id, Name AS ['Tis the season] FROM Accounts WHERE ApiKey = ?")]
     [InlineData("UPDATE Accounts SET Verified = 1 WHERE[Mother's Maiden Name] = 'hunter-two'", "UPDATE Accounts SET Verified = ? WHERE[Mother's Maiden Name] = ?")]
     public void SqliteProvider_BracketedIdentifierWithApostrophe_IsNotParsedAsSql(string commandText, string expected)
