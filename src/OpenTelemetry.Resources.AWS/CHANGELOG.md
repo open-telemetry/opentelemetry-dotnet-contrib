@@ -18,8 +18,12 @@
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 * Add `SemanticConventionVersion.V1_46_0`, which
-  `SemanticConventionVersion.Latest` now maps to. There are no changes to the
-  attributes emitted by the resource detectors.
+  `SemanticConventionVersion.Latest` now maps to. Selecting this version does not
+  change the attributes emitted by the resource detectors.
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
+
+* `AWSEC2Detector` also sets the `cloud.resource_id` resource attribute to the
+  ARN of the EC2 instance.
   ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
 
 ## 1.21.0

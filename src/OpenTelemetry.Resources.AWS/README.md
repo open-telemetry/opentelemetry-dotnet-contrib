@@ -54,7 +54,8 @@ The resource detectors will record the following metadata based on where
 your application is running:
 
 - **AWSEC2Detector**: cloud provider, cloud platform, account id,
-cloud availability zone, host id, host type, host image id, aws region, host name.
+cloud availability zone, host id, host type, host image id, aws region, host name,
+cloud resource id (the instance ARN).
 - **AWSEBSDetector**: cloud provider, cloud platform, service name,
 service namespace, instance id, service version.
 - **AWSECSDetector**: cloud provider, cloud platform, cloud resource id,
