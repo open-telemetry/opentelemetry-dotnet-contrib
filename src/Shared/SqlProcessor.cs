@@ -286,7 +286,7 @@ internal static partial class SqlProcessor
         /// <summary>
         /// SQL Server.
         /// </summary>
-        SqlServer = BracketsDelimitIdentifiersOnly | NoDollarQuotedStrings | DoubleQuotedStrings,
+        SqlServer = BracketsDelimitIdentifiersOnly | NoDollarQuotedStrings | NoStringPrefixes | DoubleQuotedStrings,
 
         /// <summary>
         /// SQLite.

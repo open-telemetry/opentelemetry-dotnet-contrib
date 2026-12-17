@@ -240,6 +240,25 @@ public class SqlProcessorTests(ITestOutputHelper output)
         Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
     }
 
+    // T-SQL allows a quoted column alias immediately after the expression with AS omitted.
+    [Theory]
+    [InlineData("SELECT e'path\\', 'opaquevalue' FROM (SELECT 1 AS e) x", "SELECT e?, ? FROM (SELECT ? AS e) x")]
+    [InlineData("SELECT E'path\\', 'opaquevalue' FROM (SELECT 1 AS E) x", "SELECT E?, ? FROM (SELECT ? AS E) x")]
+    [InlineData(
+        "SELECT q'[alias', [id]'opaquevalue' FROM (SELECT 1 AS q, 2 AS [id]) x",
+        "SELECT q?, [id]? FROM (SELECT ? AS q, ? AS [id]) x")]
+    [InlineData(
+        "SELECT NQ'[alias', [id]'opaquevalue' FROM (SELECT 1 AS NQ, 2 AS [id]) x",
+        "SELECT NQ?, [id]? FROM (SELECT ? AS NQ, ? AS [id]) x")]
+    [InlineData("SELECT N'opaquevalue''suffix\\', 'othervalue'", "SELECT ?, ?")]
+    public void GetSanitizedSql_SqlServerStringPrefixes_RespectTransactSqlLiteralBoundaries(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.SqlServer);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData((int)SqlDialect.Sqlite, "SELECT \"opaquevalue\"", "SELECT ?")]
     [InlineData((int)SqlDialect.Sqlite, "INSERT INTO items (note) VALUES (\"opaquevalue\")", "INSERT INTO items (note) VALUES (?)")]
