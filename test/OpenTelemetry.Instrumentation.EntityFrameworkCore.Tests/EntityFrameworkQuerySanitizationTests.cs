@@ -280,6 +280,17 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     [InlineData("ATTACH DATABASE ':memory:' AS reports KEY -opaquevalue", null)]
     [InlineData("ATTACH DATABASE ':memory:' AS reports KEY (1 - opaquevalue)", null)]
     [InlineData("ATTACH DATABASE ':memory:' AS reports KEY 'sample' || opaquevalue", null)]
+    [InlineData("ATTACH DATABASE private_filename COLLATE NOCASE AS reports", null)]
+    [InlineData("ATTACH DATABASE (private_filename) COLLATE NOCASE AS reports", null)]
+    [InlineData("ATTACH DATABASE private_filename || '.db' AS reports", null)]
+    [InlineData("ATTACH DATABASE (private_filename)(1) AS reports", null)]
+    [InlineData("ATTACH DATABASE /var/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE ./private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE \\private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123\\private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE ~/private_filename.db AS reports", null)]
     public void SqliteProvider_FailedAttach_ProtectsBothQueryTextAttributes(string commandText, string? expected)
     {
         var exported = new List<Activity>();

@@ -527,6 +527,12 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData("ATTACH DATABASE lower(':memory:') AS reports", "ATTACH DATABASE lower(?) AS reports")]
     [InlineData("ATTACH DATABASE (lower(':memory:')); SELECT 1", "ATTACH DATABASE (lower(?)); SELECT ?")]
     [InlineData("ATTACH DATABASE CURRENT_TIME AS reports", "ATTACH DATABASE CURRENT_TIME AS reports")]
+    [InlineData("ATTACH DATABASE NULL COLLATE NOCASE AS reports", "ATTACH DATABASE NULL COLLATE NOCASE AS reports")]
+    [InlineData("ATTACH DATABASE .5 AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DATABASE 120/10 AS reports", "ATTACH DATABASE ?/? AS reports")]
+    [InlineData("ATTACH DATABASE 120/abs(10) AS reports", "ATTACH DATABASE ?/abs(?) AS reports")]
+    [InlineData("ATTACH DATABASE CASE WHEN 1 THEN ':memory:' ELSE '' END AS reports", "ATTACH DATABASE CASE WHEN ? THEN ? ELSE ? END AS reports")]
+    [InlineData("ATTACH DATABASE x'cafe' AS reports", "ATTACH DATABASE x? AS reports")]
     [InlineData(
         "ATTACH (SELECT filename FROM (SELECT ':memory:' AS filename)) AS reports",
         "ATTACH (SELECT filename FROM (SELECT ? AS filename)) AS reports")]

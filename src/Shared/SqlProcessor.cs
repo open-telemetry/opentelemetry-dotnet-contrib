@@ -614,6 +614,15 @@ internal static partial class SqlProcessor
                     SanitizeBasePrefixedLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeNumericLiteral(sqlSpan, buffer, ref state))
                 {
+                    if (literalStart == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename &&
+                        (char.IsAsciiDigit(sqlSpan[literalStart]) || sqlSpan[literalStart] is '+' or '-' or DotChar) &&
+                        HasAmbiguousSqliteAttachNumberSuffix(sqlSpan, state.ParsePosition))
+                    {
+                        // A numeric prefix can be followed by the rest of a malformed unquoted filename.
+                        state.SuppressQuery = true;
+                        break;
+                    }
+
                     state.LastLiteralEnd = state.ParsePosition;
 
                     // The name of a login or user which is a quoted literal (e.g. DROP USER 'name') has been sanitized,
@@ -1492,19 +1501,29 @@ internal static partial class SqlProcessor
     {
         var start = state.ParsePosition;
         var firstChar = sql[start];
+        if (firstChar is '/' or '\\' or DotChar ||
+            (firstChar == '~' && start + 1 < sql.Length && sql[start + 1] is '/' or '\\'))
+        {
+            // Comments and numbers were already parsed. This punctuation could begin an unquoted path.
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
+        }
+
         if (!IsSqliteIdentifierCharacter(firstChar) || char.IsAsciiDigit(firstChar) || firstChar == DollarChar)
         {
             return false;
         }
 
-        var end = start + 1;
-        while (end < sql.Length && IsSqliteIdentifierCharacter(sql[end]))
+        var end = FindSqliteAttachIdentifierEnd(sql, start);
+        var filename = sql.Slice(start, end - start);
+        var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
+        if (IsSqliteAttachFunctionOrBlob(sql, end, next, filename) || IsSqliteAttachConstant(filename))
         {
-            end++;
+            return false;
         }
 
         // SQLite treats a bare identifier as a string only if it is the entire filename expression.
-        var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
         var depth = state.SqliteAttachParenthesisDepth;
         while (depth > 0 && next < sql.Length && sql[next] == CloseParenChar)
         {
@@ -1517,17 +1536,15 @@ internal static partial class SqlProcessor
             sql[next] != SemicolonChar &&
             (depth > 0 || !IsSqliteKeywordAt(sql, next, "as")))
         {
-            return false;
-        }
+            if (IsSqliteAttachExpressionStart(filename, state.SqliteAttachParenthesisDepth > 0))
+            {
+                return false;
+            }
 
-        // SQLite parses these tokens as expressions even on their own.
-        var filename = sql.Slice(start, end - start);
-        if (filename.Equals("null".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-            filename.Equals("current_date".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-            filename.Equals("current_time".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-            filename.Equals("current_timestamp".AsSpan(), StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
+            // The leading word could be a filename in an invalid expression. Do not copy it.
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
         }
 
         buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
@@ -1540,6 +1557,71 @@ internal static partial class SqlProcessor
 
         PushWord(SqlWord.Other, ref state);
         return true;
+    }
+
+    private static bool HasAmbiguousSqliteAttachNumberSuffix(ReadOnlySpan<char> sql, int position)
+    {
+        if (position == sql.Length)
+        {
+            return false;
+        }
+
+        var suffix = sql[position];
+        if (suffix == '\\' || (IsSqliteIdentifierCharacter(suffix) && !IsWhitespace(suffix, SqlDialect.Sqlite)))
+        {
+            return true;
+        }
+
+        // A slash can be a path separator or division. Keep recognisable operands such as numbers and functions.
+        if (suffix != '/')
+        {
+            return false;
+        }
+
+        var start = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
+        if (start == sql.Length || !IsSqliteIdentifierCharacter(sql[start]) || char.IsAsciiDigit(sql[start]) || sql[start] == DollarChar)
+        {
+            return false;
+        }
+
+        var end = FindSqliteAttachIdentifierEnd(sql, start);
+        var operand = sql.Slice(start, end - start);
+        var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
+        return !IsSqliteAttachFunctionOrBlob(sql, end, next, operand) &&
+            !IsSqliteAttachConstant(operand) &&
+            !IsSqliteAttachExpressionStart(operand, parenthesized: false);
+    }
+
+    private static int FindSqliteAttachIdentifierEnd(ReadOnlySpan<char> sql, int start)
+    {
+        var end = start + 1;
+        while (end < sql.Length && IsSqliteIdentifierCharacter(sql[end]))
+        {
+            end++;
+        }
+
+        return end;
+    }
+
+    private static bool IsSqliteAttachFunctionOrBlob(ReadOnlySpan<char> sql, int end, int next, ReadOnlySpan<char> word) =>
+        next < sql.Length &&
+        (sql[next] == OpenParenChar || (next == end && sql[next] == SingleQuoteChar && word.Length == 1 && word[0] is 'x' or 'X'));
+
+    // SQLite parses these tokens as expressions even on their own.
+    private static bool IsSqliteAttachConstant(ReadOnlySpan<char> word) =>
+        word.Equals("null".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("current_date".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("current_time".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+        word.Equals("current_timestamp".AsSpan(), StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSqliteAttachExpressionStart(ReadOnlySpan<char> filename, bool parenthesized)
+    {
+        var word = ClassifyWord(filename);
+        return word == SqlWord.Not ||
+            (parenthesized && word is SqlWord.Select or SqlWord.With or SqlWord.Values) ||
+            filename.Equals("case".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+            filename.Equals("true".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+            filename.Equals("false".AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsSqliteKeywordAt(ReadOnlySpan<char> sql, int position, string keyword) =>
