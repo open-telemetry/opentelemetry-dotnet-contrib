@@ -323,10 +323,33 @@ public class GcpResourceDetectorTests
             projectId: "projectId",
             instanceId: "test-instance-id",
             zoneName: "us-central1-a");
-        var attrs = CreateSampleCloudRunResourceAttributes(platform, gceDetails).ToDictionary(x => x.Key, x => x.Value);
-        Assert.NotNull(attrs);
-        Assert.Equal(8, attrs.Count);
+
+        var attributeList = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform);
+        Assert.DoesNotContain(attributeList, x => x.Key == ResourceSemanticConventions.AttributeFaasInstanceId);
+
+        GcpResourceDetector.AddFaasInstanceId(attributeList, gceDetails);
+
+        var attrs = attributeList.ToDictionary(x => x.Key, x => x.Value);
         Assert.Equal("test-instance-id", attrs[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain("faas.instance", attrs.Keys);
+    }
+
+    [Fact]
+    public void TestAddFaasInstanceIdOmitsAttributeWithoutInstanceId()
+    {
+        var attributeList = new List<KeyValuePair<string, object>>();
+
+        GcpResourceDetector.AddFaasInstanceId(attributeList, null);
+        Assert.Empty(attributeList);
+
+        var gceDetails = new GcePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            instanceId: string.Empty,
+            zoneName: "us-central1-a");
+
+        GcpResourceDetector.AddFaasInstanceId(attributeList, gceDetails);
+        Assert.Empty(attributeList);
     }
 
     [Fact]
@@ -614,28 +637,5 @@ public class GcpResourceDetectorTests
         Assert.Equal(5, attrs.Count);
 
         Assert.DoesNotContain(listener.Events, e => e.EventName == nameof(GcpResourcesEventSource.FailedToExtractResourceAttributes));
-    }
-
-    // Test method to extract Cloud Run resource attributes with sample GCE details
-    private static List<KeyValuePair<string, object>> CreateSampleCloudRunResourceAttributes(Platform platform, GcePlatformDetails gceDetails)
-    {
-        var attributeList = new List<KeyValuePair<string, object>>
-        {
-            new(ResourceSemanticConventions.AttributeCloudProvider, ResourceAttributeConstants.GcpCloudProviderValue),
-            new(ResourceSemanticConventions.AttributeCloudAccount, platform.ProjectId),
-            new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, platform.CloudRunDetails.Zone),
-            new(ResourceSemanticConventions.AttributeCloudPlatform, ResourceAttributeConstants.GcpCloudRunPlatformValue),
-            new(ResourceSemanticConventions.AttributeCloudRegion, platform.CloudRunDetails.Region),
-            new(ResourceSemanticConventions.AttributeFaasName, platform.CloudRunDetails.ServiceName),
-            new(ResourceSemanticConventions.AttributeFaasVersion, platform.CloudRunDetails.RevisionName),
-        };
-
-        // For faas.instance.id, use the GCE instance ID from the metadata service
-        if (gceDetails != null && !string.IsNullOrEmpty(gceDetails.InstanceId))
-        {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, gceDetails.InstanceId));
-        }
-
-        return attributeList;
     }
 }

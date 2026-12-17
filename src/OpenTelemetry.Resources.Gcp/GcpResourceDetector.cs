@@ -104,14 +104,21 @@ internal sealed class GcpResourceDetector : IResourceDetector
             "services",
             platform.CloudRunDetails.ServiceName);
 
-        // For faas.instance.id, use the GCE instance ID from the metadata service
-        // This is the unique ID of the compute instance that the Cloud Run service is running on
-        if (platform.GceDetails != null && !string.IsNullOrEmpty(platform.GceDetails.InstanceId))
-        {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, platform.GceDetails.InstanceId));
-        }
+        AddFaasInstanceId(attributeList, platform.GceDetails);
 
         return attributeList;
+    }
+
+    internal static void AddFaasInstanceId(
+        List<KeyValuePair<string, object>> attributeList,
+        GcePlatformDetails? gceDetails)
+    {
+        // For faas.instance.id, use the GCE instance ID from the metadata service
+        // This is the unique ID of the compute instance that the Cloud Run service is running on
+        if (gceDetails is { InstanceId: { Length: > 0 } instanceId })
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, instanceId));
+        }
     }
 
     internal static List<KeyValuePair<string, object>> ExtractCloudRunJobResourceAttributes(Platform platform)
@@ -357,7 +364,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
             }
 
             // The name of the instance, which is the identifying attribute of the gcp.gce.instance entity.
-            // https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/resource/cloud-provider/gcp/gce.md
+            // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud-provider/gcp/gce.md
             if (instance.TryGetProperty("name", out var nameElement)
                 && nameElement.ValueKind == JsonValueKind.String
                 && nameElement.GetString() is { Length: > 0 } name)
