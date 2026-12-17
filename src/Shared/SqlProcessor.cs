@@ -1410,11 +1410,13 @@ internal static partial class SqlProcessor
         }
 
         buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
+
         state.ParsePosition = end;
         state.LastLiteralEnd = end;
         state.PreviousTokenStartPosition = start;
         state.PreviousTokenEndPosition = end;
         state.Pending = PendingToken.None;
+
         PushWord(SqlWord.Other, ref state);
         return true;
     }
