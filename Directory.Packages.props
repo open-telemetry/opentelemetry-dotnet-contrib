@@ -86,7 +86,7 @@
     <PackageVersion Include="Microsoft.ServiceFabric.Actors" Version="[8.4.268,)" />
     <PackageVersion Include="Microsoft.ServiceFabric.Services.Remoting" Version="[8.4.268,)" />
     <PackageVersion Include="Quartz" Version="[3.6.3,)" />
-    <PackageVersion Include="StackExchange.Redis" Version="[2.6.122,)" />
+    <PackageVersion Include="StackExchange.Redis" Version="[2.13.26,)" />
   </ItemGroup>
 
   <!-- Non-production packages are kept up-to-date by dependency automation -->
