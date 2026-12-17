@@ -128,10 +128,18 @@ process without waiting for the lease period to expire. This is done by each
 process holding a lock on a `.process` file in the directory, named with a
 token that is unique to the process, for as long as it runs, which the
 operating system releases when the process ends. Each lease that a process takes
-has a `.owner` file, named after the lease, that contains the token of the
-process. A lease whose process has exited is released the next time blobs are
-read. A lease without a `.owner` file, such as one taken by an earlier version,
-is only released when its lease period expires.
+has an empty `.owner` file, whose name is that of the lease followed by the
+token of the process. A lease whose processes have all exited is released the
+next time blobs are read. A lease without a `.owner` file, such as one taken by
+an earlier version, is only released when its lease period expires. The files
+are removed once they are no longer needed. A process is only taken to have
+exited by processes on the same machine, as a directory that is shared between
+machines may not show each machine the locks of the others, so leases that are
+taken by processes of other machines are only released when they expire, and
+the `.process` file of a process of another machine that did not exit normally
+is not removed by this one. Machines are told apart by their names, which on
+Linux and macOS is only the part of the host name before the first dot, so
+machines that share a directory must have different names in that sense.
 
 ```csharp
 blob.TryLease(1000);
@@ -209,7 +217,7 @@ Example file names:
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob`
 * `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock`
 * `2024-05-15T175941.2228167Z-6649ff8ce55144b88a99c440a0b9feea.blob.tmp`
-* `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock.owner`
+* `2024-05-15T174825.3027972Z-40386ee02b8a47f1b04afc281f33d712.blob@2024-05-15T203551.2932278Z.lock.c1d8f1a0e0c64d7f9a6e7d0c2b8f3a11.owner`
 * `c1d8f1a0e0c64d7f9a6e7d0c2b8f3a11.process`
 
 ### Data format and security

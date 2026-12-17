@@ -68,16 +68,16 @@ internal sealed class DirectorySizeTracker
             // links out of the storage directory, potentially into a cycle or across the whole file system.
             foreach (var file in Directory.EnumerateFiles(path))
             {
-                // The files that record which process owns a lease are not blobs, and are not tracked as they are added or removed
-                if (PersistentStorageHelper.IsOwnershipFileName(Path.GetFileName(file)))
-                {
-                    continue;
-                }
-
                 if (File.Exists(file))
                 {
                     var fileInfo = new FileInfo(file);
-                    directorySize += fileInfo.Length;
+
+                    // The files that record which process owns a lease are not blobs, and are not tracked as they are added
+                    // or removed. Files that are named like them are, as they could otherwise be used to fill the storage.
+                    if (!PersistentStorageHelper.IsOwnershipFile(fileInfo))
+                    {
+                        directorySize += fileInfo.Length;
+                    }
                 }
             }
         }

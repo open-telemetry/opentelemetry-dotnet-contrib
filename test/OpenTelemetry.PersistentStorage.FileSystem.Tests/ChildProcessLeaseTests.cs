@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace OpenTelemetry.PersistentStorage.FileSystem.Tests;
 
@@ -15,7 +16,11 @@ namespace OpenTelemetry.PersistentStorage.FileSystem.Tests;
 public class ChildProcessLeaseTests
 {
     private const string ChildDirectoryVariable = "OTEL_PERSISTENT_STORAGE_TESTS_LEASE_CHILD_DIRECTORY";
+    private const string ReaderDirectoryVariable = "OTEL_PERSISTENT_STORAGE_TESTS_READER_CHILD_DIRECTORY";
+    private const string LeaseChildMethod = nameof(LeaseChild);
+    private const string ReaderChildMethod = nameof(ReaderChild);
     private const string ReadyFileName = "child.ready";
+    private const string ResultFileName = "reader.result";
     private const string ExitFileName = "child.exit";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
 
@@ -66,6 +71,56 @@ public class ChildProcessLeaseTests
         AssertLeaseIsReleased(provider, blobPath);
     }
 
+    [Fact]
+    public void Lease_ReaderCannotTellThatLocksAreEnforced_DoesNotReleaseLease()
+    {
+        Assert.SkipWhen(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Locking files can only be turned off on Unix.");
+
+        using var directory = new StorageDirectory();
+        using var provider = new FileBlobProvider(directory.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], out _));
+
+        using var owner = StartChild(directory.Path, LeaseChildMethod, ChildDirectoryVariable);
+
+        WaitFor(() => File.Exists(Path.Combine(directory.Path, ReadyFileName)), owner);
+
+        // A process that does not lock files cannot tell that the file of the process that took the lease is locked
+        using var reader = StartChild(
+            directory.Path,
+            ReaderChildMethod,
+            ReaderDirectoryVariable,
+            ("DOTNET_SYSTEM_IO_DISABLEFILELOCKING", "1"));
+
+        WaitForExit(reader);
+
+        Assert.Equal("False", File.ReadAllText(Path.Combine(directory.Path, ResultFileName)));
+        Assert.Single(Directory.GetFiles(directory.Path, "*.lock"));
+
+        File.WriteAllText(Path.Combine(directory.Path, ExitFileName), string.Empty);
+        WaitForExit(owner);
+    }
+
+    /// <summary>
+    /// Looks for a blob in the directory when run by <see cref="StartChild"/>, and does nothing otherwise.
+    /// </summary>
+    [Fact]
+    public void ReaderChild()
+    {
+        var directory = Environment.GetEnvironmentVariable(ReaderDirectoryVariable);
+
+        if (string.IsNullOrEmpty(directory))
+        {
+            return;
+        }
+
+        using var provider = new FileBlobProvider(directory);
+
+        var found = provider.TryGetBlob(out _);
+
+        File.WriteAllText(Path.Combine(directory, ResultFileName), found.ToString());
+    }
+
     /// <summary>
     /// Takes a lease on the blob in the directory when run by <see cref="StartChild"/>, and does nothing otherwise.
     /// </summary>
@@ -107,7 +162,7 @@ public class ChildProcessLeaseTests
         Assert.Equal([1, 2, 3], content);
     }
 
-    private static Process StartChild(string directory)
+    private static Process StartChild(string directory, string childMethod = LeaseChildMethod, string directoryVariable = ChildDirectoryVariable, params (string Name, string Value)[] variables)
     {
 #if NET
         var processPath = Environment.ProcessPath!;
@@ -116,7 +171,7 @@ public class ChildProcessLeaseTests
         var processPath = current.MainModule!.FileName;
 #endif
         var entryAssembly = Assembly.GetEntryAssembly()!.Location;
-        var method = $"{typeof(ChildProcessLeaseTests).FullName}.{nameof(LeaseChild)}";
+        var method = $"{typeof(ChildProcessLeaseTests).FullName}.{childMethod}";
         var arguments = $"-noLogo -method \"{method}\"";
 
         // The test application is run by the dotnet host when it is not an executable
@@ -133,7 +188,12 @@ public class ChildProcessLeaseTests
             UseShellExecute = false,
         };
 
-        startInfo.EnvironmentVariables[ChildDirectoryVariable] = directory;
+        startInfo.EnvironmentVariables[directoryVariable] = directory;
+
+        foreach (var (name, value) in variables)
+        {
+            startInfo.EnvironmentVariables[name] = value;
+        }
 
         var process = new Process { StartInfo = startInfo };
 
