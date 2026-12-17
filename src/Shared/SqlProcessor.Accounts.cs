@@ -123,6 +123,9 @@ internal static partial class SqlProcessor
 
         // A password which is not a literal, which is redacted.
         Password,
+
+        // The value of a SQLite key pragma, whose argument must be a single value.
+        SqlitePragmaPassword,
     }
 
     /// <summary>
@@ -427,7 +430,7 @@ internal static partial class SqlProcessor
 
         if (state.NextIsPassword)
         {
-            return PendingToken.Password;
+            return state.Pending;
         }
 
         return capturesSummaryName ? PendingToken.SummaryName : PendingToken.None;
@@ -620,9 +623,9 @@ internal static partial class SqlProcessor
 
         if (state.Dialect == SqlDialect.Sqlite && IsSqliteKeyWord(word) &&
             (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
-            IsFollowedBySqlitePragmaValue(sql, end))
+            IsFollowedBySqlitePragmaValue(sql, end, state.SqlitePragmaNameEnd))
         {
-            return PendingToken.Password;
+            return PendingToken.SqlitePragmaPassword;
         }
 
         if (!Has(state.Dialect, SqlDialect.NoBareWordPasswords))
@@ -925,10 +928,18 @@ internal static partial class SqlProcessor
             end++;
         }
 
-        // A word directly followed by a quote is the prefix of a literal (e.g. N'password'), which is sanitized as one.
-        if (end < sql.Length && sql[end] == SingleQuoteChar)
+        // A word directly followed by a quote can be a literal prefix. For SQLite key pragmas, only X'...' is such a literal.
+        if (end < sql.Length && sql[end] == SingleQuoteChar &&
+            (state.Pending != PendingToken.SqlitePragmaPassword || (end == start + 1 && sql[start] is 'x' or 'X')))
         {
             return false;
+        }
+
+        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sql, end))
+        {
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
         }
 
         // IDENTIFIED BY VALUES 'hash' is followed by the hash of a password, which is a literal.

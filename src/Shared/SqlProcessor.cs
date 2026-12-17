@@ -581,6 +581,21 @@ internal static partial class SqlProcessor
 
                 var literalStart = state.ParsePosition;
 
+                if (state.Pending == PendingToken.SqlitePragmaPassword &&
+                    (sqlSpan[literalStart] is '+' or '-' or DotChar || char.IsAsciiDigit(sqlSpan[literalStart])))
+                {
+                    if (!SanitizeSqlitePragmaNumber(sqlSpan, buffer, ref state))
+                    {
+                        state.SuppressQuery = true;
+                        break;
+                    }
+
+                    state.LastLiteralEnd = state.ParsePosition;
+                    state.Pending = PendingToken.None;
+                    PushWord(SqlWord.Password, ref state);
+                    continue;
+                }
+
                 // A SQLite parameter suffix can contain SQL delimiters, including quotes.
                 var isSqliteParameter = sqlSpan[literalStart] is AtChar or ':' or DollarChar or HashChar &&
                     state.Dialect == SqlDialect.Sqlite &&
@@ -613,6 +628,12 @@ internal static partial class SqlProcessor
                     }
                     else if (state.NextIsPassword)
                     {
+                        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sqlSpan, state.ParsePosition))
+                        {
+                            state.SuppressQuery = true;
+                            break;
+                        }
+
                         literalWord = SqlWord.Password;
                         state.Pending = PendingToken.None;
                     }
@@ -622,11 +643,11 @@ internal static partial class SqlProcessor
                              state.ParsePosition > literalStart + 2 &&
                              sqlSpan[state.ParsePosition - 1] == (sqlSpan[literalStart] == OpenSquareBracketChar ? CloseSquareBracketChar : sqlSpan[literalStart]) &&
                              IsSqliteKeyWord(ClassifyWord(sqlSpan.Slice(literalStart + 1, state.ParsePosition - literalStart - 2))) &&
-                             IsFollowedBySqlitePragmaValue(sqlSpan, state.ParsePosition))
+                             IsFollowedBySqlitePragmaValue(sqlSpan, state.ParsePosition, state.SqlitePragmaNameEnd))
                     {
                         // Keep redacting the key value when the quoted directive itself was sanitized as a literal.
                         literalWord = SqlWord.Key;
-                        state.Pending = PendingToken.Password;
+                        state.Pending = PendingToken.SqlitePragmaPassword;
                     }
                     else if (state.PreviousWord == SqlWord.Uescape)
                     {
@@ -966,6 +987,11 @@ internal static partial class SqlProcessor
                 i++;
             }
 
+            if (state.IsInSqlitePragmaName(start) && i > state.SqlitePragmaNameEnd)
+            {
+                i = state.SqlitePragmaNameEnd;
+            }
+
             var word = state.TracksAccounts && i > start ? ClassifyWord(sql.Slice(start, i - start)) : SqlWord.Other;
             if (state.Dialect == SqlDialect.Sqlite && word == SqlWord.Other &&
                 (state.Statement & StatementContext.SqlitePragmaStatement) != 0)
@@ -1106,7 +1132,7 @@ internal static partial class SqlProcessor
                 (state.NextIsSummaryName && currentChar == DotChar);
 
             // A password is the next token, unless this is the start of a quoted one which is not terminated,
-            // the equals sign of PASSWORD = password, or a parenthesis opening a SQLite ATTACH key expression.
+            // an assignment or opening parenthesis allowed by the credential syntax.
             if (state.NextIsPassword &&
                 !isQuotedIdentifierDelimiter &&
                 !(currentChar == EqualsChar &&
@@ -1115,6 +1141,14 @@ internal static partial class SqlProcessor
                   ((state.Dialect == SqlDialect.Sqlite && (state.Statement & StatementContext.SqliteAttachStatement) != 0) ||
                    IsSqliteKeyWord(state.PreviousWord))))
             {
+                if (state.Pending == PendingToken.SqlitePragmaPassword)
+                {
+                    // After unexpected punctuation we cannot identify the key value reliably.
+                    state.SuppressQuery = true;
+                    state.ParsePosition = sql.Length;
+                    return;
+                }
+
                 state.Pending = PendingToken.None;
             }
 
@@ -1220,6 +1254,13 @@ internal static partial class SqlProcessor
             return true;
         }
 
+        if (state.Pending == PendingToken.SqlitePragmaPassword && !IsAtSqlitePragmaValueEnd(sql, end + 1))
+        {
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
+        }
+
         var length = end - start + 1;
         var captureNextPartOfName = false;
         var word = SqlWord.Other;
@@ -1230,7 +1271,7 @@ internal static partial class SqlProcessor
         // GoogleSQL, or SQL Server with QUOTED_IDENTIFIER OFF) than an identifier. An empty name has
         // nothing to redact, and the sanitized SQL must not be longer than the input.
         if (length > 2 &&
-            (state.Pending is PendingToken.AccountName or PendingToken.Password ||
+            (state.NextIsAccountName || state.NextIsPassword ||
              (sql[start] == DoubleQuoteChar && StartsWithNumber(sql.Slice(start + 1, length - 2).TrimStart()))))
         {
             buffer[state.SanitizedPosition++] = sql[start];
@@ -1289,14 +1330,14 @@ internal static partial class SqlProcessor
             !state.NextIsPassword &&
             length > 2 &&
             IsSqliteKeyWord(ClassifyWord(sql.Slice(start + 1, length - 2))) &&
-            IsFollowedBySqlitePragmaValue(sql, state.ParsePosition);
+            IsFollowedBySqlitePragmaValue(sql, state.ParsePosition, state.SqlitePragmaNameEnd);
         if (isSqliteKeyPragma)
         {
             word = SqlWord.Key;
         }
 
         state.Pending = isSqliteKeyPragma
-            ? PendingToken.Password
+            ? PendingToken.SqlitePragmaPassword
             : captureNextPartOfName ? PendingToken.SummaryName : PendingToken.None;
         state.PreviousTokenStartPosition = start;
         state.PreviousTokenEndPosition = end + 1;
@@ -1350,9 +1391,17 @@ internal static partial class SqlProcessor
         var separator = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
 
         // SQLite PRAGMA takes a name with at most one optional schema qualifier.
-        return end > start && separator < sql.Length && sql[separator] == DotChar
-            ? FindNamePartEnd(sql, SkipWhitespaceAndComments(sql, separator + 1, SqlDialect.Sqlite))
-            : end;
+        if (end > start && separator < sql.Length && sql[separator] == DotChar)
+        {
+            var nameStart = SkipWhitespaceAndComments(sql, separator + 1, SqlDialect.Sqlite);
+            var nameEnd = FindNamePartEnd(sql, nameStart);
+            if (nameEnd > nameStart)
+            {
+                return nameEnd;
+            }
+        }
+
+        return end;
 
         static int FindNamePartEnd(ReadOnlySpan<char> sql, int start)
         {
@@ -1387,13 +1436,25 @@ internal static partial class SqlProcessor
         }
     }
 
-    private static bool IsFollowedBySqlitePragmaValue(ReadOnlySpan<char> sql, int position)
+    private static bool IsFollowedBySqlitePragmaValue(ReadOnlySpan<char> sql, int position, int pragmaNameEnd)
+    {
+        var next = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
+
+        // A malformed value without an assignment or opening parenthesis can still be recorded.
+        // A dot is a schema separator only if the name continues after it.
+        return next < sql.Length && sql[next] != SemicolonChar &&
+            (sql[next] != DotChar || position == pragmaNameEnd);
+    }
+
+    private static bool IsAtSqlitePragmaValueEnd(ReadOnlySpan<char> sql, int position)
     {
         position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
+        if (position < sql.Length && sql[position] == CloseParenChar)
+        {
+            position = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
+        }
 
-        // A bare value without a separator is invalid, but the failed command can still be recorded.
-        return position < sql.Length &&
-            (sql[position] is EqualsChar or OpenParenChar || IsSqliteIdentifierCharacter(sql[position]));
+        return position == sql.Length || sql[position] == SemicolonChar;
     }
 
     private static int FindSqliteAttachFilenameStart(ReadOnlySpan<char> sql, int position)
@@ -2801,6 +2862,19 @@ internal static partial class SqlProcessor
         };
     }
 
+    private static bool SanitizeSqlitePragmaNumber(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
+    {
+        // SQLite permits trivia between the sign and the number.
+        if (sql[state.ParsePosition] is '+' or '-')
+        {
+            state.ParsePosition = SkipWhitespaceAndComments(sql, state.ParsePosition + 1, SqlDialect.Sqlite);
+        }
+
+        return state.ParsePosition < sql.Length &&
+            (SanitizeBasePrefixedLiteral(sql, buffer, ref state) || SanitizeNumericLiteral(sql, buffer, ref state)) &&
+            IsAtSqlitePragmaValueEnd(sql, state.ParsePosition);
+    }
+
     private static bool SanitizeNumericLiteral(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
     {
         var i = state.ParsePosition;
@@ -3276,7 +3350,7 @@ internal static partial class SqlProcessor
 
         public readonly bool NextIsAccountName => this.Pending == PendingToken.AccountName;
 
-        public readonly bool NextIsPassword => this.Pending == PendingToken.Password;
+        public readonly bool NextIsPassword => this.Pending is PendingToken.Password or PendingToken.SqlitePragmaPassword;
 
         public readonly bool InLoginOrUserStatement => (this.Statement & StatementContext.LoginOrUser) != 0;
 

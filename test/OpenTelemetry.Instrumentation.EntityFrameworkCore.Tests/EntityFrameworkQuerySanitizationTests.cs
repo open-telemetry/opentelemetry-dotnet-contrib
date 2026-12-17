@@ -201,11 +201,24 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("PRAGMA key \"opaquevalue\"")]
-    [InlineData("PRAGMA key opaquevalue")]
-    public void SqliteProvider_FailedKeyPragma_RedactsValueFromBothQueryTextAttributes(string commandText)
+    [InlineData("PRAGMA key \"opaquevalue\"", "PRAGMA key ?")]
+    [InlineData("PRAGMA key opaquevalue", "PRAGMA key ?")]
+    [InlineData("PRAGMA key = -opaquevalue", null)]
+    [InlineData("PRAGMA key = -1opaquevalue", null)]
+    [InlineData("PRAGMA key -opaquevalue", null)]
+    [InlineData("PRAGMA main.key.opaquevalue", null)]
+    [InlineData("PRAGMA key..opaquevalue", null)]
+    [InlineData("PRAGMA key.0opaquevalue", null)]
+    [InlineData("PRAGMA [main].[key] .opaquevalue", null)]
+    [InlineData("PRAGMA key = 123-opaquevalue", null)]
+    [InlineData("PRAGMA key = -1)opaquevalue", null)]
+    [InlineData("PRAGMA key = 'sample' -opaquevalue", null)]
+    [InlineData("PRAGMA key = [sample] -opaquevalue", null)]
+    [InlineData("PRAGMA key = opaquevalue'part'", null)]
+    [InlineData("PRAGMA key = *opaquevalue", null)]
+    [InlineData("PRAGMA [main].rekey(/* note */ + opaquevalue)", null)]
+    public void SqliteProvider_FailedKeyPragma_DoesNotExposeValueInQueryText(string commandText, string? expected)
     {
-        const string Expected = "PRAGMA key ?";
         var exported = new List<Activity>();
 
         using (Sdk.CreateTracerProviderBuilder()
@@ -223,8 +236,8 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
 
         var activity = Assert.Single(exported);
         Assert.Equal(ActivityStatusCode.Error, activity.Status);
-        Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
-        Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
     }
 
     [Theory]

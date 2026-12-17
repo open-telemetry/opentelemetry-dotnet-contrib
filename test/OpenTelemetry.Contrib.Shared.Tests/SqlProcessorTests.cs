@@ -620,6 +620,12 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("PRAGMA key = -1", "PRAGMA key = ?")]
+    [InlineData("PRAGMA key = 1.5", "PRAGMA key = ?")]
+    [InlineData("PRAGMA key = x'cafe'", "PRAGMA key = x?")]
+    [InlineData("PRAGMA key = + /* comment */ 0x2a", "PRAGMA key = ?")]
+    [InlineData("PRAGMA main.rekey(- .5); SELECT key FROM sample", "PRAGMA main.rekey(?); SELECT key FROM sample")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY ?", "ATTACH DATABASE ? AS backup KEY ?")]
     [InlineData("PRAGMA key\f= example", "PRAGMA key\f= ?")]
     [InlineData("PRAGMA key(\fexample)", "PRAGMA key(\f?)")]
     [InlineData("EXPLAIN\fPRAGMA key = example", "EXPLAIN\fPRAGMA key = ?")]
