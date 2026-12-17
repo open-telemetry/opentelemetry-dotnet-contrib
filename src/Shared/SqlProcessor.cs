@@ -614,13 +614,23 @@ internal static partial class SqlProcessor
                     SanitizeBasePrefixedLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeNumericLiteral(sqlSpan, buffer, ref state))
                 {
-                    if (literalStart == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename &&
-                        (char.IsAsciiDigit(sqlSpan[literalStart]) || sqlSpan[literalStart] is '+' or '-' or DotChar) &&
-                        HasAmbiguousSqliteAttachNumberSuffix(sqlSpan, state.ParsePosition))
+                    if (((literalStart == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename) ||
+                         state.InSqliteAttachNumericFilename) &&
+                        (char.IsAsciiDigit(sqlSpan[literalStart]) || sqlSpan[literalStart] is '+' or '-' or DotChar))
                     {
-                        // A numeric prefix can be followed by the rest of a malformed unquoted filename.
-                        state.SuppressQuery = true;
-                        break;
+                        if (state.SqliteAttachNumericFilenameDepth == 0)
+                        {
+                            state.SqliteAttachNumericFilenameDepth = state.SqliteAttachParenthesisDepth + 1;
+                        }
+
+                        if (state.ParsePosition < sqlSpan.Length &&
+                            IsSqliteIdentifierCharacter(sqlSpan[state.ParsePosition]) &&
+                            !IsWhitespace(sqlSpan[state.ParsePosition], SqlDialect.Sqlite))
+                        {
+                            // A numeric prefix can be followed by the rest of a malformed unquoted filename.
+                            state.SuppressQuery = true;
+                            break;
+                        }
                     }
 
                     state.LastLiteralEnd = state.ParsePosition;
@@ -822,9 +832,25 @@ internal static partial class SqlProcessor
         var start = state.ParsePosition;
         var currentChar = sql[start];
 
-        if (start == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename &&
-            SanitizeSqliteBareAttachFilename(sql, buffer, ref state))
+        if (start == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename)
         {
+            if (SanitizeSqliteBareAttachFilename(sql, buffer, ref state))
+            {
+                return;
+            }
+
+            // A unary operator separated from a number is parsed as punctuation.
+            if (currentChar is '+' or '-' or '~' or OpenParenChar)
+            {
+                state.SqliteAttachFilenameStart = SkipWhitespaceAndComments(sql, start + 1, SqlDialect.Sqlite);
+            }
+        }
+
+        if (state.InSqliteAttachNumericFilename &&
+            (currentChar == '\\' || (currentChar == '/' && HasAmbiguousSqliteAttachDivisionOperand(sql, start, ref state))))
+        {
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
             return;
         }
 
@@ -1193,6 +1219,7 @@ internal static partial class SqlProcessor
                 state.Statement = StatementContext.None;
                 state.SqliteAttachAsSeen = false;
                 state.SqliteAttachParenthesisDepth = 0;
+                state.SqliteAttachNumericFilenameDepth = 0;
             }
             else if (state.TracksAccounts && state.Dialect == SqlDialect.Sqlite &&
                      (state.Statement & StatementContext.SqliteAttachStatement) != 0)
@@ -1204,6 +1231,8 @@ internal static partial class SqlProcessor
                 else if (currentChar == CloseParenChar && state.SqliteAttachParenthesisDepth > 0)
                 {
                     state.SqliteAttachParenthesisDepth--;
+                    state.SqliteAttachNumericFilenameDepth = Math.Min(
+                        state.SqliteAttachNumericFilenameDepth, state.SqliteAttachParenthesisDepth + 1);
                 }
             }
 
@@ -1559,27 +1588,40 @@ internal static partial class SqlProcessor
         return true;
     }
 
-    private static bool HasAmbiguousSqliteAttachNumberSuffix(ReadOnlySpan<char> sql, int position)
+    private static bool HasAmbiguousSqliteAttachDivisionOperand(ReadOnlySpan<char> sql, int position, ref ParseState state)
     {
-        if (position == sql.Length)
+        // A slash can be a path separator or division. Inspect the operand after trivia and unary operators.
+        var start = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
+        var depth = state.SqliteAttachParenthesisDepth;
+        while (start < sql.Length && sql[start] is '+' or '-' or '~' or OpenParenChar)
+        {
+            if (sql[start] == OpenParenChar)
+            {
+                depth++;
+            }
+
+            start = SkipWhitespaceAndComments(sql, start + 1, SqlDialect.Sqlite);
+        }
+
+        if (start == sql.Length)
         {
             return false;
         }
 
-        var suffix = sql[position];
-        if (suffix == '\\' || (IsSqliteIdentifierCharacter(suffix) && !IsWhitespace(suffix, SqlDialect.Sqlite)))
+        var first = sql[start];
+        if (char.IsAsciiDigit(first) || (first == DotChar && start + 1 < sql.Length && char.IsAsciiDigit(sql[start + 1])))
+        {
+            // Follow numeric groups while keeping nested subqueries and function arguments outside the check.
+            state.SqliteAttachNumericFilenameDepth = Math.Max(state.SqliteAttachNumericFilenameDepth, depth + 1);
+            return false;
+        }
+
+        if (first is '/' or '\\' or DotChar)
         {
             return true;
         }
 
-        // A slash can be a path separator or division. Keep recognisable operands such as numbers and functions.
-        if (suffix != '/')
-        {
-            return false;
-        }
-
-        var start = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
-        if (start == sql.Length || !IsSqliteIdentifierCharacter(sql[start]) || char.IsAsciiDigit(sql[start]) || sql[start] == DollarChar)
+        if (!IsSqliteIdentifierCharacter(first) || first == DollarChar)
         {
             return false;
         }
@@ -1587,9 +1629,10 @@ internal static partial class SqlProcessor
         var end = FindSqliteAttachIdentifierEnd(sql, start);
         var operand = sql.Slice(start, end - start);
         var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
-        return !IsSqliteAttachFunctionOrBlob(sql, end, next, operand) &&
-            !IsSqliteAttachConstant(operand) &&
-            !IsSqliteAttachExpressionStart(operand, parenthesized: false);
+        return (next < sql.Length && sql[next] == DotChar) ||
+            (!IsSqliteAttachFunctionOrBlob(sql, end, next, operand) &&
+             !IsSqliteAttachConstant(operand) &&
+             !IsSqliteAttachExpressionStart(operand, depth > state.SqliteAttachParenthesisDepth));
     }
 
     private static int FindSqliteAttachIdentifierEnd(ReadOnlySpan<char> sql, int start)
@@ -3405,8 +3448,11 @@ internal static partial class SqlProcessor
         // The position after the SQLite PRAGMA name, including any schema qualifier.
         public int SqlitePragmaNameEnd;
 
-        // The first token of the SQLite ATTACH filename expression after DATABASE and any opening parentheses.
+        // The first token of the SQLite ATTACH filename expression after DATABASE, grouping and unary operators.
         public int SqliteAttachFilenameStart;
+
+        // One plus the deepest tracked numeric group, or zero when the filename does not start with a number.
+        public int SqliteAttachNumericFilenameDepth;
 
         // The position after the most recent literal which was sanitized in the main loop, or zero if there was none.
         public int LastLiteralEnd; // 4 bytes
@@ -3454,6 +3500,9 @@ internal static partial class SqlProcessor
 
         public readonly bool InSqliteAttachFilename =>
             (this.Statement & StatementContext.SqliteAttachStatement) != 0 && !this.SqliteAttachAsSeen;
+
+        public readonly bool InSqliteAttachNumericFilename =>
+            this.SqliteAttachNumericFilenameDepth > this.SqliteAttachParenthesisDepth && this.InSqliteAttachFilename;
 
         public readonly bool NextIsSummaryName => this.Pending == PendingToken.SummaryName;
 

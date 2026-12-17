@@ -531,6 +531,16 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData("ATTACH DATABASE .5 AS reports", "ATTACH DATABASE ? AS reports")]
     [InlineData("ATTACH DATABASE 120/10 AS reports", "ATTACH DATABASE ?/? AS reports")]
     [InlineData("ATTACH DATABASE 120/abs(10) AS reports", "ATTACH DATABASE ?/abs(?) AS reports")]
+    [InlineData("ATTACH DATABASE 120 / 10 / abs(2) AS reports", "ATTACH DATABASE ? / ? / abs(?) AS reports")]
+    [InlineData("ATTACH DATABASE 120 / .5 AS reports", "ATTACH DATABASE ? / ? AS reports")]
+    [InlineData("ATTACH DATABASE 120 / ? / ABS(2) AS reports", "ATTACH DATABASE ? / ? / ABS(?) AS reports")]
+    [InlineData("ATTACH DATABASE (120 / 10) / abs(2) AS reports", "ATTACH DATABASE (? / ?) / abs(?) AS reports")]
+    [InlineData(
+        "ATTACH DATABASE 120 / (10 / abs(2)) AS reports; SELECT 10 / denom FROM (SELECT 2 AS denom)",
+        "ATTACH DATABASE ? / (? / abs(?)) AS reports; SELECT ? / denom FROM (SELECT ? AS denom)")]
+    [InlineData(
+        "ATTACH DATABASE 120 / (SELECT 10 / denom FROM (SELECT 2 AS denom)) AS reports",
+        "ATTACH DATABASE ? / (SELECT ? / denom FROM (SELECT ? AS denom)) AS reports")]
     [InlineData("ATTACH DATABASE CASE WHEN 1 THEN ':memory:' ELSE '' END AS reports", "ATTACH DATABASE CASE WHEN ? THEN ? ELSE ? END AS reports")]
     [InlineData("ATTACH DATABASE x'cafe' AS reports", "ATTACH DATABASE x? AS reports")]
     [InlineData(

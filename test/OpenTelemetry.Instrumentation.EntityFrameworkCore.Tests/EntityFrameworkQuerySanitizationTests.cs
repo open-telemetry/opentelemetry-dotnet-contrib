@@ -291,6 +291,14 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     [InlineData("ATTACH DATABASE 123/private_filename.db AS reports", null)]
     [InlineData("ATTACH DATABASE 123\\private_filename.db AS reports", null)]
     [InlineData("ATTACH DATABASE ~/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025 / private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE (2025 / (12)) /* path */ / private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/.private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/123private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/(12/private_filename.db) AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/NULL.db AS reports", null)]
+    [InlineData("ATTACH DATABASE - 2025 // private_filename.db AS reports", null)]
     public void SqliteProvider_FailedAttach_ProtectsBothQueryTextAttributes(string commandText, string? expected)
     {
         var exported = new List<Activity>();
