@@ -249,6 +249,34 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData((int)SqlDialect.SqlServer)]
+    [InlineData((int)SqlDialect.Oracle)]
+    [InlineData((int)SqlDialect.Default)]
+    public void GetSanitizedSql_MergeWithMigrateAlias_PreservesSourceIdentifier(int dialect)
+    {
+        const string sql = "MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42";
+
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal("MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?")]
+    [InlineData((int)SqlDialect.Default, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?")]
+    [InlineData((int)SqlDialect.Oracle, "administer /* note */ key management SET ENCRYPTION KEY IDENTIFIED BY first REVERSE MIGRATE USING \"opaquevalue\"", "administer  key management SET ENCRYPTION KEY IDENTIFIED BY ? REVERSE MIGRATE USING \"?\"")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY first SET opaquevalue WITH BACKUP", "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY ? SET ? WITH BACKUP")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"opaquevalue\" FROM '/tmp/k' IDENTIFIED BY first", "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"?\" FROM ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?")]
+    public void GetSanitizedSql_OracleKeyManagementCredentials_AreRedacted(int dialect, string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("SELECT * FROM unnest(ARRAY[['a','1'],['b','opaquevalue'],['c','3']])", "opaquevalue")]
     [InlineData("UPDATE accounts SET attrs = ARRAY[[label_key, 'premium]'],[token_key,'opaquevalue']]", "opaquevalue")]
     [InlineData("SELECT ARRAY[[id, 4111111111111111],[2,3]] FROM t", "4111111111111111")]

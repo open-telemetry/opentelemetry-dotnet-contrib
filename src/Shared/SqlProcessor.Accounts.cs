@@ -73,6 +73,8 @@ internal static partial class SqlProcessor
         Keys,
         Secret,
         Migrate,
+        Administer,
+        Management,
         Authorization,
         Pluggable,
         Database,
@@ -165,6 +167,9 @@ internal static partial class SqlProcessor
 
         // PostgreSQL ALTER DEFAULT PRIVILEGES can name several target roles before IN SCHEMA or GRANT/REVOKE.
         DefaultPrivilegeTargets = 16384,
+
+        // Oracle ADMINISTER KEY MANAGEMENT can contain passwords and export secrets.
+        OracleKeyManagement = 32768,
     }
 
     // Finds which of the words which are looked for a word is, by its length and first letter as most words are none of them.
@@ -233,7 +238,9 @@ internal static partial class SqlProcessor
             (8, 't') => Match(word, "truncate", SqlWord.Truncate),
             (9, 'p') => Match(word, "pluggable", SqlWord.Pluggable),
             (9, 't') => Match(word, "textrekey", SqlWord.Textrekey),
+            (10, 'a') => Match(word, "administer", SqlWord.Administer),
             (10, 'i') => Match(word, "identified", SqlWord.Identified),
+            (10, 'm') => Match(word, "management", SqlWord.Management),
             (10, 'p') => Match(word, "privileges", SqlWord.Privileges),
             (13, 'a') => Match(word, "authorization", SqlWord.Authorization),
             _ => SqlWord.Other,
@@ -479,6 +486,12 @@ internal static partial class SqlProcessor
             word = SqlWord.CreateOrReplace;
         }
 
+        if (word == SqlWord.Administer &&
+            (previous != SqlWord.StatementEnd || state.Dialect is not (SqlDialect.Oracle or SqlDialect.Default)))
+        {
+            word = SqlWord.Other;
+        }
+
         PushWord(word, ref state);
 
         // The name of a login or user which has been redacted does not start anything.
@@ -550,6 +563,11 @@ internal static partial class SqlProcessor
             state.SqliteAttachAsSeen = true;
         }
 
+        if (word == SqlWord.Management && previous == SqlWord.Key && previousPrevious == SqlWord.Administer)
+        {
+            state.Statement |= StatementContext.OracleKeyManagement;
+        }
+
         if (state.Dialect == SqlDialect.Oracle && word == SqlWord.Database && previous == SqlWord.Pluggable)
         {
             state.Statement |= StatementContext.PluggableDatabase;
@@ -619,11 +637,16 @@ internal static partial class SqlProcessor
                 return PendingToken.Password;
             }
 
+            if ((state.Statement & StatementContext.OracleKeyManagement) != 0 &&
+                ((word == SqlWord.Set && previous == SqlWord.Password && previousPrevious == SqlWord.By &&
+                  !IsFollowedByAssignment(sql, end, state.Dialect)) ||
+                 (word == SqlWord.Secret && previous == SqlWord.With && previousPrevious == SqlWord.Keys) ||
+                 (word == SqlWord.Using && previous == SqlWord.Migrate)))
+            {
+                return PendingToken.Password;
+            }
+
             if ((word == SqlWord.Replace && previous == SqlWord.Password) ||
-                (word == SqlWord.Set && previous == SqlWord.Password && previousPrevious == SqlWord.By &&
-                 !IsFollowedByAssignment(sql, end, state.Dialect)) ||
-                (word == SqlWord.Secret && previous == SqlWord.With && previousPrevious == SqlWord.Keys) ||
-                (word == SqlWord.Using && previous == SqlWord.Migrate) ||
                 (word == SqlWord.Using && previous is SqlWord.Encrypt or SqlWord.Decrypt &&
                  (state.Statement & StatementContext.PluggableDatabase) != 0) ||
                 (word == SqlWord.PasswordKeyword && previousPrevious == SqlWord.Authorization &&
@@ -720,6 +743,13 @@ internal static partial class SqlProcessor
     // The statement ends when another statement starts, which is not always marked with a semicolon.
     private static void EndStatementContext(SqlWord word, ref ParseState state)
     {
+        // ALTER and MERGE can be the first operation of ADMINISTER KEY MANAGEMENT.
+        if (state.PreviousPreviousWord == SqlWord.Management &&
+            (state.Statement & StatementContext.OracleKeyManagement) != 0)
+        {
+            return;
+        }
+
         // ALTER and DROP are also clauses of ALTER TABLE.
         state.Statement &= word is SqlWord.Alter or SqlWord.Drop
             ? StatementContext.AlterTable | StatementContext.Grant |
