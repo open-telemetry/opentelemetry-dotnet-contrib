@@ -12,6 +12,16 @@
 * Sanitize SQL for supported providers when EF diagnostics omit `DbContext`.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
+* **Breaking Change** Redact double-quoted identifiers for SQLite, Firebird,
+  Db2, and SQL Server. Ambiguous MySQL/MariaDB and PostgreSQL quoting can
+  truncate query text. Omit query details for unknown providers and ambiguous
+  SQLite statements. Improve SQLite filename and credential redaction.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
+
+* Recognize more SQLite, MySQL, Db2, and SQL Server commands without a `DbContext`
+  and use dedicated PostgreSQL and Db2 SQL dialects.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
+
 ## 1.21.0-beta.2
 
 Released 2026-Nov-18

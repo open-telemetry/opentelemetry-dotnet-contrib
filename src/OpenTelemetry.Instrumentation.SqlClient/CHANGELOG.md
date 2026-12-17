@@ -12,6 +12,11 @@
   queries that match the internal propagation query.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
 
+* **Breaking Change** Redact double-quoted identifiers in query text and keep
+  bracketed aliases of redacted table names out of query summaries.
+  Improve SQL credential redaction.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
+
 ## 1.21.0
 
 Released 2026-Nov-11

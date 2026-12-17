@@ -19,16 +19,19 @@ internal static class EntityFrameworkProviderInfo
         {
             //// These names are defined in the Semantic Conventions
             "Microsoft.Data.SqlClient.SqlCommand" or
-            "Microsoft.EntityFrameworkCore.SqlServer"
+            "Microsoft.EntityFrameworkCore.SqlServer" or
+            "System.Data.SqlClient.SqlCommand"
                 => (DbSystems.Mssql, DbSystemNames.MicrosoftSqlServer),
             "Microsoft.EntityFrameworkCore.Cosmos"
                 => (DbSystems.Cosmosdb, DbSystemNames.AzureCosmosDb),
             "Devart.Data.SQLite.Entity.EFCore" or
+            "Devart.Data.SQLite.SQLiteCommand" or
             "Microsoft.Data.Sqlite.SqliteCommand" or
             "Microsoft.EntityFrameworkCore.Sqlite"
                 => (DbSystems.Sqlite, DbSystemNames.Sqlite),
             "Devart.Data.MySql.Entity.EFCore" or
             "Devart.Data.MySql.MySqlCommand" or
+            "MySqlConnector.MySqlCommand" or
             "MySql.Data.EntityFrameworkCore" or
             "MySql.Data.MySqlClient.MySqlCommand" or
             "MySql.EntityFrameworkCore" or
@@ -59,6 +62,9 @@ internal static class EntityFrameworkProviderInfo
             "Couchbase.EntityFrameworkCore.Storage.Internal"
                 => (DbSystems.Couchbase, DbSystemNames.Couchbase),
             "IBM.EntityFrameworkCore" or
+            "IBM.Data.DB2.Core.DB2Command" or
+            "IBM.Data.DB2.DB2Command" or
+            "IBM.Data.Db2.DB2Command" or
             "IBM.EntityFrameworkCore-lnx" or
             "IBM.EntityFrameworkCore-osx"
                 => (DbSystems.Db2, DbSystemNames.IbmDb2),
@@ -118,6 +124,8 @@ internal static class EntityFrameworkProviderInfo
             DbSystemNames.GcpSpanner => SqlProcessor.SqlDialect.GoogleSql,
             DbSystemNames.MicrosoftSqlServer => SqlProcessor.SqlDialect.SqlServer,
             DbSystemNames.Sqlite => SqlProcessor.SqlDialect.Sqlite,
+            DbSystemNames.Postgresql => SqlProcessor.SqlDialect.PostgreSql,
+            DbSystemNames.IbmDb2 => SqlProcessor.SqlDialect.Db2,
 
             DbSystemNames.OracleDb => SqlProcessor.SqlDialect.Oracle,
             DbSystemNames.Firebirdsql => SqlProcessor.SqlDialect.Firebird,
