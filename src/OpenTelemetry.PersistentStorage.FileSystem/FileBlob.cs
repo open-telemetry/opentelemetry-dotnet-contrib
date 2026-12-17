@@ -221,7 +221,9 @@ public class FileBlob : PersistentBlob
 
         if (leased)
         {
-            PersistentStorageHelper.PublishLease(destination, () => replacedSize = this.MoveIntoPlace(path, destination));
+            PersistentStorageHelper.PublishLease(
+                destination,
+                () => replacedSize = this.MoveIntoPlace(path, destination));
         }
         else
         {

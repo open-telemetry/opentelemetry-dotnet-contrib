@@ -616,7 +616,9 @@ public class FileBlobProviderTests
         var temporaryFile = Assert.Single(Directory.GetFiles(temp.Path, "*.tmp"));
 
         Assert.Equal(leasePath, ((FileBlob)blob).FullPath);
-        Assert.Equal([leasePath, temporaryFile], GetFilesWithoutOwners(temp.Path).OrderBy(path => path.EndsWith(".tmp", StringComparison.Ordinal)));
+        Assert.Equal(
+            [leasePath, temporaryFile],
+            GetFilesWithoutOwners(temp.Path).OrderBy(path => path.EndsWith(".tmp", StringComparison.Ordinal)));
         Assert.Equal([1, 2, 3], File.ReadAllBytes(leasePath));
         Assert.Equal([4, 5, 6], File.ReadAllBytes(temporaryFile));
     }
@@ -1699,7 +1701,10 @@ public class FileBlobProviderTests
         // Leases taken by earlier versions have no owner file
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
         var blobPath = ((FileBlob)created).FullPath;
-        var leasePath = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        var leasePath = blobPath +
+            "@" +
+            PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) +
+            ".lock";
         File.Move(blobPath, leasePath);
 
         Assert.False(provider.TryGetBlob(out _));
@@ -1735,7 +1740,10 @@ public class FileBlobProviderTests
 
         Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
         var blobPath = ((FileBlob)created).FullPath;
-        var leasePath = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        var leasePath = blobPath +
+            "@" +
+            PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) +
+            ".lock";
         File.Move(blobPath, leasePath);
 
         // Only the files that are named like those that are created for leases are acted upon, and none is ever read
@@ -1912,7 +1920,10 @@ public class FileBlobProviderTests
         LeaseAsAnotherProcess(blobPath, holdProcess: false, out _);
 
         File.Delete(Directory.GetFiles(temp.Path, "*.lock").Single());
-        var newLeasePath = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(10)) + ".lock";
+        var newLeasePath = blobPath +
+            "@" +
+            PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(10)) +
+            ".lock";
         File.WriteAllBytes(newLeasePath, [1, 2, 3]);
 
         // The owner file is for a lease that no longer exists, so does not show that the lease that does is abandoned
@@ -1986,7 +1997,9 @@ public class FileBlobProviderTests
     public void TryLease_LeaseCannotBePublished_KeepsOwnershipOfExistingLease()
     {
         // An open file can only be prevented from being moved on Windows
-        Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being moved on Windows.");
+        Assert.SkipUnless(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "Open files can only be prevented from being moved on Windows.");
 
         using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
@@ -2019,7 +2032,9 @@ public class FileBlobProviderTests
     public void TryDelete_BlobCannotBeClaimed_KeepsOwnership()
     {
         // An open file can only be prevented from being moved on Windows
-        Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being moved on Windows.");
+        Assert.SkipUnless(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "Open files can only be prevented from being moved on Windows.");
 
         using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
@@ -2090,7 +2105,8 @@ public class FileBlobProviderTests
             () =>
             {
                 // Another attempt to take the lease cannot publish it under the owner file of the first one, or remove the file
-                Assert.Throws<IOException>(() => PersistentStorageHelper.PublishLease(leasePath, () => published = true));
+                Assert.Throws<IOException>(
+                    () => PersistentStorageHelper.PublishLease(leasePath, () => published = true));
                 File.WriteAllBytes(leasePath, [1]);
             });
 
@@ -2114,7 +2130,8 @@ public class FileBlobProviderTests
         Assert.Equal([owner], GetOwnerFiles(temp.Path, leasePath));
 
         // The owner file is not removed if the lease then cannot be published, as it is still that of the existing lease
-        Assert.Throws<InvalidOperationException>(() => PersistentStorageHelper.PublishLease(leasePath, () => throw new InvalidOperationException()));
+        Assert.Throws<InvalidOperationException>(
+            () => PersistentStorageHelper.PublishLease(leasePath, () => throw new InvalidOperationException()));
 
         Assert.Equal([owner], GetOwnerFiles(temp.Path, leasePath));
     }
@@ -2156,7 +2173,8 @@ public class FileBlobProviderTests
                 File.WriteAllBytes(published, [1]);
             });
 
-        Assert.Throws<InvalidOperationException>(() => PersistentStorageHelper.PublishLease(failed, () => throw new InvalidOperationException()));
+        Assert.Throws<InvalidOperationException>(
+            () => PersistentStorageHelper.PublishLease(failed, () => throw new InvalidOperationException()));
 
         // The file of the lease that could not be published is removed, and not that of the one that was
         Assert.Empty(GetOwnerFiles(temp.Path, failed));
@@ -2226,7 +2244,9 @@ public class FileBlobProviderTests
     [Fact]
     public void TryLease_DirectoryWasReplacedByCopy_DoesNotUseCopyOfProcessFile()
     {
-        Assert.SkipWhen(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "A directory with a locked file can only be moved on Unix.");
+        Assert.SkipWhen(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "A directory with a locked file can only be moved on Unix.");
 
         using var temp = new StorageDirectory();
 
@@ -2275,7 +2295,9 @@ public class FileBlobProviderTests
     [Fact]
     public void PublishLease_OwnerFileIsSymbolicLink_DoesNotChangeTarget()
     {
-        Assert.SkipWhen(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Creating symbolic links requires elevation on Windows.");
+        Assert.SkipWhen(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "Creating symbolic links requires elevation on Windows.");
 
         using var temp = new StorageDirectory();
 
@@ -2291,7 +2313,8 @@ public class FileBlobProviderTests
         File.WriteAllText(target, "unrelated");
         File.CreateSymbolicLink(ownerPath, target);
 
-        Assert.Throws<IOException>(() => PersistentStorageHelper.PublishLease(leasePath, () => File.WriteAllBytes(leasePath, [1])));
+        Assert.Throws<IOException>(
+            () => PersistentStorageHelper.PublishLease(leasePath, () => File.WriteAllBytes(leasePath, [1])));
 
         Assert.Equal("unrelated", File.ReadAllText(target));
         Assert.False(File.Exists(leasePath));
@@ -2481,8 +2504,45 @@ public class FileBlobProviderTests
 
         // The newest of them are the first to be released, and so the first to be returned
         var newest = paths.OrderByDescending(path => Path.GetFileName(path), StringComparer.Ordinal).Take(256);
-        Assert.Equal(newest.OrderBy(path => path, StringComparer.Ordinal), paths.Take(256).OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(
+            newest.OrderBy(path => path, StringComparer.Ordinal),
+            paths.Take(256).OrderBy(path => path, StringComparer.Ordinal));
         Assert.Empty(Directory.GetFiles(temp.Path, "*.lock"));
+    }
+
+    [Fact]
+    public void GetBlobs_ManyLeasesNewerThanBlob_ReturnsNewestFirst()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        var token = PersistentStorageHelper.CreateToken();
+        var processPath = Path.Combine(temp.Path, token + ".process");
+        File.WriteAllBytes(processPath, []);
+        File.SetLastWriteTimeUtc(processPath, DateTime.UtcNow.AddMinutes(-10));
+
+        // A blob that is not leased, which is older than all of the blobs that are
+        var olderName = PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(-5)) +
+            "-" + Guid.NewGuid().ToString("N") + ".blob";
+        var older = Path.Combine(temp.Path, olderName);
+        File.WriteAllBytes(older, [1]);
+
+        const int Count = 257;
+
+        for (var i = 0; i < Count; i++)
+        {
+            var leasePath = CreateLeasePath(temp.Path);
+            File.WriteAllBytes(leasePath, [1]);
+            File.WriteAllBytes(leasePath + "." + token + ".owner", []);
+        }
+
+        var paths = provider.GetBlobs().Select(blob => ((FileBlob)blob).FullPath).ToList();
+
+        // The blob is not returned before the last of the leases that are newer, even though it is
+        // available before the last of them can be released
+        Assert.Equal(Count + 1, paths.Count);
+        Assert.Equal(paths.OrderByDescending(path => Path.GetFileName(path), StringComparer.Ordinal), paths);
+        Assert.Equal(older, paths[paths.Count - 1]);
     }
 
     [Fact]
@@ -2525,7 +2585,9 @@ public class FileBlobProviderTests
     public void GetMachineKey_NamesWhoseHashesOf32BitsCollide_AreDifferent()
     {
         // These two names have the same 32-bit FNV-1a hash
-        Assert.NotEqual(PersistentStorageHelper.GetMachineKey("HOST-139599"), PersistentStorageHelper.GetMachineKey("HOST-322382"));
+        Assert.NotEqual(
+            PersistentStorageHelper.GetMachineKey("HOST-139599"),
+            PersistentStorageHelper.GetMachineKey("HOST-322382"));
         Assert.Equal(PersistentStorageHelper.GetMachineKey("host-1"), PersistentStorageHelper.GetMachineKey("HOST-1"));
         Assert.Equal(16, PersistentStorageHelper.GetMachineKey("host").Length);
     }
@@ -2536,7 +2598,9 @@ public class FileBlobProviderTests
         using var temp = new StorageDirectory();
 
         // Nothing could find the owner file of such a lease, nor remove it, so it would be left behind
-        var leasePath = Path.Combine(temp.Path, "payload.blob@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock");
+        var leasePath = Path.Combine(
+            temp.Path,
+            "payload.blob@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock");
 
         PersistentStorageHelper.PublishLease(leasePath, () => File.WriteAllBytes(leasePath, [1]));
 
@@ -2566,7 +2630,9 @@ public class FileBlobProviderTests
     public void TryDelete_OwnerFileCannotBeRemoved_KeepsProcessFile()
     {
         // An open file can only be prevented from being removed on Windows
-        Assert.SkipUnless(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Open files can only be prevented from being removed on Windows.");
+        Assert.SkipUnless(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "Open files can only be prevented from being removed on Windows.");
 
         using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
@@ -2667,7 +2733,8 @@ public class FileBlobProviderTests
         // The directory is shared with another machine, whose locks are not necessarily seen by this one, so the process
         // of the lease cannot be told to have exited, whether or not its file is locked here
         var thisMachine = PersistentStorageHelper.CreateToken().Substring(0, 16);
-        var foreign = (thisMachine == "0000000000000000" ? "1111111111111111" : "0000000000000000") + Guid.NewGuid().ToString("N").Remove(0, 16);
+        var foreignMachine = thisMachine == "0000000000000000" ? "1111111111111111" : "0000000000000000";
+        var foreign = foreignMachine + Guid.NewGuid().ToString("N").Remove(0, 16);
         var processPath = Path.Combine(temp.Path, foreign + ".process");
 
         File.WriteAllBytes(processPath, []);
@@ -2698,7 +2765,10 @@ public class FileBlobProviderTests
         {
             Assert.True(provider.TryCreateBlob([1, 2, 3], out var created));
             var blobPath = ((FileBlob)created).FullPath;
-            var expired = blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(-5)) + ".lock";
+            var expired = blobPath +
+                "@" +
+                PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(-5)) +
+                ".lock";
 
             LeaseAsAnotherProcess(blobPath, holdProcess: true, out var process, expired);
             process!.Dispose();
@@ -2710,12 +2780,17 @@ public class FileBlobProviderTests
 
         PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
 
-        Assert.Equal(blobs.OrderBy(path => path, StringComparer.Ordinal), GetFilesWithoutOwners(temp.Path).OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Equal(
+            blobs.OrderBy(path => path, StringComparer.Ordinal),
+            GetFilesWithoutOwners(temp.Path).OrderBy(path => path, StringComparer.Ordinal));
         Assert.Empty(Directory.GetFiles(temp.Path, "*.owner"));
     }
 
     private static string CreateLeasePath(string directory)
-        => Path.Combine(directory, PersistentStorageHelper.GetUniqueFileName(".blob")) + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
+        => Path.Combine(directory, PersistentStorageHelper.GetUniqueFileName(".blob")) +
+            "@" +
+            PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) +
+            ".lock";
 
     private static string[] GetOwnerFiles(string directory, string leasePath)
         => Directory.GetFiles(directory, Path.GetFileName(leasePath) + ".*.owner");
@@ -2742,7 +2817,11 @@ public class FileBlobProviderTests
         }
     }
 
-    private static string LeaseAsAnotherProcess(string blobPath, bool holdProcess, out FileStream? process, string? leasePath = null)
+    private static string LeaseAsAnotherProcess(
+        string blobPath,
+        bool holdProcess,
+        out FileStream? process,
+        string? leasePath = null)
     {
         leasePath ??= blobPath + "@" + PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(5)) + ".lock";
         File.Move(blobPath, leasePath);
@@ -2753,7 +2832,10 @@ public class FileBlobProviderTests
     }
 
     private static string[] GetFilesWithoutOwners(string path)
-        => [.. Directory.GetFiles(path).Where(file => !PersistentStorageHelper.IsOwnershipFileName(Path.GetFileName(file)))];
+    {
+        var files = Directory.GetFiles(path);
+        return [.. files.Where(file => !PersistentStorageHelper.IsOwnershipFileName(Path.GetFileName(file)))];
+    }
 
 #if NET
     private static FileBlobProvider CreateProvider(string path, PersistentStorageHelper.DirectoryOwnershipChecks ownershipChecks)

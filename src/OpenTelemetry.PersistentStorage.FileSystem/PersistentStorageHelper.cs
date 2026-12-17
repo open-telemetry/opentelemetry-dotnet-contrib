@@ -94,7 +94,10 @@ internal static class PersistentStorageHelper
         }
     }
 
-    internal static bool RemoveExpiredLease(DateTime leaseDeadline, string filePath, Dictionary<string, List<string>>? ownerFiles = null)
+    internal static bool RemoveExpiredLease(
+        DateTime leaseDeadline,
+        string filePath,
+        Dictionary<string, List<string>>? ownerFiles = null)
     {
         var success = false;
 
@@ -405,7 +408,10 @@ internal static class PersistentStorageHelper
     /// Determines whether a file is one that is created to record which process owns leases.
     /// </summary>
     /// <param name="file">The file.</param>
-    /// <returns><see langword="true"/> if it is named like one, and is empty, as they are created; otherwise <see langword="false"/>.</returns>
+    /// <returns>
+    /// <see langword="true"/> if it is named like one, and is empty, as they are created;
+    /// otherwise <see langword="false"/>.
+    /// </returns>
     internal static bool IsOwnershipFile(FileInfo file)
         => IsOwnershipFileName(file.Name) && file.Length == 0;
 
@@ -413,19 +419,19 @@ internal static class PersistentStorageHelper
     /// Takes ownership of a lease, for as long as the process is running, while it is being published.
     /// </summary>
     /// <remarks>
-    /// The expiry of a lease is a time in the future that is recorded in the name of the file, so it outlives the process
-    /// that took the lease. To let other processes tell that the process that took a lease has exited, each process holds
-    /// an exclusive lock on a file in the storage directory that is named with a token that is unique to the process.
-    /// The operating system releases the lock when the process exits or is terminated. Each lease that the process
-    /// takes has an owner file, which is empty and has the token of the process in its name after that of the lease,
-    /// which is when other processes may release the lease.
+    /// The expiry of a lease is a time in the future that is recorded in the name of the file, so it outlives the
+    /// process that took the lease. To let other processes tell that the process that took a lease has exited, each
+    /// process holds an exclusive lock on a file in the storage directory that is named with a token that is unique to
+    /// the process. The operating system releases the lock when the process exits or is terminated. Each lease that the
+    /// process takes has an owner file, which is empty and has the token of the process in its name after that of the
+    /// lease, which is when other processes may release the lease.
     /// <para/>
     /// As each lease has an owner file for each process that took it, a lease that is taken by a process that does not
     /// create owner files, such as an earlier version, has none and is only released when it expires. The owner file is
-    /// created before the lease is published, so that a process that is terminated while it is publishing a lease cannot
-    /// leave a lease that has no owner, and is only removed here if it was created here and the lease could not be
-    /// published. Nothing is read from the files, so they cannot be used to make the process do anything but what their
-    /// names say.
+    /// created before the lease is published, so that a process that is terminated while it is publishing a lease
+    /// cannot leave a lease that has no owner, and is only removed here if it was created here and the lease could not
+    /// be published. Nothing is read from the files, so they cannot be used to make the process do anything but what
+    /// their names say.
     /// </remarks>
     /// <param name="leasePath">The path that the blob is to be given, which includes its lease.</param>
     /// <param name="publish">The action that gives the blob the path.</param>
@@ -503,11 +509,18 @@ internal static class PersistentStorageHelper
     /// the processes.
     /// </summary>
     /// <param name="directoryPath">The path of the storage directory.</param>
+    /// <param name="boundary">
+    /// The name of the blob of the newest lease that was not considered, if any, so that blobs that are older are not
+    /// returned until the lease could be released.
+    /// </param>
     /// <returns>
-    /// <see langword="true"/> if more leases remain that could be released, which a further call releases; otherwise <see langword="false"/>.
+    /// <see langword="true"/> if more leases remain that could be released, which a further call releases;
+    /// otherwise <see langword="false"/>.
     /// </returns>
-    internal static bool ReleaseAbandonedLeases(string directoryPath)
+    internal static bool ReleaseAbandonedLeases(string directoryPath, out string? boundary)
     {
+        boundary = null;
+
         // A process cannot be told to have exited if locks do not show that it is running
         if (!AreLocksEnforced(GetFullDirectory(directoryPath)))
         {
@@ -552,15 +565,33 @@ internal static class PersistentStorageHelper
         // The newest are released first, as blobs are replayed from the newest, so those are the first to be available
         leases.Sort((x, y) => string.CompareOrdinal(Path.GetFileName(y), Path.GetFileName(x)));
 
-        foreach (var lease in leases)
+        for (var i = 0; i < leases.Count; i++)
         {
-            if (owners.TryGetValue(Path.GetFileName(lease), out var tokens) && TryReleaseAbandonedLease(lease, tokens, running) && ++released >= MaxLeasesReleasedPerScan)
+            if (!owners.TryGetValue(Path.GetFileName(leases[i]), out var tokens) ||
+                !TryReleaseAbandonedLease(leases[i], tokens, running))
             {
-                // Each lease that is released is checked against the files that are in the directory when it is, so the time
-                // taken before any are available is bounded for a large backlog, the rest of which is released by further calls
-                more = true;
-                break;
+                continue;
             }
+
+            if (++released < MaxLeasesReleasedPerScan)
+            {
+                continue;
+            }
+
+            // Each lease that is released is checked against the files that are in the directory when it is, so
+            // the time taken before any are available is bounded for a large backlog, the rest of which is
+            // released by further calls. Blobs older than the next lease with an owner are held back until then.
+            for (var next = i + 1; next < leases.Count; next++)
+            {
+                if (owners.ContainsKey(Path.GetFileName(leases[next])))
+                {
+                    boundary = Path.GetFileName(RemoveLeases(leases[next]));
+                    more = true;
+                    break;
+                }
+            }
+
+            break;
         }
 
         // The files that are left behind are not left until the storage is maintained, as that may never happen in
@@ -569,7 +600,8 @@ internal static class PersistentStorageHelper
 
         foreach (var ownerFile in ownerFiles)
         {
-            if (TryParseOwnerFileName(Path.GetFileName(ownerFile), out var lease, out var token) && !leaseNames.Contains(lease))
+            if (TryParseOwnerFileName(Path.GetFileName(ownerFile), out var lease, out var token) &&
+                !leaseNames.Contains(lease))
             {
                 RemoveOrphanedOwnerFile(ownerFile, Path.Combine(GetDirectory(ownerFile), lease), token, out _, running);
             }
@@ -583,7 +615,10 @@ internal static class PersistentStorageHelper
         return more;
     }
 
-    internal static bool TryReleaseAbandonedLease(string leasePath, IReadOnlyCollection<string> tokens, HashSet<string>? running = null)
+    internal static bool TryReleaseAbandonedLease(
+        string leasePath,
+        IReadOnlyCollection<string> tokens,
+        HashSet<string>? running = null)
     {
         try
         {
@@ -595,9 +630,9 @@ internal static class PersistentStorageHelper
                 () =>
                 {
                     // The owners were listed before the files of the processes were locked, so the lease may have been
-                    // released by another process since, and taken again with the same name, or another process may have
-                    // since started to take it, which the owner files that were listed would not show, so the owners
-                    // are listed again, and the lease is only released if they are the same
+                    // released by another process since, and taken again with the same name, or another process may
+                    // have since started to take it, which the owner files that were listed would not show, so the
+                    // owners are listed again, and the lease is only released if they are the same
                     var current = GetOwnerTokens(leasePath);
 
                     if (current.Count != tokens.Count || !tokens.All(current.Contains))
@@ -656,7 +691,11 @@ internal static class PersistentStorageHelper
 
             if (IsOwnerFile(info, out var leaseName, out var token))
             {
-                var removed = RemoveOrphanedOwnerFile(file, Path.Combine(GetDirectory(file), leaseName), token, out var counted);
+                var removed = RemoveOrphanedOwnerFile(
+                    file,
+                    Path.Combine(GetDirectory(file), leaseName),
+                    token,
+                    out var counted);
 
                 if (counted)
                 {
@@ -683,9 +722,11 @@ internal static class PersistentStorageHelper
         {
             // The owner files of the process are removed by other processes when its leases expire, which it does not
             // see, so the number it has is corrected, unless it has since created or removed any, other than those
-            // removed here, which may not have been listed, or may have been counted.
-            // The file that is locked is released if it has none, as it would otherwise stop the directory being removed.
-            if (ProcessFiles.TryGetValue(directory, out var current) && ReferenceEquals(current, own) && own.Changes == changes + ownRemoved)
+            // removed here, which may not have been listed, or may have been counted. The file that is locked is
+            // released if it has none, as it would otherwise stop the directory being removed.
+            if (ProcessFiles.TryGetValue(directory, out var current) &&
+                ReferenceEquals(current, own) &&
+                own.Changes == changes + ownRemoved)
             {
                 own.Leases = ownFiles;
 
@@ -1344,7 +1385,9 @@ internal static class PersistentStorageHelper
         var tokenValue = withoutExtension.Substring(tokenStart);
         var leaseValue = withoutExtension.Substring(0, tokenStart - 1);
 
-        if (!IsToken(tokenValue) || !leaseValue.EndsWith(LeaseExtension, StringComparison.Ordinal) || !IsLeaseFileName(leaseValue))
+        if (!IsToken(tokenValue) ||
+            !leaseValue.EndsWith(LeaseExtension, StringComparison.Ordinal) ||
+            !IsLeaseFileName(leaseValue))
         {
             return false;
         }
@@ -1401,7 +1444,10 @@ internal static class PersistentStorageHelper
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not create the process file {path}", ex);
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(PersistentStorageHelper),
+                    $"Could not create the process file {path}",
+                    ex);
                 return null;
             }
             finally
@@ -1414,9 +1460,9 @@ internal static class PersistentStorageHelper
     }
 
     /// <summary>
-    /// Determines whether a file that is locked cannot be opened by the process that locked it, which is not the case when
-    /// locks are not supported by the file system, or have been turned off, so that a file that can be opened cannot
-    /// be taken to mean that the process that created it has exited.
+    /// Determines whether a file that is locked cannot be opened by the process that locked it, which is not the case
+    /// when locks are not supported by the file system, or have been turned off, so that a file that can be opened
+    /// cannot be taken to mean that the process that created it has exited.
     /// </summary>
     /// <param name="directory">The path of the storage directory.</param>
     /// <returns><see langword="true"/> if locks are enforced; otherwise <see langword="false"/>.</returns>
@@ -1441,8 +1487,8 @@ internal static class PersistentStorageHelper
 
                 if (enforced)
                 {
-                    // The file could have failed to be opened for another reason, such as there being no more files that
-                    // can be opened, which it would not be possible to open another file for either
+                    // The file could have failed to be opened for another reason, such as there being no more files
+                    // that can be opened, which it would not be possible to open another file for either
                     var control = Path.Combine(directory, GetUniqueFileName(".blob.tmp"));
 
                     try
@@ -1459,8 +1505,8 @@ internal static class PersistentStorageHelper
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // Nothing can be said about a directory that cannot be written to, such as because it was removed or the
-                // disk is full, so leases are left to expire for now, and it is tried again as that may not last
+                // Nothing can be said about a directory that cannot be written to, such as because it was removed or
+                // the disk is full, so leases are left to expire for now, and it is tried again as that may not last
                 return false;
             }
             finally
@@ -1476,7 +1522,9 @@ internal static class PersistentStorageHelper
 
             if (!enforced)
             {
-                PersistentStorageEventSource.Log.PersistentStorageInformation(nameof(PersistentStorageHelper), $"Files cannot be locked in {directory}, so leases are only released when they expire");
+                PersistentStorageEventSource.Log.PersistentStorageInformation(
+                    nameof(PersistentStorageHelper),
+                    $"Files cannot be locked in {directory}, so leases are only released when they expire");
             }
 
             LockSupport[directory] = enforced;
@@ -1546,7 +1594,10 @@ internal static class PersistentStorageHelper
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not create the owner file {ownerPath}", ex);
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(PersistentStorageHelper),
+                    $"Could not create the owner file {ownerPath}",
+                    ex);
                 ReleaseUnusedProcessFile(directory, process);
                 return null;
             }
@@ -1626,9 +1677,12 @@ internal static class PersistentStorageHelper
         var leaseName = Path.GetFileName(leasePath);
         var tokens = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var file in new DirectoryInfo(GetDirectory(leasePath)).EnumerateFiles(leaseName + ".*" + OwnerExtension))
+        var directory = new DirectoryInfo(GetDirectory(leasePath));
+
+        foreach (var file in directory.EnumerateFiles(leaseName + ".*" + OwnerExtension))
         {
-            if (IsOwnerFile(file, out var name, out var token) && string.Equals(name, leaseName, StringComparison.Ordinal))
+            if (IsOwnerFile(file, out var name, out var token) &&
+                string.Equals(name, leaseName, StringComparison.Ordinal))
             {
                 tokens.Add(token);
             }
@@ -1687,7 +1741,8 @@ internal static class PersistentStorageHelper
 
         foreach (var file in Directory.EnumerateFiles(GetDirectory(leasePath), leaseName + ".*" + OwnerExtension))
         {
-            if (TryParseOwnerFileName(Path.GetFileName(file), out var name, out _) && string.Equals(name, leaseName, StringComparison.Ordinal))
+            if (TryParseOwnerFileName(Path.GetFileName(file), out var name, out _) &&
+                string.Equals(name, leaseName, StringComparison.Ordinal))
             {
                 RemoveOwnerFile(file);
             }
@@ -1728,8 +1783,15 @@ internal static class PersistentStorageHelper
     /// <param name="directory">The path of the storage directory.</param>
     /// <param name="action">The action to run, which returns whether it did what it is for.</param>
     /// <param name="running">The tokens of processes that have been found to be running, which is added to.</param>
-    /// <returns><see langword="true"/> if every process has exited and the action did what it is for; otherwise <see langword="false"/>.</returns>
-    private static bool WhileExited(IEnumerable<string> tokens, string directory, Func<bool> action, HashSet<string>? running = null)
+    /// <returns>
+    /// <see langword="true"/> if every process has exited and the action did what it is for;
+    /// otherwise <see langword="false"/>.
+    /// </returns>
+    private static bool WhileExited(
+        IEnumerable<string> tokens,
+        string directory,
+        Func<bool> action,
+        HashSet<string>? running = null)
     {
         var processFiles = new List<FileStream>();
 
@@ -1796,7 +1858,12 @@ internal static class PersistentStorageHelper
         }
     }
 
-    private static bool RemoveOrphanedOwnerFile(string ownerPath, string leasePath, string token, out bool counted, HashSet<string>? running = null)
+    private static bool RemoveOrphanedOwnerFile(
+        string ownerPath,
+        string leasePath,
+        string token,
+        out bool counted,
+        HashSet<string>? running = null)
     {
         counted = false;
 
@@ -1865,8 +1932,9 @@ internal static class PersistentStorageHelper
             if (Path.DirectorySeparatorChar != '\\')
             {
                 // The file is removed while it is locked, so that a process that is only just starting cannot lock it
-                // between the lock being released and the file being removed, which would leave it with a file that is not there.
-                // An open file cannot be removed on Windows, where such a process cannot lock the file before it is created.
+                // between the lock being released and the file being removed, which would leave it with a file that is
+                // not there. An open file cannot be removed on Windows, where such a process cannot lock the file
+                // before it is created.
                 TryDeleteFile(processPath);
             }
         }
@@ -1906,13 +1974,12 @@ internal static class PersistentStorageHelper
     /// <see cref="Directory.CreateDirectory(string, UnixFileMode)"/> only applies the mode to the last directory of the
     /// path, and creates any missing parent directories with the default permissions, which leave them accessible to
     /// whichever other users the umask of the process allows. Each directory that does not exist is therefore created
-    /// on its own, starting with the first one that is missing. The permissions of directories that already exist
-    /// are left unchanged.<para/>
-    /// The part of the path that already exists may contain directories or symbolic links that were created by another
-    /// user. When the permissions are checked, each directory is therefore only created once the directory it is created
-    /// in has been verified in the same way as the path of the storage directory, so that nothing is created in, or
-    /// through a symbolic link in, a directory that another user could change. Another user that creates one of the
-    /// directories first is detected when the next one is verified.
+    /// on its own, starting with the first one that is missing. The permissions of directories that already exist are
+    /// left unchanged.<para/> The part of the path that already exists may contain directories or symbolic links that
+    /// were created by another user. When the permissions are checked, each directory is therefore only created once
+    /// the directory it is created in has been verified in the same way as the path of the storage directory, so that
+    /// nothing is created in, or through a symbolic link in, a directory that another user could change. Another user
+    /// that creates one of the directories first is detected when the next one is verified.
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
     /// <param name="checkPermissions">Whether the directory each directory is created in is verified first.</param>
@@ -1963,12 +2030,12 @@ internal static class PersistentStorageHelper
     /// </summary>
     /// <remarks>
     /// Every blob in the storage directory is sent with the exporter's credentials, and blobs cannot authenticate
-    /// themselves, so the directory has to be the boundary. It must be owned by the current user and must not be writable
-    /// by other users. Every directory and symbolic link that is traversed to reach it must also be owned by the current
-    /// user or root, and must not be writable by other users, so that no other user can replace the directory, or any
-    /// directory it is in, after it has been verified, or replace any of them while it is being read.<para/>
-    /// Owners are compared by user ID, which is not enough to identify the current user where the user ID of the current
-    /// user is also reported for the owners that are not mapped into a Linux user namespace (see
+    /// themselves, so the directory has to be the boundary. It must be owned by the current user and must not be
+    /// writable by other users. Every directory and symbolic link that is traversed to reach it must also be owned by
+    /// the current user or root, and must not be writable by other users, so that no other user can replace the
+    /// directory, or any directory it is in, after it has been verified, or replace any of them while it is being
+    /// read.<para/> Owners are compared by user ID, which is not enough to identify the current user where the user ID
+    /// of the current user is also reported for the owners that are not mapped into a Linux user namespace (see
     /// <see cref="IsUserIdAmbiguous"/>). There, the current user must also be able to do something to each directory
     /// that only its owner is permitted to do (see <see cref="CanChangeTimestamps"/>).
     /// </remarks>

@@ -74,7 +74,9 @@ public class ChildProcessLeaseTests
     [Fact]
     public void Lease_ReaderCannotTellThatLocksAreEnforced_DoesNotReleaseLease()
     {
-        Assert.SkipWhen(RuntimeInformation.IsOSPlatform(OSPlatform.Windows), "Locking files can only be turned off on Unix.");
+        Assert.SkipWhen(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+            "Locking files can only be turned off on Unix.");
 
         using var directory = new StorageDirectory();
         using var provider = new FileBlobProvider(directory.Path);
@@ -162,7 +164,11 @@ public class ChildProcessLeaseTests
         Assert.Equal([1, 2, 3], content);
     }
 
-    private static ChildProcess StartChild(string directory, string childMethod = LeaseChildMethod, string directoryVariable = ChildDirectoryVariable, params (string Name, string Value)[] variables)
+    private static ChildProcess StartChild(
+        string directory,
+        string childMethod = LeaseChildMethod,
+        string directoryVariable = ChildDirectoryVariable,
+        params (string Name, string Value)[] variables)
     {
 #if NET
         var processPath = Environment.ProcessPath!;
