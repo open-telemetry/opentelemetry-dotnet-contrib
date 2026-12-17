@@ -810,24 +810,53 @@ internal static partial class SqlProcessor
         }
     }
 
-    private static bool SanitizeSqliteAttachParameter(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
+    private static bool ParseSqliteNamedParameter(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
     {
         var start = state.ParsePosition;
+        if (!TryFindSqliteNamedParameterEnd(sql, start, state.PreviousTokenEndPosition != start, out var end))
+        {
+            return false;
+        }
+
+        if (end < 0)
+        {
+            // The query will be omitted. Stop before another token can rescan the same suffix.
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
+        }
+
+        if ((state.Statement & StatementContext.SqliteAttachStatement) != 0 || state.NextIsPassword)
+        {
+            buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
+        }
+        else
+        {
+            sql.Slice(start, end - start).CopyTo(buffer.Slice(state.SanitizedPosition));
+            state.SanitizedPosition += end - start;
+        }
+
+        state.ParsePosition = end;
+        return true;
+    }
+
+    private static bool TryFindSqliteNamedParameterEnd(ReadOnlySpan<char> sql, int start, bool followsWhitespace, out int end)
+    {
+        end = start + 1;
 
         // A BOM skipped as whitespace is outside the previous identifier, even though a BOM
         // inside an identifier also qualifies as a parameter name character.
-        if (sql[start] == DollarChar && start > 0 && IsParameterNameCharacter(sql[start - 1]) &&
-            (sql[start - 1] != ByteOrderMarkChar || state.PreviousTokenEndPosition == start))
+        if (sql[start] == DollarChar && start > 0 && IsSqliteIdentifierCharacter(sql[start - 1]) &&
+            (sql[start - 1] != ByteOrderMarkChar || !followsWhitespace))
         {
             // A dollar sign in an unquoted SQLite identifier does not start a parameter.
             return false;
         }
 
-        var end = start + 1;
         var hasName = false;
         while (end < sql.Length)
         {
-            if (IsParameterNameCharacter(sql[end]))
+            if (IsSqliteIdentifierCharacter(sql[end]))
             {
                 hasName = true;
                 end++;
@@ -844,7 +873,14 @@ internal static partial class SqlProcessor
 
         if (!hasName)
         {
-            return false;
+            if (end == start + 1)
+            {
+                return false;
+            }
+
+            // A sequence of namespace separators without a name is an invalid parameter.
+            end = -1;
+            return true;
         }
 
         // SQLite's Tcl-style parameter names can end with a parenthesized suffix without SQL whitespace.
@@ -858,21 +894,14 @@ internal static partial class SqlProcessor
 
             if (end == sql.Length || sql[end] != CloseParenChar)
             {
-                // The query will be omitted. Stop before another token can rescan the same suffix.
-                state.SuppressQuery = true;
-                state.ParsePosition = sql.Length;
+                end = -1;
                 return true;
             }
 
             end++;
         }
 
-        buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
-        state.ParsePosition = end;
         return true;
-
-        static bool IsParameterNameCharacter(char character) =>
-            char.IsAsciiLetterOrDigit(character) || character >= '\u0080' || character is UnderscoreChar or DollarChar;
     }
 
     // Redacts the word which is a password (e.g. the Tr0ub4dor of IDENTIFIED BY Tr0ub4dor), which can contain

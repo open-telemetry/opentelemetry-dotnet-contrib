@@ -93,6 +93,7 @@ internal static partial class SqlProcessor
     private static readonly SearchValues<char> WhitespaceSearchValues = SearchValues.Create(WhitespaceChars);
     private static readonly SearchValues<char> SqliteWhitespaceSearchValues = SearchValues.Create([.. WhitespaceChars, FormFeedChar, ByteOrderMarkChar]);
     private static readonly SearchValues<char> InClauseScanSearchValues = SearchValues.Create(InClauseScanChars);
+    private static readonly SearchValues<char> SqliteInClauseScanSearchValues = SearchValues.Create([.. InClauseScanChars, AtChar, ':']);
 #endif
 
 #if NET
@@ -578,19 +579,18 @@ internal static partial class SqlProcessor
 
                 var literalStart = state.ParsePosition;
 
-                // A named bind parameter in ATTACH is a single value even when its name contains KEY.
-                var isAttachParameter = sqlSpan[literalStart] is AtChar or ':' or DollarChar &&
+                // A SQLite parameter suffix can contain SQL delimiters, including quotes.
+                var isSqliteParameter = sqlSpan[literalStart] is AtChar or ':' or DollarChar or HashChar &&
                     state.Dialect == SqlDialect.Sqlite &&
-                    (state.Statement & StatementContext.SqliteAttachStatement) != 0 &&
-                    SanitizeSqliteAttachParameter(sqlSpan, buffer, ref state);
+                    ParseSqliteNamedParameter(sqlSpan, buffer, ref state);
 
                 // A password which is a word can start with a digit, which is otherwise the start of a number.
-                if (!isAttachParameter && state.NextIsPassword && ParsePassword(sqlSpan, buffer, ref state))
+                if (!isSqliteParameter && state.NextIsPassword && ParsePassword(sqlSpan, buffer, ref state))
                 {
                     continue;
                 }
 
-                if (isAttachParameter ||
+                if (isSqliteParameter ||
                     SanitizeStringLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeDollarQuotedLiteral(sqlSpan, buffer, ref state) ||
                     SanitizeBasePrefixedLiteral(sqlSpan, buffer, ref state) ||
@@ -2901,13 +2901,14 @@ internal static partial class SqlProcessor
         var length = sql.Length;
         var i = start;
         var literalEnd = -1;
+        var isSqlite = state.Dialect == SqlDialect.Sqlite;
 
         while (i < length)
         {
 #if NET
-            var offset = sql.Slice(i).IndexOfAny(InClauseScanSearchValues);
+            var offset = sql.Slice(i).IndexOfAny(isSqlite ? SqliteInClauseScanSearchValues : InClauseScanSearchValues);
 #else
-            var offset = IndexOfInClauseScanChar(sql.Slice(i));
+            var offset = IndexOfInClauseScanChar(sql.Slice(i), isSqlite);
 #endif
 
             if (offset < 0)
@@ -2955,6 +2956,32 @@ internal static partial class SqlProcessor
                     i = end < 0 ? i + 1 : end + 1;
                     break;
 
+                case DollarChar or AtChar or ':' or HashChar when isSqlite:
+                    // The full parser knows whether a BOM was part of an identifier or skipped
+                    // as whitespace. Leave that boundary to it instead of guessing here.
+                    if (sql[i] == DollarChar && i > 0 && sql[i - 1] == ByteOrderMarkChar)
+                    {
+                        closeParenIndex = -1;
+                        return false;
+                    }
+
+                    if (TryFindSqliteNamedParameterEnd(sql, i, followsWhitespace: false, out end))
+                    {
+                        if (end < 0)
+                        {
+                            closeParenIndex = -1;
+                            return false;
+                        }
+
+                        i = end;
+                    }
+                    else
+                    {
+                        i++;
+                    }
+
+                    break;
+
                 case DollarChar:
                     if (TryFindDollarQuotedLiteralEnd(sql, i, state.Dialect, out end, ignoreLookBehind: i == literalEnd || EndsWithNumericLiteral(sql, i)))
                     {
@@ -2970,7 +2997,7 @@ internal static partial class SqlProcessor
 
                     break;
 
-                // DashChar, ForwardSlashChar or HashChar
+                // DashChar, ForwardSlashChar or a non-SQLite HashChar
                 default:
                     end = FindCommentEnd(sql, i, state.Dialect);
                     i = end < 0 ? i + 1 : end;
@@ -3047,12 +3074,13 @@ internal static partial class SqlProcessor
     /// a value which does not occur it takes time in proportion to the length of the span rather than to the distance to the
     /// first match, and calling it for each of a number of literals in a long statement takes time which grows with its square.
     /// </remarks>
-    private static int IndexOfInClauseScanChar(ReadOnlySpan<char> span)
+    private static int IndexOfInClauseScanChar(ReadOnlySpan<char> span, bool isSqlite)
     {
         for (var i = 0; i < span.Length; i++)
         {
             if (span[i] is CloseParenChar or SingleQuoteChar or DoubleQuoteChar or BacktickChar or OpenSquareBracketChar
-                or DollarChar or DashChar or ForwardSlashChar or HashChar)
+                or DollarChar or DashChar or ForwardSlashChar or HashChar ||
+                (isSqlite && span[i] is AtChar or ':'))
             {
                 return i;
             }

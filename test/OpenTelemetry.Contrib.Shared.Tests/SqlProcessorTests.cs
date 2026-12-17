@@ -41,6 +41,38 @@ public class SqlProcessorTests(ITestOutputHelper output)
         Assert.Equal("SELECT table", sqlStatementInfo.DbQuerySummary);
     }
 
+    [Theory]
+    [InlineData("SELECT $p('), 'opaquevalue'", "SELECT $p('), ?")]
+    [InlineData("SELECT :app::p('), 'opaquevalue'", "SELECT :app::p('), ?")]
+    [InlineData("SELECT @p('), 'opaquevalue'", "SELECT @p('), ?")]
+    [InlineData("SELECT #p('), 'opaquevalue'", "SELECT #p('), ?")]
+    [InlineData("SELECT \uFEFF$p('), 'opaquevalue'", "SELECT \uFEFF$p('), ?")]
+    [InlineData("SELECT t\uFEFF$p, 'opaquevalue' FROM items", "SELECT t\uFEFF$p, ? FROM items")]
+    [InlineData("SELECT 1 IN ('lead', $p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', :p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', @p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', #p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    public void GetSanitizedSql_SqliteNamedParameters_KeepLiteralBoundaries(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("SELECT ", "")]
+    [InlineData("SELECT 1 IN ('lead', ", ")")]
+    public void GetSanitizedSql_SqliteMalformedNamespaceOnlyParameter_SuppressesQueryDetails(string prefix, string suffix)
+    {
+        var result = GetSanitizedSql(prefix + new string(':', 16_384) + suffix, SqlDialect.Sqlite);
+
+        Assert.True(result.SuppressQueryText);
+        Assert.Empty(result.SanitizedSql);
+        Assert.Empty(result.DbQuerySummary);
+    }
+
     [Fact]
     public void GetSanitizedSql_SqliteAttachRepeatedUnterminatedParameters_SuppressesQueryDetails()
     {
