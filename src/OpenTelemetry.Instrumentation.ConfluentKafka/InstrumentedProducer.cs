@@ -446,7 +446,12 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
 
         if (message.Headers is null && headers.Count == 0)
         {
-            return message;
+            return new Message<TKey, TValue>
+            {
+                Key = message.Key,
+                Value = message.Value,
+                Timestamp = message.Timestamp,
+            };
         }
 
         // The application keeps seeing the injected headers on its message. Another send
