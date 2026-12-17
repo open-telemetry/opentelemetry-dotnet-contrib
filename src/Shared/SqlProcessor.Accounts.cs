@@ -553,6 +553,7 @@ internal static partial class SqlProcessor
                 state.Statement |= StatementContext.SqliteAttachStatement;
                 state.SqliteAttachAsSeen = false;
                 state.SqliteAttachParenthesisDepth = 0;
+                state.SqliteAttachFilenameStart = FindSqliteAttachFilenameStart(sql, end);
             }
         }
 

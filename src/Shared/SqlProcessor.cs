@@ -785,6 +785,12 @@ internal static partial class SqlProcessor
         var start = state.ParsePosition;
         var currentChar = sql[start];
 
+        if (start == state.SqliteAttachFilenameStart && state.InSqliteAttachFilename &&
+            SanitizeSqliteBareAttachFilename(sql, buffer, ref state))
+        {
+            return;
+        }
+
         // U&"..." is one Unicode-escaped PostgreSQL identifier. Keep its prefix without
         // consuming it as the account name so the quoted part is redacted on the next iteration.
         if (state.NextIsAccountName &&
@@ -1336,6 +1342,83 @@ internal static partial class SqlProcessor
         position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
         return position < sql.Length && sql[position] is EqualsChar or OpenParenChar;
     }
+
+    private static int FindSqliteAttachFilenameStart(ReadOnlySpan<char> sql, int position)
+    {
+        const string Database = "database";
+        position = SkipWhitespaceAndComments(sql, position, SqlDialect.Sqlite);
+        if (IsSqliteKeywordAt(sql, position, Database))
+        {
+            position = SkipWhitespaceAndComments(sql, position + Database.Length, SqlDialect.Sqlite);
+        }
+
+        while (position < sql.Length && sql[position] == OpenParenChar)
+        {
+            position = SkipWhitespaceAndComments(sql, position + 1, SqlDialect.Sqlite);
+        }
+
+        return position;
+    }
+
+    private static bool SanitizeSqliteBareAttachFilename(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
+    {
+        var start = state.ParsePosition;
+        var firstChar = sql[start];
+        if (!IsSqliteIdentifierCharacter(firstChar) || char.IsAsciiDigit(firstChar) || firstChar == DollarChar)
+        {
+            return false;
+        }
+
+        var end = start + 1;
+        while (end < sql.Length && IsSqliteIdentifierCharacter(sql[end]))
+        {
+            end++;
+        }
+
+        // SQLite treats a bare identifier as a string only if it is the entire filename expression.
+        // Allow redundant parentheses, but leave function calls and subqueries to the normal parser.
+        var next = SkipWhitespaceAndComments(sql, end, SqlDialect.Sqlite);
+        for (var depth = state.SqliteAttachParenthesisDepth; depth > 0; depth--)
+        {
+            if (next == sql.Length || sql[next] != CloseParenChar)
+            {
+                return false;
+            }
+
+            next = SkipWhitespaceAndComments(sql, next + 1, SqlDialect.Sqlite);
+        }
+
+        if (!IsSqliteKeywordAt(sql, next, "as"))
+        {
+            return false;
+        }
+
+        // SQLite parses these tokens as expressions even on their own.
+        var filename = sql.Slice(start, end - start);
+        if (filename.Equals("null".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+            filename.Equals("current_date".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+            filename.Equals("current_time".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
+            filename.Equals("current_timestamp".AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
+        state.ParsePosition = end;
+        state.LastLiteralEnd = end;
+        state.PreviousTokenStartPosition = start;
+        state.PreviousTokenEndPosition = end;
+        state.Pending = PendingToken.None;
+        PushWord(SqlWord.Other, ref state);
+        return true;
+    }
+
+    private static bool IsSqliteKeywordAt(ReadOnlySpan<char> sql, int position, string keyword) =>
+        sql.Slice(position).StartsWith(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase) &&
+        (position + keyword.Length == sql.Length || !IsSqliteIdentifierCharacter(sql[position + keyword.Length]));
+
+    private static bool IsSqliteIdentifierCharacter(char value) =>
+        char.IsAsciiLetterOrDigit(value) || value >= '\u0080' || value is UnderscoreChar or DollarChar;
 
     private static int SkipWhitespaceAndComments(ReadOnlySpan<char> sql, int position, SqlDialect dialect)
     {
@@ -3032,6 +3115,9 @@ internal static partial class SqlProcessor
 
         // Parentheses can contain an expression or subquery in SQLite ATTACH's schema alias.
         public int SqliteAttachParenthesisDepth;
+
+        // The first token of the SQLite ATTACH filename expression after DATABASE and any opening parentheses.
+        public int SqliteAttachFilenameStart;
 
         // The position after the most recent literal which was sanitized in the main loop, or zero if there was none.
         public int LastLiteralEnd; // 4 bytes

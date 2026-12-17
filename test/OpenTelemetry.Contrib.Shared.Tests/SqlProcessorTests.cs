@@ -380,6 +380,40 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("ATTACH DATABASE opaquevalue AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("EXPLAIN ATTACH opaquevalue AS reports", "EXPLAIN ATTACH ? AS reports")]
+    [InlineData("ATTACH DATABASE database AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DaTAbAsE$filename AS reports", "ATTACH ? AS reports")]
+    [InlineData("ATTACH DATABASE key AS key KEY opaquevalue", "ATTACH DATABASE ? AS key KEY ?")]
+    [InlineData("ATTACH ((/* before */opaquevalue)/* after */) AS reports", "ATTACH ((?)) AS reports")]
+    [InlineData("ATTACH DATABASE t\uFEFF$key AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DATABASE \U0001F4BFfile AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData(
+        "SELECT t\uFEFF$key FROM items; EXPLAIN QUERY PLAN ATTACH dAtAbAsE database$filename AS reports; SELECT opaquevalue FROM items",
+        "SELECT t\uFEFF$key FROM items; EXPLAIN QUERY PLAN ATTACH dAtAbAsE ? AS reports; SELECT opaquevalue FROM items")]
+    public void GetSanitizedSql_SqliteAttachBareFilename_RedactsFilenameAndPreservesAlias(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE lower(':memory:') AS reports", "ATTACH DATABASE lower(?) AS reports")]
+    [InlineData("ATTACH DATABASE CURRENT_TIME AS reports", "ATTACH DATABASE CURRENT_TIME AS reports")]
+    [InlineData(
+        "ATTACH (SELECT filename FROM (SELECT ':memory:' AS filename)) AS reports",
+        "ATTACH (SELECT filename FROM (SELECT ? AS filename)) AS reports")]
+    public void GetSanitizedSql_SqliteAttachFilenameExpression_PreservesExpression(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
     [InlineData("[files] AS files_alias", "SELECT")]
     [InlineData("`files` f", "SELECT")]
     public void GetSanitizedSql_SqliteAttachNestedSelect_RedactedNameDoesNotCaptureAlias(string target, string expectedSummary)
@@ -417,7 +451,6 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData("ATTACH DATABASE (SELECT @key) AS reports", "ATTACH DATABASE (SELECT ?) AS reports")]
     [InlineData("ATTACH DATABASE \uFEFF$file::key(bind) AS reports", "ATTACH DATABASE \uFEFF? AS reports")]
     [InlineData("ATTACH DATABASE ':memory:' AS reports KEY \uFEFF$key::value(bind)", "ATTACH DATABASE ? AS reports KEY \uFEFF?")]
-    [InlineData("ATTACH DATABASE t\uFEFF$key AS reports", "ATTACH DATABASE t\uFEFF$key AS reports")]
     public void GetSanitizedSql_SqliteAttachWithNamedParameters_PreservesQuery(string sql, string expected)
     {
         var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
