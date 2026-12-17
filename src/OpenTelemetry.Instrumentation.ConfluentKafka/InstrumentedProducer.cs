@@ -407,14 +407,17 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
 
     private Message<TKey, TValue> InjectActivity(Activity activity, Message<TKey, TValue> message)
     {
-        // The application's Headers may be shared with other messages or threads, so
-        // the trace context is injected into a copy that only this send uses. A
+        // The application's Headers instance may be shared with other messages or
+        // threads, so it is never modified and this send gets a new collection. A
         // propagator's Fields lists only the keys it may write, and can throw, so the
-        // copy is built from the headers it wrote.
+        // headers it wrote are collected first and replace existing headers with the
+        // same keys.
         var headers = new Headers();
         this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
 
-        if (message.Headers is { } existing)
+        // Another send of the same message can assign message.Headers at any time.
+        var existing = message.Headers;
+        if (existing != null)
         {
             var injected = headers;
             headers = new Headers();
@@ -444,7 +447,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
             }
         }
 
-        if (message.Headers is null && headers.Count == 0)
+        if (existing == null && headers.Count == 0)
         {
             return new Message<TKey, TValue>
             {
@@ -457,7 +460,15 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         // The application keeps seeing the injected headers on its message. Another send
         // of the same message can replace them before the inner producer reads them, so
         // the inner producer is given a copy of the message that only this send uses.
-        message.Headers = headers;
+        // Keep the caller's headers separate from serializer mutations in this send.
+        var callerHeaders = new Headers();
+        for (var i = 0; i < headers.Count; i++)
+        {
+            // Every header above was added as a Header.
+            callerHeaders.Add((Header)headers[i]);
+        }
+
+        message.Headers = callerHeaders;
         return new Message<TKey, TValue>
         {
             Key = message.Key,
