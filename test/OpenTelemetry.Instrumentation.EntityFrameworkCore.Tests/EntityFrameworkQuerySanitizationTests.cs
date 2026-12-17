@@ -409,6 +409,26 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         Assert.DoesNotContain("secret-name", activity.GetTagValue(SemanticConventions.AttributeDbQuerySummary)?.ToString() ?? string.Empty, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void SqliteProvider_UnquotedFunctionWithSymbolAndBom_RedactsArgument()
+    {
+        const string Function = "\U0001F4BF\uFEFF$p";
+        const string CommandText = "SELECT " + Function + "('a)opaquevalue')";
+        var exported = new List<Activity>();
+        this.connection.CreateFunction<string, string>(Function, static argument => argument);
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            context.Database.ExecuteSqlRaw(CommandText);
+        }
+
+        Assert.Equal($"SELECT {Function}(?)", this.GetQueryText(Assert.Single(exported)));
+    }
+
     private static AccountsContext CreateSqliteContext(SqliteConnection connection, bool renameProvider = false)
     {
         var builder = new DbContextOptionsBuilder<AccountsContext>().UseSqlite(connection);

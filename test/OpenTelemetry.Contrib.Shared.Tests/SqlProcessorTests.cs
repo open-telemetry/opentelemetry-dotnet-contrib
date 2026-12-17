@@ -63,6 +63,19 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData("\U0001F4BF\uFEFF$p")]
+    [InlineData("\u00B7\uFEFF$p")]
+    [InlineData("from\U0001F4BF\uFEFF$p")]
+    public void GetSanitizedSql_SqliteUnquotedIdentifierWithSymbol_PreservesLiteralBoundaries(string function)
+    {
+        var result = GetSanitizedSql($"SELECT {function}('a)opaquevalue')", SqlDialect.Sqlite);
+
+        Assert.Equal($"SELECT {function}(?)", result.SanitizedSql);
+        Assert.Equal("SELECT", result.DbQuerySummary);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
     [InlineData(
         "SELECT 1 IN('lead', \uFEFF$p('), 'opaquevalue'), 2 IN('b','c'); SELECT 3 IN('d','e')",
         "SELECT ? IN(?, \uFEFF$p('), ?), ? IN(?); SELECT ? IN(?)")]

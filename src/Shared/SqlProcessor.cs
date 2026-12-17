@@ -493,7 +493,7 @@ internal static partial class SqlProcessor
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsWordContinuation(char c, SqlDialect dialect) =>
         char.IsLetterOrDigit(c) || c is UnderscoreChar or DollarChar ||
-        (c == ByteOrderMarkChar && dialect == SqlDialect.Sqlite);
+        (c >= '\u0080' && dialect == SqlDialect.Sqlite);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsValidTokenCharacter(ReadOnlySpan<char> sql, int index, int tokenStart, in ParseState state)
@@ -507,10 +507,10 @@ internal static partial class SqlProcessor
             return indexInToken != 0 && sql[index - 1] != DotChar;
         }
 
-        // PostgreSQL permits any non-ASCII character in an identifier. Splitting one before a digit would turn
-        // that digit into a literal and incorrectly allow a following dollar sign to start a dollar-quoted string.
+        // SQLite and PostgreSQL permit non-ASCII symbols in unquoted identifiers.
+        // Splitting the identifier can turn a following dollar sign into the start of a bind or string.
         if (currentChar >= '\u0080' &&
-            (state.NextIsAccountName || !Has(state.Dialect, SqlDialect.NoDollarQuotedStrings)))
+            (state.Dialect == SqlDialect.Sqlite || state.NextIsAccountName || !Has(state.Dialect, SqlDialect.NoDollarQuotedStrings)))
         {
             return true;
         }
