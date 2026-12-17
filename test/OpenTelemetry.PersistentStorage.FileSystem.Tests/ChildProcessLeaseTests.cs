@@ -65,7 +65,7 @@ public class ChildProcessLeaseTests
         Assert.Single(Directory.GetFiles(directory.Path, "*.lock"));
 
         // The process does not get the chance to release anything
-        child.Kill();
+        child.Process.Kill();
         WaitForExit(child);
 
         AssertLeaseIsReleased(provider, blobPath);
@@ -162,7 +162,7 @@ public class ChildProcessLeaseTests
         Assert.Equal([1, 2, 3], content);
     }
 
-    private static Process StartChild(string directory, string childMethod = LeaseChildMethod, string directoryVariable = ChildDirectoryVariable, params (string Name, string Value)[] variables)
+    private static ChildProcess StartChild(string directory, string childMethod = LeaseChildMethod, string directoryVariable = ChildDirectoryVariable, params (string Name, string Value)[] variables)
     {
 #if NET
         var processPath = Environment.ProcessPath!;
@@ -196,20 +196,31 @@ public class ChildProcessLeaseTests
         }
 
         var process = new Process { StartInfo = startInfo };
+        var child = new ChildProcess(process);
 
-        // The output is discarded, but must be read so that the process cannot be blocked writing it
-        process.OutputDataReceived += (_, _) => { };
-        process.ErrorDataReceived += (_, _) => { };
+        try
+        {
+            // The output is discarded, but must be read so that the process cannot be blocked writing it
+            process.OutputDataReceived += (_, _) => { };
+            process.ErrorDataReceived += (_, _) => { };
 
-        Assert.True(process.Start());
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+            Assert.True(process.Start());
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
 
-        return process;
+            return child;
+        }
+        catch
+        {
+            // The process does not outlive the test if it could not be set up
+            child.Dispose();
+            throw;
+        }
     }
 
-    private static void WaitFor(Func<bool> condition, Process child)
+    private static void WaitFor(Func<bool> condition, ChildProcess childProcess)
     {
+        var child = childProcess.Process;
         var deadline = DateTime.UtcNow + Timeout;
 
         while (!condition())
@@ -224,9 +235,38 @@ public class ChildProcessLeaseTests
         }
     }
 
-    private static void WaitForExit(Process child)
+    private static void WaitForExit(ChildProcess childProcess)
     {
+        var child = childProcess.Process;
         Assert.True(child.WaitForExit((int)Timeout.TotalMilliseconds), "The child process did not exit in time.");
         child.WaitForExit();
+    }
+
+    /// <summary>
+    /// A child process that is ended when it is disposed, so that it does not keep holding files if a test fails.
+    /// </summary>
+    private sealed class ChildProcess(Process process) : IDisposable
+    {
+        public Process Process { get; } = process;
+
+        public void Dispose()
+        {
+            try
+            {
+                if (!this.Process.HasExited)
+                {
+                    this.Process.Kill();
+                    this.Process.WaitForExit((int)Timeout.TotalMilliseconds);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // The process was never started, or has already exited
+            }
+            finally
+            {
+                this.Process.Dispose();
+            }
+        }
     }
 }

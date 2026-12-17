@@ -28,6 +28,7 @@ internal static class PersistentStorageHelper
     private const int GuidLength = 32;
     private const int TokenLength = GuidLength;
     private const int MachineKeyLength = 16;
+    private const int MaxLeasesReleasedPerScan = 256;
 
 #if NET
     private const int MaximumSymbolicLinks = 40;
@@ -502,12 +503,15 @@ internal static class PersistentStorageHelper
     /// the processes.
     /// </summary>
     /// <param name="directoryPath">The path of the storage directory.</param>
-    internal static void ReleaseAbandonedLeases(string directoryPath)
+    /// <returns>
+    /// <see langword="true"/> if more leases remain that could be released, which a further call releases; otherwise <see langword="false"/>.
+    /// </returns>
+    internal static bool ReleaseAbandonedLeases(string directoryPath)
     {
         // A process cannot be told to have exited if locks do not show that it is running
         if (!AreLocksEnforced(GetFullDirectory(directoryPath)))
         {
-            return;
+            return false;
         }
 
         var leases = new List<string>();
@@ -542,12 +546,20 @@ internal static class PersistentStorageHelper
 
         // A process that owns many leases is only looked at once, rather than for each of them
         var running = new HashSet<string>(StringComparer.Ordinal);
+        var released = 0;
+        var more = false;
+
+        // The newest are released first, as blobs are replayed from the newest, so those are the first to be available
+        leases.Sort((x, y) => string.CompareOrdinal(Path.GetFileName(y), Path.GetFileName(x)));
 
         foreach (var lease in leases)
         {
-            if (owners.TryGetValue(Path.GetFileName(lease), out var tokens))
+            if (owners.TryGetValue(Path.GetFileName(lease), out var tokens) && TryReleaseAbandonedLease(lease, tokens, running) && ++released >= MaxLeasesReleasedPerScan)
             {
-                TryReleaseAbandonedLease(lease, tokens, running);
+                // Each lease that is released is checked against the files that are in the directory when it is, so the time
+                // taken before any are available is bounded for a large backlog, the rest of which is released by further calls
+                more = true;
+                break;
             }
         }
 
@@ -567,6 +579,8 @@ internal static class PersistentStorageHelper
         {
             RemoveExitedProcessFile(process);
         }
+
+        return more;
     }
 
     internal static bool TryReleaseAbandonedLease(string leasePath, IReadOnlyCollection<string> tokens, HashSet<string>? running = null)
@@ -1360,31 +1374,43 @@ internal static class PersistentStorageHelper
             ProcessFiles.Remove(directory);
         }
 
-        var token = CreateToken();
-        var path = Path.Combine(directory, token + ProcessExtension);
-        FileStream? stream = null;
-
-        try
+        // The file could be removed as that of a process that has exited between it being created and locked, if the process
+        // was suspended for long enough, which is not possible once it is locked, so it is checked for once it has been
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            // The file is created, and not opened, so that an existing file or link is never used
-            stream = OpenFile(path, FileMode.CreateNew, FileAccess.ReadWrite);
+            var token = CreateToken();
+            var path = Path.Combine(directory, token + ProcessExtension);
+            FileStream? stream = null;
 
-            var created = new ProcessFile(token, path, stream);
+            try
+            {
+                // The file is created, and not opened, so that an existing file or link is never used
+                stream = OpenFile(path, FileMode.CreateNew, FileAccess.ReadWrite);
 
-            ProcessFiles.Add(directory, created);
-            stream = null;
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
 
-            return created;
+                var created = new ProcessFile(token, path, stream);
+
+                ProcessFiles.Add(directory, created);
+                stream = null;
+
+                return created;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not create the process file {path}", ex);
+                return null;
+            }
+            finally
+            {
+                stream?.Dispose();
+            }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            PersistentStorageEventSource.Log.PersistentStorageException(nameof(PersistentStorageHelper), $"Could not create the process file {path}", ex);
-            return null;
-        }
-        finally
-        {
-            stream?.Dispose();
-        }
+
+        return null;
     }
 
     /// <summary>
@@ -1835,6 +1861,14 @@ internal static class PersistentStorageHelper
             // The file can only be opened if the process that created it has exited
             processFile = OpenFile(processPath, FileMode.Open, FileAccess.ReadWrite);
             exited = true;
+
+            if (Path.DirectorySeparatorChar != '\\')
+            {
+                // The file is removed while it is locked, so that a process that is only just starting cannot lock it
+                // between the lock being released and the file being removed, which would leave it with a file that is not there.
+                // An open file cannot be removed on Windows, where such a process cannot lock the file before it is created.
+                TryDeleteFile(processPath);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1845,7 +1879,7 @@ internal static class PersistentStorageHelper
             processFile?.Dispose();
         }
 
-        if (exited)
+        if (exited && File.Exists(processPath))
         {
             // The leases of the process are also released if the file does not exist, so nothing depends on it
             TryDeleteFile(processPath);

@@ -2442,6 +2442,86 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void GetBlobs_ManyLeasesOfProcessThatExited_ReturnsAllOfThemAndReleasesThemInBatches()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        // The process of the leases has exited, which is shown by its file not being locked
+        var token = PersistentStorageHelper.CreateToken();
+        var processPath = Path.Combine(temp.Path, token + ".process");
+        File.WriteAllBytes(processPath, []);
+        File.SetLastWriteTimeUtc(processPath, DateTime.UtcNow.AddMinutes(-10));
+
+        const int Count = 300;
+
+        for (var i = 0; i < Count; i++)
+        {
+            var leasePath = CreateLeasePath(temp.Path);
+            File.WriteAllBytes(leasePath, [1]);
+            File.WriteAllBytes(leasePath + "." + token + ".owner", []);
+        }
+
+        // The work done before the first blobs are returned is bounded, so not all of them are released by then
+        using var blobs = provider.GetBlobs().GetEnumerator();
+
+        Assert.True(blobs.MoveNext());
+        Assert.InRange(Directory.GetFiles(temp.Path, "*.lock").Length, 1, Count - 1);
+
+        // Reading all of them carries on until the rest have been released, so none are left out of the result
+        var paths = new List<string> { ((FileBlob)blobs.Current).FullPath };
+
+        while (blobs.MoveNext())
+        {
+            paths.Add(((FileBlob)blobs.Current).FullPath);
+        }
+
+        Assert.Equal(Count, paths.Count);
+        Assert.Equal(Count, paths.Distinct().Count());
+
+        // The newest of them are the first to be released, and so the first to be returned
+        var newest = paths.OrderByDescending(path => Path.GetFileName(path), StringComparer.Ordinal).Take(256);
+        Assert.Equal(newest.OrderBy(path => path, StringComparer.Ordinal), paths.Take(256).OrderBy(path => path, StringComparer.Ordinal));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.lock"));
+    }
+
+    [Fact]
+    public void GetBlobs_DirectoryIsRemovedBetweenBatches_EndsWithoutThrowing()
+    {
+        using var temp = new StorageDirectory();
+        var storage = Path.Combine(temp.Path, "storage");
+        using var provider = new FileBlobProvider(storage);
+
+        var token = PersistentStorageHelper.CreateToken();
+        var processPath = Path.Combine(storage, token + ".process");
+        File.WriteAllBytes(processPath, []);
+        File.SetLastWriteTimeUtc(processPath, DateTime.UtcNow.AddMinutes(-10));
+
+        for (var i = 0; i < 300; i++)
+        {
+            var leasePath = CreateLeasePath(storage);
+            File.WriteAllBytes(leasePath, [1]);
+            File.WriteAllBytes(leasePath + "." + token + ".owner", []);
+        }
+
+        using var blobs = provider.GetBlobs().GetEnumerator();
+
+        Assert.True(blobs.MoveNext());
+
+        // The directory is removed before the rest of the leases are released, which is not an error for the blobs read
+        Directory.Delete(storage, recursive: true);
+
+        var count = 1;
+
+        while (blobs.MoveNext())
+        {
+            count++;
+        }
+
+        Assert.InRange(count, 1, 300);
+    }
+
+    [Fact]
     public void GetMachineKey_NamesWhoseHashesOf32BitsCollide_AreDifferent()
     {
         // These two names have the same 32-bit FNV-1a hash
