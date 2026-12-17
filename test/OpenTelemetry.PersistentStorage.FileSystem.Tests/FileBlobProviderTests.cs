@@ -2510,6 +2510,39 @@ public class FileBlobProviderTests
         Assert.Empty(Directory.GetFiles(temp.Path, "*.lock"));
     }
 
+    [Theory]
+    [InlineData(120, false, false)]
+    [InlineData(10, false, true)]
+    [InlineData(120, true, true)]
+    public void GetBlobs_ProcessFileOfAnotherMachine_IsOnlyRemovedOnceNothingRefersToItForLong(
+        int ageInMinutes,
+        bool referenced,
+        bool expectedToExist)
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        // The process cannot be told to be running, as the directory is shared with another machine
+        var thisMachine = PersistentStorageHelper.CreateToken().Substring(0, 16);
+        var foreignMachine = thisMachine == "0000000000000000" ? "1111111111111111" : "0000000000000000";
+        var foreign = foreignMachine + Guid.NewGuid().ToString("N").Remove(0, 16);
+        var processPath = Path.Combine(temp.Path, foreign + ".process");
+
+        File.WriteAllBytes(processPath, []);
+        File.SetLastWriteTimeUtc(processPath, DateTime.UtcNow.AddMinutes(-ageInMinutes));
+
+        if (referenced)
+        {
+            var leasePath = CreateLeasePath(temp.Path);
+            File.WriteAllBytes(leasePath, [1]);
+            File.WriteAllBytes(leasePath + "." + foreign + ".owner", []);
+        }
+
+        Assert.False(provider.TryGetBlob(out _));
+
+        Assert.Equal(expectedToExist, File.Exists(processPath));
+    }
+
     [Fact]
     public void GetBlobs_ManyLeasesNewerThanBlob_ReturnsNewestFirst()
     {

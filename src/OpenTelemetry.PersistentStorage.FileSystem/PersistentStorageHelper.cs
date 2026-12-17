@@ -52,6 +52,7 @@ internal static class PersistentStorageHelper
     private static readonly string MachineKey = GetMachineKey();
     private static readonly Dictionary<string, bool> LockSupport = new(StringComparer.Ordinal);
     private static readonly TimeSpan ProcessFileGracePeriod = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan ForeignProcessFilePeriod = TimeSpan.FromHours(1);
     private static readonly object ProcessFilesSync = new();
     private static readonly TimeSpan MaximumPastTimestampOffset = TimeSpan.FromDays(100 * 365);
     private static readonly TimeSpan MaximumFutureTimestampOffset = TimeSpan.FromDays(365);
@@ -607,9 +608,13 @@ internal static class PersistentStorageHelper
             }
         }
 
+        // The files of processes of other machines cannot be told to be in use, so they are only removed once
+        // nothing refers to them, and they have been there for much longer than it takes to take a lease
+        var referenced = new HashSet<string>(owners.Values.SelectMany(tokens => tokens), StringComparer.Ordinal);
+
         foreach (var process in processes)
         {
-            RemoveExitedProcessFile(process);
+            RemoveExitedProcessFile(process, referenced);
         }
 
         return more;
@@ -1485,6 +1490,13 @@ internal static class PersistentStorageHelper
                 stream = OpenFile(path, FileMode.CreateNew, FileAccess.ReadWrite);
                 enforced = IsLocked(path);
 
+                if (!enforced && !File.Exists(path))
+                {
+                    // The file was removed, such as by the storage being maintained, which does not show that files
+                    // cannot be locked, so nothing is concluded, and it is tried again
+                    return false;
+                }
+
                 if (enforced)
                 {
                     // The file could have failed to be opened for another reason, such as there being no more files
@@ -1669,7 +1681,18 @@ internal static class PersistentStorageHelper
     private static bool IsProcessFile(FileInfo file)
     {
         // The files are created empty, so anything else is not one, nor is a link to something else
-        return (file.Attributes & FileAttributes.ReparsePoint) == 0 && file.Length == 0;
+        return !IsLink(file) && file.Length == 0;
+    }
+
+    private static bool IsLink(FileInfo file)
+    {
+#if NET
+        // FileAttributes.ReparsePoint is not used, as it is also set for files that are not links,
+        // such as OneDrive files
+        return file.LinkTarget != null;
+#else
+        return (file.Attributes & FileAttributes.ReparsePoint) != 0;
+#endif
     }
 
     private static HashSet<string> GetOwnerTokens(string leasePath)
@@ -1821,7 +1844,7 @@ internal static class PersistentStorageHelper
                     // looked at, so the file is opened before it is looked at, which tells the two apart
                     processFile = OpenFile(path, FileMode.Open, FileAccess.ReadWrite);
 
-                    if (processFile.Length != 0 || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    if (processFile.Length != 0 || IsLink(new FileInfo(path)))
                     {
                         // The file is not one that was created by a process
                         running?.Add(token);
@@ -1905,14 +1928,28 @@ internal static class PersistentStorageHelper
         return gone;
     }
 
-    private static void RemoveExitedProcessFile(string processPath)
+    private static void RemoveExitedProcessFile(string processPath, HashSet<string>? referenced = null)
     {
-        if (!TryParseProcessFileName(Path.GetFileName(processPath), out var token) || !IsThisMachine(token))
+        if (!TryParseProcessFileName(Path.GetFileName(processPath), out var token))
         {
             return;
         }
 
         var info = new FileInfo(processPath);
+
+        if (!IsThisMachine(token))
+        {
+            if (referenced != null &&
+                !referenced.Contains(token) &&
+                info.Exists &&
+                IsProcessFile(info) &&
+                info.LastWriteTimeUtc < DateTime.UtcNow - ForeignProcessFilePeriod)
+            {
+                TryDeleteFile(processPath);
+            }
+
+            return;
+        }
 
         // A file that was only just created may not be locked yet, so is left until it is certain that it is not in use
         if (!info.Exists || !IsProcessFile(info) || info.LastWriteTimeUtc > DateTime.UtcNow - ProcessFileGracePeriod)
