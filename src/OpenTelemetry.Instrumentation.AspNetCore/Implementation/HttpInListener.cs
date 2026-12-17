@@ -205,6 +205,17 @@ internal class HttpInListener : ListenerHandler
                 // Starting the new activity make it the Activity.Current one.
                 newOne.Start();
 
+                // The SDK samples a legacy activity in Start(), where it keeps the tags of a
+                // dropped activity and lets sampler attributes replace request values.
+                if (!Net7OrGreater)
+                {
+                    for (var i = 0; i < tags.Count; i++)
+                    {
+                        var tag = tags[i];
+                        newOne.SetTag(tag.Key, newOne.IsAllDataRequested ? tag.Value : null);
+                    }
+                }
+
                 // Set IsAllDataRequested to false for the activity created by the framework to only export the sibling activity and not the framework activity
                 activity.IsAllDataRequested = false;
                 activity = newOne;
