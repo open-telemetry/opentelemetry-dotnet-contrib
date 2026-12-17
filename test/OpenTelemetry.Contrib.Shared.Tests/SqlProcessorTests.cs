@@ -62,6 +62,42 @@ public class SqlProcessorTests(ITestOutputHelper output)
     }
 
     [Theory]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'opaquevalue'), 2 IN('b','c'); SELECT 3 IN('d','e')",
+        "SELECT ? IN(?, \uFEFF$p('), ?), ? IN(?); SELECT ? IN(?)")]
+    [InlineData(
+        "WITH src(a\uFEFF$b) AS (SELECT 2) SELECT 1 IN('opaquevalue', a\uFEFF$b), 2 IN('b','c') FROM src",
+        "WITH src(a\uFEFF$b) AS (SELECT ?) SELECT ? IN(?, a\uFEFF$b), ? IN(?) FROM src")]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'other'), 2 IN('start', (3 + 4), 'end'), 5 IN('e','f')",
+        "SELECT ? IN(?, \uFEFF$p('), ?), ? IN(?), ? IN(?)")]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'other'); SELECT 2 IN('start'; ATTACH DATABASE ('other.db') AS other KEY [opaquevalue]",
+        "SELECT ? IN(?, \uFEFF$p('), ?); SELECT ? IN(?; ATTACH DATABASE (?) AS other KEY [?]")]
+    [InlineData("SELECT 1 IN('lead', $p(;), 'opaquevalue')", "SELECT ? IN(?)")]
+    public void GetSanitizedSql_SqliteInClauseWithBomBeforeDollar_CompactsLaterLists(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteNestedInClausesWithBom_CompactsAfterFallback()
+    {
+        const int NestingDepth = 16_384;
+        var sql = "SELECT " + string.Concat(Enumerable.Repeat("1 IN('opaquevalue', ", NestingDepth))
+            + "\uFEFF$p" + new string(')', NestingDepth) + ", 2 IN('b','c')";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.DoesNotContain("opaquevalue", result.SanitizedSql, StringComparison.Ordinal);
+        Assert.EndsWith(", ? IN(?)", result.SanitizedSql, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
     [InlineData("SELECT ", "")]
     [InlineData("SELECT 1 IN ('lead', ", ")")]
     public void GetSanitizedSql_SqliteMalformedNamespaceOnlyParameter_SuppressesQueryDetails(string prefix, string suffix)

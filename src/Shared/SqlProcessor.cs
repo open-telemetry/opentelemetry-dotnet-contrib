@@ -93,7 +93,8 @@ internal static partial class SqlProcessor
     private static readonly SearchValues<char> WhitespaceSearchValues = SearchValues.Create(WhitespaceChars);
     private static readonly SearchValues<char> SqliteWhitespaceSearchValues = SearchValues.Create([.. WhitespaceChars, FormFeedChar, ByteOrderMarkChar]);
     private static readonly SearchValues<char> InClauseScanSearchValues = SearchValues.Create(InClauseScanChars);
-    private static readonly SearchValues<char> SqliteInClauseScanSearchValues = SearchValues.Create([.. InClauseScanChars, AtChar, ':']);
+    private static readonly SearchValues<char> SqliteInClauseScanSearchValues =
+        SearchValues.Create([.. InClauseScanChars, OpenParenChar, SemicolonChar, AtChar, ':']);
 #endif
 
 #if NET
@@ -2858,25 +2859,21 @@ internal static partial class SqlProcessor
             // (for example "IN ('a)b', 'secret')"), which would leave the parser positioned in the
             // middle of that literal. Every subsequent quote would then be mismatched and the
             // remaining values would be copied into the sanitized SQL verbatim instead of being replaced.
-            // A scan which found no closing parenthesis has looked at everything up to the end of the input, so
-            // any later list is within the same text and would not find one either. Without remembering that, a
-            // statement with many lists which are not terminated would scan to the end of the input for each of them.
-            if (state.InClauseEndNotFoundFrom != 0 && parsePosition + 1 >= state.InClauseEndNotFoundFrom)
+            // A failed scan can stop at an ambiguous token or at the end of the input. Avoid
+            // rescanning the same region from nested lists, then allow lookahead again past it.
+            if (parsePosition < state.InClauseLookaheadResumePosition)
             {
                 return false;
             }
 
-            if (TryFindEndOfInClause(sql, parsePosition, in state, out var closeParenIndex))
+            if (TryFindEndOfInClause(sql, parsePosition, in state, out var scanEnd))
             {
-                state.ParsePosition = closeParenIndex;
+                state.ParsePosition = scanEnd;
                 buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
                 return true;
             }
 
-            if (state.InClauseEndNotFoundFrom == 0)
-            {
-                state.InClauseEndNotFoundFrom = parsePosition + 1;
-            }
+            state.InClauseLookaheadResumePosition = scanEnd;
         }
 
         return false;
@@ -2888,11 +2885,12 @@ internal static partial class SqlProcessor
     /// </summary>
     /// <returns>
     /// <see langword="true"/> if a closing parenthesis was found, in which case
-    /// <paramref name="closeParenIndex"/> is its index in <paramref name="sql"/>.
-    /// <see langword="false"/> if the clause is not terminated, in which case the caller
-    /// falls back to sanitizing each value individually.
+    /// <paramref name="scanEnd"/> is its index in <paramref name="sql"/>.
+    /// <see langword="false"/> if lookahead could not find a reliable closing parenthesis.
+    /// The caller sanitizes each value individually and can retry lookahead from
+    /// <paramref name="scanEnd"/> onward.
     /// </returns>
-    private static bool TryFindEndOfInClause(ReadOnlySpan<char> sql, int start, in ParseState state, out int closeParenIndex)
+    private static bool TryFindEndOfInClause(ReadOnlySpan<char> sql, int start, in ParseState state, out int scanEnd)
     {
         // The list is scanned ahead of the parser, which continues from its start if it is not
         // terminated, so anything the scan records about later positions (such as there being no
@@ -2902,6 +2900,7 @@ internal static partial class SqlProcessor
         var i = start;
         var literalEnd = -1;
         var isSqlite = state.Dialect == SqlDialect.Sqlite;
+        var nestedParentheses = 0;
 
         while (i < length)
         {
@@ -2923,9 +2922,20 @@ internal static partial class SqlProcessor
             int end;
             switch (sql[i])
             {
+                case CloseParenChar when nestedParentheses > 0:
+                    nestedParentheses--;
+                    i++;
+                    break;
+
                 case CloseParenChar:
-                    closeParenIndex = i;
+                    scanEnd = i;
                     return true;
+
+                case OpenParenChar when isSqlite:
+                    // SQLite list elements can themselves contain parenthesized expressions.
+                    nestedParentheses++;
+                    i++;
+                    break;
 
                 case SingleQuoteChar:
                     end = FindStringLiteralEnd(sql, i, state.Dialect, out _);
@@ -2949,19 +2959,24 @@ internal static partial class SqlProcessor
                     // parser does), so no closing parenthesis can be relied on, which is what is searched for.
                     if (scanState.RedactRemainder)
                     {
-                        closeParenIndex = -1;
+                        scanEnd = length;
                         return false;
                     }
 
                     i = end < 0 ? i + 1 : end + 1;
                     break;
 
+                case SemicolonChar when isSqlite:
+                    // Leave the next statement to the main parser even if this list is unterminated.
+                    scanEnd = i + 1;
+                    return false;
+
                 case DollarChar or AtChar or ':' or HashChar when isSqlite:
                     // The full parser knows whether a BOM was part of an identifier or skipped
                     // as whitespace. Leave that boundary to it instead of guessing here.
                     if (sql[i] == DollarChar && i > 0 && sql[i - 1] == ByteOrderMarkChar)
                     {
-                        closeParenIndex = -1;
+                        scanEnd = i + 1;
                         return false;
                     }
 
@@ -2969,7 +2984,7 @@ internal static partial class SqlProcessor
                     {
                         if (end < 0)
                         {
-                            closeParenIndex = -1;
+                            scanEnd = length;
                             return false;
                         }
 
@@ -3005,7 +3020,7 @@ internal static partial class SqlProcessor
             }
         }
 
-        closeParenIndex = -1;
+        scanEnd = length;
         return false;
     }
 
@@ -3080,7 +3095,7 @@ internal static partial class SqlProcessor
         {
             if (span[i] is CloseParenChar or SingleQuoteChar or DoubleQuoteChar or BacktickChar or OpenSquareBracketChar
                 or DollarChar or DashChar or ForwardSlashChar or HashChar ||
-                (isSqlite && span[i] is AtChar or ':'))
+                (isSqlite && span[i] is OpenParenChar or SemicolonChar or AtChar or ':'))
             {
                 return i;
             }
@@ -3135,8 +3150,8 @@ internal static partial class SqlProcessor
         public int CloseSquareBracketSearchStart; // 4 bytes
         public int NextCloseSquareBracket; // 4 bytes
 
-        // One more than the position from which the end of an IN clause was searched for and not found, or zero if there was no such search.
-        public int InClauseEndNotFoundFrom; // 4 bytes
+        // The earliest position where IN clause lookahead can resume after a failed scan.
+        public int InClauseLookaheadResumePosition; // 4 bytes
 
         // The number of characters which have been read in total looking for the bracket which ends a list of values.
         public int BracketLookaheadLength; // 4 bytes
