@@ -7,17 +7,11 @@
 
 * Fixed duplicate `traceparent`, `tracestate` and `baggage` headers when a
   message is produced again, shares its `Headers`, or already carries them.
-  Injected headers replace existing ones with the same key, and a stale
-  `tracestate` is removed. Instead of modifying the original `Headers`, a
-  traced send assigns a new collection to `Message.Headers`. When reusing a
-  message, update its current headers or reassign the original collection
-  before sending to include later changes made through a retained reference.
-  A traced send passes a copy of the message to the wrapped producer, so
-  concurrent sends of one message each carry their own trace context and
-  headers added by serializers stay off the application's message. A
-  `DeliveryResult` or `ProduceException` that Confluent.Kafka builds from the
-  message it was given, such as when delivery reports are disabled or
-  serialization fails, holds that copy.
+  Injected headers replace existing ones with the same key, and a new
+  `traceparent` drops the existing `tracestate`. A traced send assigns a new
+  `Headers` to `Message.Headers`, so later edits through a reference to the
+  original collection are not sent. The wrapped producer receives a copy of
+  the message, which a `DeliveryResult` or `ProduceException` may hold.
   ([#6221](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6221))
 
 ## 0.6.0-alpha.2

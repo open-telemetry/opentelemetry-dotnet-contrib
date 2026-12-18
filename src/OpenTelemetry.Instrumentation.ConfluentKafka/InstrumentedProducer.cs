@@ -47,7 +47,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            message = this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -96,7 +96,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            message = this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -142,7 +142,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            message = this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         string? errorType = null;
@@ -185,7 +185,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            message = this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         string? errorType = null;
@@ -336,6 +336,22 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         }
     }
 
+    private static Headers CreateHeaders(int capacity)
+    {
+        // Headers has no capacity constructor, so its backing list is sized to avoid regrowing it while copying.
+        var headers = new Headers();
+        if (headers.BackingList is List<IHeader> list)
+        {
+            list.Capacity = capacity;
+        }
+
+        return headers;
+    }
+
+    // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
+    private static void AddHeader(Headers headers, IHeader header)
+        => headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
+
     private Activity? StartPublishActivity(DateTimeOffset start, string topic, Message<TKey, TValue> message, int? partition = null)
     {
         if (!this.options.Traces)
@@ -405,11 +421,16 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         return activity;
     }
 
-    private Message<TKey, TValue> InjectActivity(Activity activity, Message<TKey, TValue> message)
+    /// <summary>
+    /// Returns a copy of <paramref name="message"/> carrying the trace context of
+    /// <paramref name="activity"/> for the wrapped producer. When the copy has headers,
+    /// a copy of them is assigned to <paramref name="message"/>.
+    /// </summary>
+    private Message<TKey, TValue> CreateMessageWithTraceContext(Activity activity, Message<TKey, TValue> message)
     {
         // The application's Headers instance may be shared with other messages or
         // threads, so it is never modified and this send gets a new collection. A
-        // propagator's Fields lists only the keys it may write, and can throw, so the
+        // propagator's Fields lists only the keys it may write, and its getter can throw, so the
         // headers it wrote are collected first and replace existing headers with the
         // same keys.
         var headers = new Headers();
@@ -420,7 +441,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         if (existing != null)
         {
             var injected = headers;
-            headers = new Headers();
+            headers = CreateHeaders(existing.Count + injected.Count);
 
             // A tracestate belongs to the traceparent it was sent with, and the propagator
             // writes one only when the new context has one.
@@ -436,14 +457,12 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
                     continue;
                 }
 
-                // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
-                headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
+                AddHeader(headers, header);
             }
 
             for (var i = 0; i < injected.Count; i++)
             {
-                // Headers.Add(string, byte[]) stores a Header, so the cast always succeeds.
-                headers.Add((Header)injected[i]);
+                AddHeader(headers, injected[i]);
             }
         }
 
@@ -457,15 +476,12 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
             };
         }
 
-        // The application keeps seeing the injected headers on its message. Another send
-        // of the same message can replace them before the inner producer reads them, so
-        // the inner producer is given a copy of the message that only this send uses.
-        // Keep the caller's headers separate from serializer mutations in this send.
-        var callerHeaders = new Headers();
+        // A concurrent send can replace message.Headers and a serializer can add headers,
+        // so the caller and the inner producer each get their own collection.
+        var callerHeaders = CreateHeaders(headers.Count);
         for (var i = 0; i < headers.Count; i++)
         {
-            // Every header above was added as a Header.
-            callerHeaders.Add((Header)headers[i]);
+            AddHeader(callerHeaders, headers[i]);
         }
 
         message.Headers = callerHeaders;

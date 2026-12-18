@@ -509,6 +509,31 @@ public class InstrumentedProducerTests
         Assert.Null(message.Headers);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProduceAsync_SendsACopyWithTheMessageFields(bool injectsHeaders)
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(ConfluentKafkaCommon.ActivitySource.Name)
+            .Build();
+
+        var timestamp = new Timestamp(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc));
+        var message = new Message<string, string> { Key = "key", Value = "value", Timestamp = timestamp };
+        var propagator = injectsHeaders
+            ? new FixedHeadersPropagator(("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"))
+            : new FixedHeadersPropagator();
+
+        var sent = await ProduceWithPropagatorAsync(propagator, message);
+
+        Assert.NotNull(sent);
+        Assert.NotSame(message, sent);
+        Assert.Equal("key", sent.Key);
+        Assert.Equal("value", sent.Value);
+        Assert.Equal(timestamp, sent.Timestamp);
+        Assert.Equal(injectsHeaders, sent.Headers != null);
+    }
+
     [Fact]
     public async Task ProduceAsync_MessageWithBaggageAndNoCurrentBaggage_KeepsIt()
     {
@@ -960,7 +985,9 @@ public class InstrumentedProducerTests
         }
     }
 
-    private static async Task ProduceWithPropagatorAsync(TextMapPropagator propagator, Message<string, string> message)
+    private static async Task<Message<string, string>?> ProduceWithPropagatorAsync(
+        TextMapPropagator propagator,
+        Message<string, string> message)
     {
         // The producer reads the default propagator when it is created, and the tests in
         // this assembly run one at a time.
@@ -973,10 +1000,12 @@ public class InstrumentedProducerTests
                 Traces = true,
                 Metrics = false,
             };
+            Message<string, string>? sent = null;
             var instrumentedProducer = new InstrumentedProducer<string, string>(
-                new FakeProducer<string, string>(),
+                new FakeProducer<string, string> { OnProduce = m => sent = m },
                 options);
             await instrumentedProducer.ProduceAsync("propagator-topic", message, TestContext.Current.CancellationToken);
+            return sent;
         }
         finally
         {
