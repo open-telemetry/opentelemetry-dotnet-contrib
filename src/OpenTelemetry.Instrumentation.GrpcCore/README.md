@@ -47,11 +47,11 @@ by the client and server interceptors. The propagator also carries trace
 context and baggage when the GrpcCore activity source has no listeners.
 
 When the client interceptor creates a span, it copies the call metadata and
-replaces the fields declared by the configured propagator, such as
-`traceparent`, `tracestate`, and `baggage` with the W3C trace context and baggage
-propagators. Fields missing from the new context are omitted. When no client
-span is created, existing propagation metadata takes precedence over fallback
-trace context and baggage.
+replaces the fields declared by the configured propagator (`traceparent`,
+`tracestate`, and `baggage` for the W3C trace context and baggage propagators).
+Fields missing from the new context are omitted. When no client span is
+created, existing propagation metadata takes precedence over fallback trace
+context and baggage.
 
 Create a client interceptor. To get `server.address` for calls that have no
 host, set `ChannelTarget` to the target of the channel:
