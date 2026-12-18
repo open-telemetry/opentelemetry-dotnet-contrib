@@ -18,8 +18,9 @@
   of the previous call. Disposed calls that fail before handoff, recorded final
   client and server statuses, kept canceled responses canceled, and forwarded
   cancellable stream writes on supported runtimes. Finished client spans when a
-  disposed call's response never settles. Preserved RPC outcomes when message
-  sizing or activity completion observers fail.
+  disposed call's response never settles and kept late request events off those
+  spans. Preserved RPC outcomes when message sizing or activity completion
+  observers fail.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 ## 1.0.0-beta.21

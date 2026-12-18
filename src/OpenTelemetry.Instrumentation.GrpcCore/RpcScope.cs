@@ -47,6 +47,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     private Activity? activity;
 
+    private object? requestEventGate;
+
     /// <summary>
     /// The complete flag.
     /// </summary>
@@ -116,7 +118,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
 
         this.requestMessageCounter++;
 
-        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents)
+        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents
+            || (this.requestEventGate is not null && !this.HasOpenActivity))
         {
             return;
         }
@@ -313,8 +316,14 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// Sets the activity for this RPC scope. Should only be called once.
     /// </summary>
     /// <param name="activity">The activity.</param>
-    protected void SetActivity(Activity? activity)
+    /// <param name="synchronizeRequestEvents">Whether request events can race a completion fallback.</param>
+    protected void SetActivity(Activity? activity, bool synchronizeRequestEvents = false)
     {
+        if (synchronizeRequestEvents && this.recordMessageEvents && activity is not null)
+        {
+            this.requestEventGate = new();
+        }
+
         this.activity = activity;
 
         if (activity != null && GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
@@ -475,7 +484,17 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     /// <returns>Returns <c>true</c> if marked as completed successfully.</returns>
     private bool TryMarkAsCompleted()
-        => Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    {
+        if (this.requestEventGate is { } gate)
+        {
+            lock (gate)
+            {
+                return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+            }
+        }
+
+        return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    }
 
     /// <summary>
     /// Atomically reserves one of the message events allowed for the RPC.
@@ -552,6 +571,22 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             attributes.Add(SemanticConventions.AttributeMessageUncompressedSize, size);
         }
 
-        this.activity.AddEvent(new ActivityEvent(eventName, default, attributes));
+        var messageEvent = new ActivityEvent(eventName, default, attributes);
+        if (request && this.requestEventGate is { } gate)
+        {
+            // Serialize publication with the completion claim. Custom message sizing
+            // stays outside the gate so it cannot delay cancellation of the span.
+            lock (gate)
+            {
+                if (this.complete == 0)
+                {
+                    this.activity.AddEvent(messageEvent);
+                }
+            }
+
+            return;
+        }
+
+        this.activity.AddEvent(messageEvent);
     }
 }

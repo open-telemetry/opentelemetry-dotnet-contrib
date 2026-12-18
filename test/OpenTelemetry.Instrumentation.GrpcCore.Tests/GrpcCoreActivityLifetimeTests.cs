@@ -573,6 +573,82 @@ public class GrpcCoreActivityLifetimeTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisposedClientStreamingDoesNotRecordLateRequestEvents(bool sizingOverlapsDisposal)
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            RecordMessageEvents = true,
+        });
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var releaseSizing = new ManualResetEventSlim(!sizingOverlapsDisposal);
+        var sizingStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sizingCalls = 0;
+        var payload = new ThrowingPayload(null, () =>
+        {
+            Interlocked.Increment(ref sizingCalls);
+            sizingStarted.TrySetResult(true);
+            releaseSizing.Wait(timeout.Token);
+        });
+        var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var transportFailure = new RpcException(new Status(StatusCode.Cancelled, string.Empty));
+        var transportWriter = new TestClientStreamWriter(() => Task.FromException(transportFailure));
+
+        using var call = interceptor.AsyncClientStreamingCall(
+            CreateContext(MethodType.ClientStreaming),
+            _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
+                transportWriter,
+                response.Task,
+                Task.FromResult(new Metadata()),
+                static () => throw new InvalidOperationException(),
+                static () => [],
+                static () => { }));
+
+        Task? write = null;
+        try
+        {
+            if (sizingOverlapsDisposal)
+            {
+                write = Task.Run(WriteLateRequestAsync, timeout.Token);
+                var outcome = await Task.WhenAny(sizingStarted.Task, Task.Delay(Timeout.Infinite, timeout.Token));
+                Assert.Same(sizingStarted.Task, outcome);
+            }
+
+            call.Dispose();
+            Assert.Same(listener.Stopped, await Task.WhenAny(listener.Stopped, Task.Delay(Timeout.Infinite, timeout.Token)));
+            AssertTerminalStatus(listener, "CANCELLED");
+
+            releaseSizing.Set();
+            write ??= WriteLateRequestAsync();
+            Assert.Same(transportFailure, await Assert.ThrowsAsync<RpcException>(() => write));
+
+            var activity = await listener.Stopped;
+            Assert.DoesNotContain(activity.Events, candidate =>
+                candidate.Tags.Any(tag => tag.Key == "message.type" && (string?)tag.Value == "SENT"));
+            Assert.Equal(sizingOverlapsDisposal ? 1 : 0, Volatile.Read(ref sizingCalls));
+        }
+        finally
+        {
+            releaseSizing.Set();
+            response.TrySetResult(payload);
+            await call.ResponseAsync;
+        }
+
+        Task WriteLateRequestAsync()
+#if NET
+            => call.RequestStream.WriteAsync(payload, CancellationToken.None);
+#else
+            => call.RequestStream.WriteAsync(payload);
+#endif
+    }
+
     [Fact]
     public async Task UnaryResponseObserverCanFinishAfterTheCallerSchedulerCloses()
     {
@@ -782,11 +858,15 @@ public class GrpcCoreActivityLifetimeTests
         public Task CompleteAsync() => onOperation?.Invoke() ?? Task.CompletedTask;
     }
 
-    private sealed class ThrowingPayload(InvalidOperationException? failure) : IMessage
+    private sealed class ThrowingPayload(InvalidOperationException? failure, Action? onCalculateSize = null) : IMessage
     {
         public MessageDescriptor Descriptor => throw new NotSupportedException();
 
-        public int CalculateSize() => failure is null ? 0 : throw failure;
+        public int CalculateSize()
+        {
+            onCalculateSize?.Invoke();
+            return failure is null ? 0 : throw failure;
+        }
 
         public void MergeFrom(CodedInputStream input) => throw new NotSupportedException();
 

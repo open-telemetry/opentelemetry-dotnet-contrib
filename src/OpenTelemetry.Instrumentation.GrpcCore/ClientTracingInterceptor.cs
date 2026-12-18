@@ -128,7 +128,7 @@ public class ClientTracingInterceptor : Interceptor
 #pragma warning disable CA2000
             rpcScope = new ClientRpcScope<TRequest, TResponse>(context, this.options);
 #pragma warning restore CA2000
-            rpcScope.StartActivity(this.options);
+            rpcScope.StartActivity(this.options, synchronizeRequestEvents: true);
             responseContinuation = continuation(rpcScope.Context);
             var clientRequestStreamProxy = new ClientStreamWriterProxy<TRequest>(
                 responseContinuation.RequestStream,
@@ -362,7 +362,8 @@ public class ClientTracingInterceptor : Interceptor
         /// Starts the client activity and injects its context into the call headers.
         /// </summary>
         /// <param name="options">The interceptor options.</param>
-        public void StartActivity(ClientTracingInterceptorOptions options)
+        /// <param name="synchronizeRequestEvents">Whether request events can race a completion fallback.</param>
+        public void StartActivity(ClientTracingInterceptorOptions options, bool synchronizeRequestEvents = false)
         {
             // A reentrant outbound call can run before the baggage transition callback.
             ServerBaggageContext.SynchronizeCurrent();
@@ -387,7 +388,7 @@ public class ClientTracingInterceptor : Interceptor
                     rpcActivity.SetIdFormat(ActivityIdFormat.W3C);
                 }
 
-                this.SetActivity(rpcActivity);
+                this.SetActivity(rpcActivity, synchronizeRequestEvents);
                 rpcActivity.Start();
                 outgoingContext = rpcActivity.Context;
             }
