@@ -6,13 +6,13 @@
   ThreadLocal baggage across awaits. With no valid incoming trace context, a
   span created at the inbound boundary starts a new trace. The propagation
   activity source includes the gRPC schema URL.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
 
 * Replaced caller-supplied propagation fields when creating a client span and
   fixed propagation through repeated metadata and reused headers. Existing
   propagation metadata takes precedence when a client span is dropped or the
   GrpcCore source has no listeners.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
 
 * Fixed async client calls leaving their span as the current `Activity` when the
   caller's activity had already stopped, which could make later calls children
@@ -22,7 +22,7 @@
   disposed call's response never settles and kept late request events off those
   spans. Preserved RPC outcomes when message sizing or activity completion
   observers fail.
-  ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
 
 ## 1.0.0-beta.21
 
