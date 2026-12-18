@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
 * **Breaking Change**: Update to version
   [1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md)
   of the Semantic Conventions for gRPC. The `rpc.response.status_code`
