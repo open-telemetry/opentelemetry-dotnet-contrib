@@ -49,6 +49,7 @@ internal static class PersistentStorageHelper
 #endif
 
     private static readonly Dictionary<string, ProcessFile> ProcessFiles = new(StringComparer.Ordinal);
+    private static readonly List<ProcessFile> ReplacedProcessFiles = [];
     private static readonly string MachineKey = GetMachineKey();
     private static readonly Dictionary<string, bool> LockSupport = new(StringComparer.Ordinal);
     private static readonly TimeSpan ProcessFileGracePeriod = TimeSpan.FromMinutes(1);
@@ -504,6 +505,18 @@ internal static class PersistentStorageHelper
                     ProcessFiles.Remove(key);
                 }
             }
+
+            foreach (var replaced in ReplacedProcessFiles.ToList())
+            {
+                var path = Path.GetDirectoryName(replaced.FilePath) ?? string.Empty;
+
+                if (string.Equals(path, directory, StringComparison.Ordinal)
+                    || path.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                {
+                    replaced.Stream.Dispose();
+                    ReplacedProcessFiles.Remove(replaced);
+                }
+            }
         }
     }
 
@@ -752,16 +765,22 @@ internal static class PersistentStorageHelper
     }
 
     /// <summary>
-    /// Retires the files that are kept locked for leases of this process that have all expired, which is known from
-    /// the leases that it took, and so does not depend on the directories they were taken in, which may since have
-    /// been replaced or removed.
+    /// Stops locking the files that are kept locked for leases of this process that have all expired, which is
+    /// known from the leases that it took, and so does not depend on the directories they were taken in, which may
+    /// since have been replaced or removed.
     /// </summary>
     internal static void RetireExpiredLeases()
         => RetireExpiredLeases(DateTime.UtcNow);
 
     /// <summary>
-    /// Retires the files that are kept locked for leases of this process that have all expired at the specified time.
+    /// Stops locking the files that are kept locked for leases of this process that have all expired at the specified
+    /// time.
     /// </summary>
+    /// <remarks>
+    /// Nothing is removed, as the directories may not be those that the leases were taken in. The leases and the files
+    /// that record them are released and removed by the storage when it is read or maintained, which treats the
+    /// process as no longer running as its file is no longer locked, which it no longer needs to be.
+    /// </remarks>
     /// <param name="now">The time to retire the leases that have expired at.</param>
     internal static void RetireExpiredLeases(DateTime now)
     {
@@ -769,36 +788,24 @@ internal static class PersistentStorageHelper
         {
             foreach (var pair in ProcessFiles.ToList())
             {
-                var process = pair.Value;
-                var expired = process.Deadlines.Where(lease => lease.Value <= now).Select(lease => lease.Key).ToList();
-
-                foreach (var ownerPath in expired)
+                if (ExpireLeases(pair.Value, now))
                 {
-                    process.Deadlines.Remove(ownerPath);
+                    pair.Value.Stream.Dispose();
+                    ProcessFiles.Remove(pair.Key);
                 }
+            }
 
-                if (HasActiveLeases(process, now))
+            foreach (var replaced in ReplacedProcessFiles.ToList())
+            {
+                if (ExpireLeases(replaced, now))
                 {
-                    continue;
+                    replaced.Stream.Dispose();
+                    ReplacedProcessFiles.Remove(replaced);
                 }
-
-                // Nothing the process took is still held, so nothing needs the file to be locked, which would stop the
-                // directory from being removed, and others may take the leases that have expired in any case
-                process.Stream.Dispose();
-                ProcessFiles.Remove(pair.Key);
-
-                // The files are named with the token of the process, so they are no one else's if the path is not
-                // the same, and are otherwise removed when the storage is maintained
-                foreach (var ownerPath in expired)
-                {
-                    TryDeleteFile(ownerPath);
-                }
-
-                TryDeleteFile(process.FilePath);
             }
 
             // Nothing is left to do once the process has no files that are locked
-            if (ProcessFiles.Count == 0)
+            if (ProcessFiles.Count == 0 && ReplacedProcessFiles.Count == 0)
             {
                 retirementTimer?.Dispose();
                 retirementTimer = null;
@@ -1480,8 +1487,19 @@ internal static class PersistentStorageHelper
             }
 
             // The file was removed, or replaced by another one, such as by the directory being replaced by a copy of it,
-            // so the lock is no longer of any use as nothing that looks at the file would see that the process is running
-            existing.Stream.Dispose();
+            // so the lock is no longer of any use for new leases as nothing that looks at the file would see that the
+            // process is running. The path may now refer to another directory, so the lock is kept for as long as any
+            // lease that was taken with it is active, as the directory it was taken in may still be in use.
+            if (HasActiveLeases(existing, DateTime.UtcNow))
+            {
+                ReplacedProcessFiles.Add(existing);
+                StartRetirementTimer();
+            }
+            else
+            {
+                existing.Stream.Dispose();
+            }
+
             ProcessFiles.Remove(directory);
         }
 
@@ -1508,13 +1526,7 @@ internal static class PersistentStorageHelper
                 ProcessFiles.Add(directory, created);
                 stream = null;
 
-                // The leases of the process are retired once they expire even if the storage is no longer being
-                // maintained, such as because it has been disposed, as the file would otherwise stay locked
-                retirementTimer ??= new Timer(
-                    _ => RetireExpiredLeases(),
-                    null,
-                    ProcessFileGracePeriod,
-                    ProcessFileGracePeriod);
+                StartRetirementTimer();
 
                 return created;
             }
@@ -1744,8 +1756,32 @@ internal static class PersistentStorageHelper
         }
     }
 
+    private static void StartRetirementTimer()
+    {
+        // The files are no longer locked once the leases they are for expire even if the storage is no longer being
+        // maintained, such as because it has been disposed, as they would otherwise stay locked for as long as the
+        // process runs
+        retirementTimer ??= new Timer(
+            _ => RetireExpiredLeases(),
+            null,
+            ProcessFileGracePeriod,
+            ProcessFileGracePeriod);
+    }
+
     private static bool HasActiveLeases(ProcessFile process, DateTime now)
         => process.Deadlines.Values.Any(deadline => deadline > now);
+
+    private static bool ExpireLeases(ProcessFile process, DateTime now)
+    {
+        var expired = process.Deadlines.Where(lease => lease.Value <= now).Select(lease => lease.Key).ToList();
+
+        foreach (var ownerPath in expired)
+        {
+            process.Deadlines.Remove(ownerPath);
+        }
+
+        return !HasActiveLeases(process, now);
+    }
 
     private static void ReleaseProcessFile(string directory, ProcessFile process)
     {

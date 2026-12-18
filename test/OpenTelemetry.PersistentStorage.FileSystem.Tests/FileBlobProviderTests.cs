@@ -2288,6 +2288,9 @@ public class FileBlobProviderTests
         var released = other.GetBlobs().Cast<FileBlob>().Select(candidate => candidate.FullPath).ToList();
 
         Assert.DoesNotContain(PersistentStorageHelper.RemoveLeases(((FileBlob)blob).FullPath), released);
+
+        // The file that is locked in the directory that was moved is kept so for as long as the lease taken there is
+        Assert.Throws<IOException>(() => OpenProcessFile(moved));
         Assert.True(File.Exists(((FileBlob)blob).FullPath));
     }
 
@@ -2567,7 +2570,7 @@ public class FileBlobProviderTests
     }
 
     [Fact]
-    public void RetireExpiredLeases_LeasesHaveExpiredAndProviderWasDisposed_ReleasesProcessFile()
+    public void RetireExpiredLeases_LeasesHaveExpiredAndProviderWasDisposed_StopsLockingProcessFile()
     {
         using var temp = new StorageDirectory();
 
@@ -2578,15 +2581,36 @@ public class FileBlobProviderTests
 
         // The lease has not expired, so the file stays locked
         PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow);
-        Assert.Single(Directory.GetFiles(temp.Path, "*.process"));
-        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
+        Assert.Throws<IOException>(() => OpenProcessFile(temp.Path));
 
         PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow.AddMinutes(2));
 
-        // The file that was locked no longer is, so that the directory can be removed
-        Assert.Empty(Directory.GetFiles(temp.Path, "*.process"));
-        Assert.Empty(Directory.GetFiles(temp.Path, "*.owner"));
+        // The file that was locked no longer is, so that the directory can be removed, but nothing is removed, as
+        // the files are what lets the storage release the lease that was taken
+        OpenProcessFile(temp.Path).Dispose();
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
         Directory.Delete(temp.Path, recursive: true);
+    }
+
+    [Fact]
+    public void RetireExpiredLeases_LeaseHasExpiredAndProviderWasDisposed_LeaseCanBeReadByNewProvider()
+    {
+        using var temp = new StorageDirectory();
+
+        using (var provider = new FileBlobProvider(temp.Path))
+        {
+            Assert.True(provider.TryCreateBlob([1, 2, 3], 1, out _));
+        }
+
+        Thread.Sleep(50);
+        PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow);
+
+        // The lease is released by the storage, which needs the files that record it
+        using var other = new FileBlobProvider(temp.Path);
+
+        Assert.True(other.TryGetBlob(out var blob));
+        Assert.True(blob.TryRead(out var content));
+        Assert.Equal([1, 2, 3], content);
     }
 
     [Fact]
@@ -2896,6 +2920,12 @@ public class FileBlobProviderTests
             blobs.OrderBy(path => path, StringComparer.Ordinal),
             GetFilesWithoutOwners(temp.Path).OrderBy(path => path, StringComparer.Ordinal));
         Assert.Empty(Directory.GetFiles(temp.Path, "*.owner"));
+    }
+
+    private static FileStream OpenProcessFile(string directory)
+    {
+        var path = Directory.GetFiles(directory, "*.process").Single();
+        return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
     }
 
     private static string CreateLeasePath(string directory)
