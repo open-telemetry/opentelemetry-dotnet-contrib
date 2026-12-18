@@ -42,8 +42,7 @@ public class GcpResourceDetectorTests
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(10, attrs.Count);
-        Assert.Equal("//container.googleapis.com/projects/projectId/locations/us-central1-c/clusters/clusterName", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal(9, attrs.Count);
         Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, attrs[ResourceSemanticConventions.AttributeCloudProvider]);
         Assert.Equal("projectId", attrs[ResourceSemanticConventions.AttributeCloudAccount]);
         Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, attrs[ResourceSemanticConventions.AttributeCloudPlatform]);
@@ -78,8 +77,7 @@ public class GcpResourceDetectorTests
 
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
 
-        Assert.Equal(10, attrs.Count);
-        Assert.Equal($"//container.googleapis.com/projects/projectId/locations/{clusterLocation}/clusters/clusterName", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal(9, attrs.Count);
         Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
         Assert.Equal(expectedRegion, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
         Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
@@ -108,8 +106,7 @@ public class GcpResourceDetectorTests
 
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
 
-        Assert.Equal(9, attrs.Count);
-        Assert.Equal($"//container.googleapis.com/projects/projectId/locations/{clusterLocation}/clusters/clusterName", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal(8, attrs.Count);
         Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
         Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
@@ -153,7 +150,6 @@ public class GcpResourceDetectorTests
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
 
         Assert.Equal(7, attrs.Count);
-        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, attrs.Keys);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudRegion, attrs.Keys);
         Assert.Equal("instanceId", attrs[ResourceSemanticConventions.AttributeHostId]);
@@ -198,8 +194,7 @@ public class GcpResourceDetectorTests
         Assert.NotNull(resource.SchemaUrl);
 
         var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
-        Assert.Equal(expectedZone != null ? 10 : 9, actual.Count);
-        Assert.Equal($"//container.googleapis.com/projects/my-project/locations/{clusterLocation}/clusters/my-cluster", actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal(expectedZone != null ? 9 : 8, actual.Count);
         Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
         Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
         Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
@@ -307,49 +302,53 @@ public class GcpResourceDetectorTests
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, attrs.Keys);
     }
 
-    [Fact]
-    public void TestExtractCloudRunResourceAttributesWithInstanceId()
+    [Theory]
+    [InlineData("""{"instance":{"id":"0123456789abcdef"}}""", "0123456789abcdef")]
+    [InlineData("""{"instance":{"id":1234567890123456789}}""", "1234567890123456789")]
+    public void TestExtractCloudRunResourceAttributesWithInstanceId(string metadataJson, string expectedInstanceId)
     {
         var cloudRunDetails = new CloudRunPlatformDetails(
-            metadataJson: "json",
+            metadataJson: metadataJson,
             projectId: "projectId",
             zone: "us-central1-a",
             serviceName: "serviceName",
             revisionName: "revisionName",
             configurationName: "configurationName");
         var platform = new Platform(cloudRunDetails);
-        var gceDetails = new GcePlatformDetails(
-            metadataJson: "json",
-            projectId: "projectId",
-            instanceId: "test-instance-id",
-            zoneName: "us-central1-a");
 
-        var attributeList = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform);
-        Assert.DoesNotContain(attributeList, x => x.Key == ResourceSemanticConventions.AttributeFaasInstanceId);
+        // Google.Api.Gax only populates the details of the detected platform.
+        Assert.Null(platform.GceDetails);
 
-        GcpResourceDetector.AddFaasInstanceId(attributeList, gceDetails);
+        var attrs = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
 
-        var attrs = attributeList.ToDictionary(x => x.Key, x => x.Value);
-        Assert.Equal("test-instance-id", attrs[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.Equal(expectedInstanceId, attrs[ResourceSemanticConventions.AttributeFaasInstanceId]);
         Assert.DoesNotContain("faas.instance", attrs.Keys);
     }
 
-    [Fact]
-    public void TestAddFaasInstanceIdOmitsAttributeWithoutInstanceId()
+    [Theory]
+    [InlineData("")]
+    [InlineData("json")]
+    [InlineData("[]")]
+    [InlineData("""{"instance":"id"}""")]
+    [InlineData("""{"project":{"projectId":"projectId"}}""")]
+    [InlineData("""{"instance":{"name":"name"}}""")]
+    [InlineData("""{"instance":{"id":""}}""")]
+    [InlineData("""{"instance":{"id":null}}""")]
+    [InlineData("""{"instance":{"id":true}}""")]
+    public void TestExtractCloudRunResourceAttributesOmitsInstanceIdWhenUnavailable(string metadataJson)
     {
-        var attributeList = new List<KeyValuePair<string, object>>();
-
-        GcpResourceDetector.AddFaasInstanceId(attributeList, null);
-        Assert.Empty(attributeList);
-
-        var gceDetails = new GcePlatformDetails(
-            metadataJson: "json",
+        var cloudRunDetails = new CloudRunPlatformDetails(
+            metadataJson: metadataJson,
             projectId: "projectId",
-            instanceId: string.Empty,
-            zoneName: "us-central1-a");
+            zone: "us-central1-a",
+            serviceName: "serviceName",
+            revisionName: "revisionName",
+            configurationName: "configurationName");
+        var platform = new Platform(cloudRunDetails);
 
-        GcpResourceDetector.AddFaasInstanceId(attributeList, gceDetails);
-        Assert.Empty(attributeList);
+        var attrs = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasInstanceId, attrs.Keys);
     }
 
     [Fact]

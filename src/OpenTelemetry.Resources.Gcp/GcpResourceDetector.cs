@@ -61,24 +61,11 @@ internal sealed class GcpResourceDetector : IResourceDetector
 
         if (platform.GkeDetails is { } details)
         {
-            var validClusterLocation = AddGkeClusterLocation(attributeList, details.ClusterLocation);
+            AddGkeClusterLocation(attributeList, details.ClusterLocation);
             attributeList.Add(new(ResourceSemanticConventions.AttributeHostId, details.InstanceId));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sCluster, details.ClusterName));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sNamespace, details.NamespaceId));
             attributeList.Add(new(ResourceSemanticConventions.AttributeK8sPod, details.HostName));
-
-            // The resource is the cluster, e.g. //container.googleapis.com/projects/{project}/locations/{location}/clusters/{cluster}.
-            // The location is only used if it is a well-formed region or zone.
-            if (validClusterLocation)
-            {
-                AddFullResourceName(
-                    attributeList,
-                    "container.googleapis.com",
-                    $"projects/{platform.ProjectId}/locations/{details.ClusterLocation}/clusters/{details.ClusterName}",
-                    platform.ProjectId,
-                    details.ClusterLocation,
-                    details.ClusterName);
-            }
         }
 
         return attributeList;
@@ -104,20 +91,49 @@ internal sealed class GcpResourceDetector : IResourceDetector
             "services",
             platform.CloudRunDetails.ServiceName);
 
-        AddFaasInstanceId(attributeList, platform.GceDetails);
+        AddFaasInstanceId(attributeList, platform.CloudRunDetails.MetadataJson);
 
         return attributeList;
     }
 
     internal static void AddFaasInstanceId(
         List<KeyValuePair<string, object>> attributeList,
-        GcePlatformDetails? gceDetails)
+        string? metadataJson)
     {
-        // For faas.instance.id, use the GCE instance ID from the metadata service
-        // This is the unique ID of the compute instance that the Cloud Run service is running on
-        if (gceDetails is { InstanceId: { Length: > 0 } instanceId })
+        // For faas.instance.id, use the unique ID of the instance that the Cloud Run service is running on.
+        // Google.Api.Gax only populates the details of the detected platform (so GceDetails is always null
+        // for Cloud Run), so the ID is read from the metadata JSON of the Cloud Run details instead.
+        if (metadataJson is not { Length: > 0 })
         {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, instanceId));
+            return;
+        }
+
+        try
+        {
+            using var metadata = JsonDocument.Parse(metadataJson);
+            if (metadata.RootElement.ValueKind != JsonValueKind.Object ||
+                !metadata.RootElement.TryGetProperty("instance", out var instance) ||
+                instance.ValueKind != JsonValueKind.Object ||
+                !instance.TryGetProperty("id", out var idElement))
+            {
+                return;
+            }
+
+            var instanceId = idElement.ValueKind switch
+            {
+                JsonValueKind.String => idElement.GetString(),
+                JsonValueKind.Number => idElement.GetRawText(),
+                _ => null,
+            };
+
+            if (instanceId is { Length: > 0 })
+            {
+                attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, instanceId));
+            }
+        }
+        catch (JsonException ex)
+        {
+            GcpResourcesEventSource.Log.ResourceAttributesExtractException(nameof(GcpResourceDetector), ex);
         }
     }
 
@@ -216,13 +232,13 @@ internal sealed class GcpResourceDetector : IResourceDetector
         return attributeList;
     }
 
-    private static bool AddGkeClusterLocation(
+    private static void AddGkeClusterLocation(
         List<KeyValuePair<string, object>> attributeList,
         string? clusterLocation)
     {
         if (clusterLocation is not { Length: > 0 })
         {
-            return false;
+            return;
         }
 
         // https://github.com/open-telemetry/semantic-conventions/blob/v1.46.0/docs/resource/cloud.md
@@ -249,23 +265,20 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 }
                 else
                 {
-                    return false;
+                    return;
                 }
             }
             else if (ch is not ((>= 'a' and <= 'z') or (>= '0' and <= '9')))
             {
-                return false;
+                return;
             }
         }
-
-        var valid = false;
 
         if (hyphenCount == 1)
         {
             if (firstHyphen > 0 && firstHyphen < clusterLocation.Length - 1)
             {
                 attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, clusterLocation));
-                valid = true;
             }
         }
         else if (hyphenCount == 2)
@@ -280,11 +293,8 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 attributeList.Add(new(
                     ResourceSemanticConventions.AttributeCloudRegion,
                     clusterLocation.Substring(0, secondHyphen)));
-                valid = true;
             }
         }
-
-        return valid;
     }
 
     private static void AddCloudResourceId(

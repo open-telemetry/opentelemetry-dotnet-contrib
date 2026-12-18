@@ -19,17 +19,16 @@
   `cloud.availability_zone` and derived `cloud.region`.
   ([#6235](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6235))
 
-* **Breaking Change**: The `faas.instance` resource attribute emitted when
-  running on Google Cloud Run services has been renamed to `faas.instance.id`
-  to align with Semantic Conventions `1.46.0`.
+* Fix the `faas.instance.id` resource attribute (named `faas.instance` before
+  Semantic Conventions `1.46.0`) never being emitted when running on Google
+  Cloud Run services. The instance ID is now read from the Cloud Run metadata.
   ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
 * Updated Semantic Conventions version to `1.46.0`.
   ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
-* Add the `cloud.resource_id` resource attribute when running on Google
-  Kubernetes Engine (the cluster), Google App Engine (the service version)
-  and Google Compute Engine (the instance).
+* Add the `cloud.resource_id` resource attribute when running on Google App
+  Engine (the service version) and Google Compute Engine (the instance).
   ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
 ## 1.0.0-alpha.10

@@ -65,7 +65,6 @@ which Google Cloud Platform environment an application is running in.
 | cloud.account.id        | auto                       |
 | cloud.availability_zone | auto (zonal clusters only) |
 | cloud.region            | auto                       |
-| cloud.resource_id       | auto                       |
 | host.id                 | auto                       |
 | k8s.cluster.name        | auto                       |
 | k8s.namespace.name      | auto                       |
@@ -90,6 +89,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.availability_zone | auto          |
 | cloud.region            | auto          |
 | cloud.resource_id       | auto          |
+| faas.instance.id        | auto          |
 
 ### Google Cloud Run Jobs
 
