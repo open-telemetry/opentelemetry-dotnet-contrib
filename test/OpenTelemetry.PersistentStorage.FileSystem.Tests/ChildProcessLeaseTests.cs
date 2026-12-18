@@ -201,8 +201,8 @@ public class ChildProcessLeaseTests
             startInfo.EnvironmentVariables[name] = value;
         }
 
-        var process = new Process { StartInfo = startInfo };
-        var child = new ChildProcess(process);
+        var child = new ChildProcess(startInfo);
+        var process = child.Process;
 
         try
         {
@@ -251,9 +251,9 @@ public class ChildProcessLeaseTests
     /// <summary>
     /// A child process that is ended when it is disposed, so that it does not keep holding files if a test fails.
     /// </summary>
-    private sealed class ChildProcess(Process process) : IDisposable
+    private sealed class ChildProcess(ProcessStartInfo startInfo) : IDisposable
     {
-        public Process Process { get; } = process;
+        public Process Process { get; } = new Process { StartInfo = startInfo };
 
         public void Dispose()
         {

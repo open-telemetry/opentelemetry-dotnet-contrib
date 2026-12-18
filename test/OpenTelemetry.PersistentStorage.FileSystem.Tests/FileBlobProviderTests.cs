@@ -2566,6 +2566,42 @@ public class FileBlobProviderTests
     }
 
     [Fact]
+    public void RetireExpiredLeases_LeaseHasExpiredAndProviderWasDisposed_ReleasesProcessFile()
+    {
+        using var temp = new StorageDirectory();
+
+        string leasePath;
+
+        using (var provider = new FileBlobProvider(temp.Path))
+        {
+            Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var created));
+            leasePath = ((FileBlob)created).FullPath;
+        }
+
+        // The lease has not expired, so it is kept
+        PersistentStorageHelper.RetireExpiredLeases();
+        Assert.Single(Directory.GetFiles(temp.Path, "*.process"));
+        Assert.Single(GetOwnerFiles(temp.Path, leasePath));
+
+        // The lease expires, which is shown by the time in its name
+        var owner = Assert.Single(GetOwnerFiles(temp.Path, leasePath));
+        var suffix = Path.GetFileName(owner).Substring(Path.GetFileName(leasePath).Length);
+        var blobName = Path.GetFileName(leasePath).Split('@')[0];
+        var expiry = PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(-1));
+        var expired = Path.Combine(temp.Path, blobName + "@" + expiry + ".lock");
+
+        File.Move(leasePath, expired);
+        File.Move(owner, expired + suffix);
+
+        PersistentStorageHelper.RetireExpiredLeases();
+
+        // The file that was locked no longer is, so that the directory can be removed
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.process"));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.owner"));
+        Assert.Empty(Directory.GetFiles(temp.Path, "*.lock"));
+    }
+
+    [Fact]
     public void GetBlobs_ManyLeasesNewerThanBlob_ReturnsNewestFirst()
     {
         using var temp = new StorageDirectory();

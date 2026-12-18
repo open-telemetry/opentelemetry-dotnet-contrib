@@ -57,6 +57,8 @@ internal static class PersistentStorageHelper
     private static readonly TimeSpan MaximumPastTimestampOffset = TimeSpan.FromDays(100 * 365);
     private static readonly TimeSpan MaximumFutureTimestampOffset = TimeSpan.FromDays(365);
 
+    private static Timer? retirementTimer;
+
 #if NET
     /// <summary>
     /// The user IDs that are also reported as the owners of entries that are owned by other users.
@@ -739,6 +741,70 @@ internal static class PersistentStorageHelper
                 {
                     ReleaseProcessFile(directory, own);
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retires the leases of this process that have expired, and the files that were kept locked for them, in
+    /// every directory that it has leases in.
+    /// </summary>
+    internal static void RetireExpiredLeases()
+    {
+        List<KeyValuePair<string, string>> directories;
+
+        lock (ProcessFilesSync)
+        {
+            directories =
+            [
+                .. ProcessFiles.Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value.Token)),
+            ];
+        }
+
+        foreach (var pair in directories)
+        {
+            try
+            {
+                if (!Directory.Exists(pair.Key))
+                {
+                    continue;
+                }
+
+                var now = DateTime.UtcNow;
+                var owned = new DirectoryInfo(pair.Key).EnumerateFiles("*." + pair.Value + OwnerExtension);
+
+                foreach (var file in owned)
+                {
+                    if (IsOwnerFile(file, out var leaseName, out var token) &&
+                        string.Equals(token, pair.Value, StringComparison.Ordinal))
+                    {
+                        var leasePath = Path.Combine(pair.Key, leaseName);
+
+                        if (File.Exists(leasePath))
+                        {
+                            RemoveExpiredLease(now, leasePath);
+                        }
+                    }
+                }
+
+                RemoveOrphanedOwnerFiles(pair.Key);
+            }
+            catch (Exception ex)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(PersistentStorageHelper),
+                    "Could not retire expired leases",
+                    ex);
+            }
+        }
+
+        lock (ProcessFilesSync)
+        {
+            // Nothing is left to do once the process has no files that are locked
+            if (ProcessFiles.Count == 0)
+            {
+                retirementTimer?.Dispose();
+                retirementTimer = null;
             }
         }
     }
@@ -1444,6 +1510,14 @@ internal static class PersistentStorageHelper
 
                 ProcessFiles.Add(directory, created);
                 stream = null;
+
+                // The leases of the process are retired once they expire even if the storage is no longer being
+                // maintained, such as because it has been disposed, as the file would otherwise stay locked
+                retirementTimer ??= new Timer(
+                    _ => RetireExpiredLeases(),
+                    null,
+                    ProcessFileGracePeriod,
+                    ProcessFileGracePeriod);
 
                 return created;
             }
