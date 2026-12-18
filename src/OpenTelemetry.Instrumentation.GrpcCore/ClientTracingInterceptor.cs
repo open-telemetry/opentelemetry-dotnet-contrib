@@ -638,6 +638,8 @@ public class ClientTracingInterceptor : Interceptor
             }
             else
             {
+                // The raw response is still pending. Finish as Cancelled without
+                // calling a custom status callback that could outlast the grace period.
                 this.Complete(StatusCode.Cancelled);
             }
         }
