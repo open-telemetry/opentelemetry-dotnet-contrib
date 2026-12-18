@@ -83,7 +83,9 @@ public class GrpcClientDiagnosticListenerTests
 
         listener.OnStartActivity(activity, new { Request = request });
 
-        Assert.Equal(uri.Host, activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        var expectedServerAddress = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.Substring(1, uri.Host.Length - 2) : uri.Host;
+
+        Assert.Equal(expectedServerAddress, activity.GetTagValue(SemanticConventions.AttributeServerAddress));
         Assert.Equal(uri.Port, activity.GetTagValue(SemanticConventions.AttributeServerPort));
         AssertNetworkPeerTags(activity, uri, isIPAddress);
 
@@ -110,6 +112,151 @@ public class GrpcClientDiagnosticListenerTests
                 Assert.Null(activity.GetTagValue(SemanticConventions.AttributeNetworkPeerPort));
             }
         }
+    }
+
+    [Theory]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello")]
+    [InlineData("https://loadbalancer.temporary.invalid/greet.Greeter/SayHello")]
+    public void ServerTagsAreNotSetForLoadBalancerPlaceholderHost(string requestUri)
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, requestUri);
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerPort));
+
+        // A static resolver adds no Host header when the load balancer replaces the placeholder
+        request.RequestUri = new UriBuilder(request.RequestUri!) { Host = "127.0.0.1", Port = 50051 }.Uri;
+
+        listener.OnStopActivity(activity, new { Response = response, Request = request });
+
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+
+    [Theory]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "localhost:50051", "localhost", 50051)]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "example.com:8080", "example.com", 8080)]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "grpc.io:80", "grpc.io", 80)]
+    [InlineData("https://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "grpc.io:443", "grpc.io", 443)]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "[2001:db8::1]:50051", "2001:db8::1", 50051)]
+    [InlineData("http://loadbalancer.temporary.invalid/greet.Greeter/SayHello", "example.com", "example.com", null)]
+    [InlineData("http://1.2.3.4/greet.Greeter/SayHello", "grpc.io:50051", "grpc.io", 50051)]
+    public void ServerTagsAreSetFromHostHeaderOnStop(string requestUri, string host, string expectedServerAddress, int? expectedServerPort)
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, requestUri);
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        request.RequestUri = new UriBuilder(request.RequestUri!) { Host = "127.0.0.1", Port = 50051 }.Uri;
+        request.Headers.TryAddWithoutValidation("Host", host);
+
+        listener.OnStopActivity(activity, new { Response = response, Request = request });
+
+        Assert.Equal(expectedServerAddress, activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Equal(expectedServerPort, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+
+    [Fact]
+    public void ServerTagsAreSetFromHostHeaderOnStopWithoutResponse()
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://loadbalancer.temporary.invalid/greet.Greeter/SayHello");
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        request.RequestUri = new Uri("http://127.0.0.1:50051/greet.Greeter/SayHello");
+        request.Headers.TryAddWithoutValidation("Host", "localhost:50051");
+
+        // A call that fails after the load balancer picks an address, for example on a deadline, has no response
+        listener.OnStopActivity(activity, new { Response = (HttpResponseMessage?)null, Request = request });
+
+        Assert.Equal("localhost", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Equal(50051, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+
+#if NET
+    [Fact]
+    public void ServerTagsAreSetFromFirstHostHeaderOnStop()
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://loadbalancer.temporary.invalid/greet.Greeter/SayHello");
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        // A "host" call metadata entry is added before the value of the load balancer
+        request.RequestUri = new Uri("http://127.0.0.1:50051/greet.Greeter/SayHello");
+        request.Headers.TryAddWithoutValidation("Host", "example.com");
+        request.Headers.TryAddWithoutValidation("Host", "localhost:50051");
+
+        listener.OnStopActivity(activity, new { Response = response, Request = request });
+
+        Assert.Equal("example.com", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+#endif
+
+    [Fact]
+    public void ServerTagsFromStartAreKeptWhenStopHasNoHostHeader()
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://1.2.3.4/greet.Greeter/SayHello");
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+        listener.OnStopActivity(activity, new { Response = (HttpResponseMessage?)null, Request = request });
+
+        Assert.Equal("1.2.3.4", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Equal(80, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+
+    [Fact]
+    public void EnrichWithHttpResponseMessageOverridesServerTagsFromHostHeader()
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions
+        {
+            EnrichWithHttpResponseMessage = (activity, _) => activity.SetTag(SemanticConventions.AttributeServerAddress, "example.com"),
+        });
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "http://loadbalancer.temporary.invalid/greet.Greeter/SayHello");
+        using var response = new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request };
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        request.RequestUri = new Uri("http://127.0.0.1:50051/greet.Greeter/SayHello");
+        request.Headers.TryAddWithoutValidation("Host", "localhost:50051");
+
+        listener.OnStopActivity(activity, new { Response = response, Request = request });
+
+        Assert.Equal("example.com", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
     }
 
     [Theory]
