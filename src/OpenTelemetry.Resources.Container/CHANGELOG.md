@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
 * Fixed `container.id` not being reported on Amazon ECS on Fargate, where
   the container id in the cgroup path is `<task id>-<number>` instead of 64
   hexadecimal characters.

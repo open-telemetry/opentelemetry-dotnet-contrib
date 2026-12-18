@@ -58,16 +58,17 @@ which Google Cloud Platform environment an application is running in.
 
 ### Google Kubernetes Engine
 
-| Attribute               | Value                 |
-| ----------------------- | --------------------- |
-| cloud.provider          | gcp                   |
-| cloud.platform          | gcp_kubernetes_engine |
-| cloud.account.id        | auto                  |
-| cloud.availability_zone | auto                  |
-| host.id                 | auto                  |
-| k8s.cluster.name        | auto                  |
-| k8s.namespace.name      | auto                  |
-| k8s.pod.name            | auto                  |
+| Attribute               | Value                      |
+| ----------------------- | -------------------------- |
+| cloud.provider          | gcp                        |
+| cloud.platform          | gcp_kubernetes_engine      |
+| cloud.account.id        | auto                       |
+| cloud.availability_zone | auto (zonal clusters only) |
+| cloud.region            | auto                       |
+| host.id                 | auto                       |
+| k8s.cluster.name        | auto                       |
+| k8s.namespace.name      | auto                       |
+| k8s.pod.name            | auto                       |
 
 ### Google App Engine
 

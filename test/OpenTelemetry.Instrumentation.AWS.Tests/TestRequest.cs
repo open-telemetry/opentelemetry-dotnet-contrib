@@ -81,6 +81,8 @@ internal class TestRequest(ParameterCollection? parameters = null) : IRequest
 
     public IPropertyBag EndpointAttributes { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
 
+    public IReadOnlyList<EndpointAuthScheme> EndpointAuthSchemes { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
+
     public CompressionEncodingAlgorithm CompressionAlgorithm { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
 
     public ChecksumData ChecksumData { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }

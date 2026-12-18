@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Added the `aws.dynamodb.*` span attributes that the semantic conventions
   defined for DynamoDB operations, such as `aws.dynamodb.limit`.
   `BatchGetItem` and `BatchWriteItem` spans now also set
@@ -16,6 +20,15 @@
   only recorded when the new `AWSClientInstrumentationOptions.RecordException`
   option is set to `true`.
   ([#5862](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5862))
+
+* Add the `aws.step_functions.state_machine.arn` and
+  `aws.step_functions.activity.arn` attributes to Step Functions spans when
+  `SemanticConventionVersion.V1_40_0` or later is used.
+  ([#6113](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6113))
+
+* An attribute taken from a request is no longer removed when the response
+  omits the same value.
+  ([#6113](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6113))
 
 ## 1.21.0
 

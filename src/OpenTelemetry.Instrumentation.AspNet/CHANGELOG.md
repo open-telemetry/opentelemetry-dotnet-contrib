@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
+* **Breaking Change** Use verified controller and action names or configured
+  defaults in `http.route` and span names for conventional ASP.NET routes.
+  Keep the route tokens when no trusted name is available. Omit `http.route`
+  when Web API attribute route candidates have different templates. For 5xx
+  responses, use the status code as `error.type` on duration metrics and spans
+  with error status when no error type was recorded.
+  ([#6231](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6231))
 
 ## 1.21.0
 

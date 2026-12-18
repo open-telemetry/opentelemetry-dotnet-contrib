@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using OpenTelemetry.Internal;
 using OpenTelemetry.Trace;
 using ActivitySourceFactory = OpenTelemetry.Trace.ActivitySourceFactory;
 
@@ -69,9 +70,34 @@ internal sealed class SqlTelemetryHelper
         return tags;
     }
 
+    public static Activity? StartActivity(string name, TagList tags)
+    {
+        var current = Activity.Current;
+        if (current is { IsStopped: true })
+        {
+            return StartActivityWithRestoredExecutionContext(name, tags);
+        }
+
+        // Completion can run in another execution context. Detach the command here so that
+        // subsequent commands cannot inherit it from their caller.
+        var activity = ActivitySource.CreateActivity(name, ActivityKind.Client, default(ActivityContext), tags);
+        if (activity == null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return StartCommandActivity(activity);
+        }
+        finally
+        {
+            RestoreCurrent(current, activity);
+        }
+    }
+
     /// <summary>
-    /// Stops the activity of a command without changing the current activity of the execution context
-    /// which the command completes on.
+    /// Stops the activity of a command and preserves an unrelated current activity when it completes.
     /// </summary>
     /// <param name="activity">The activity of the command.</param>
     public static void StopActivity(Activity activity)
@@ -79,17 +105,91 @@ internal sealed class SqlTelemetryHelper
         // Stopping an activity sets the current activity to its parent, which is not necessarily the
         // current activity of the execution context which the command completes on.
         var current = Activity.Current;
+        var isCurrent = ReferenceEquals(current, activity);
 
         try
         {
-            activity.Stop();
+            if (!isCurrent && current is { IsStopped: true })
+            {
+                ExecutionContextHelper.RunIsolated(activity, static commandActivity => commandActivity.Stop());
+                return;
+            }
+
+            try
+            {
+                activity.Stop();
+            }
+            finally
+            {
+                if (!isCurrent)
+                {
+                    RestoreCurrent(current, activity.Parent);
+                }
+                else if (activity.IsStopped && ReferenceEquals(Activity.Current, activity))
+                {
+                    // A throwing stop observer can prevent Activity.Stop from unwinding this span.
+                    RestoreCurrent(activity.Parent, activity);
+                }
+            }
         }
-        finally
+        catch (Exception ex)
         {
-            Activity.Current = current;
+            // The duration is already set when Activity.Stop notifies observers. Let the completion
+            // handler record its metric even if an observer fails.
+            SqlClientInstrumentationEventSource.Log.UnknownErrorProcessingEvent(nameof(SqlTelemetryHelper), nameof(StopActivity), ex);
         }
     }
 
     internal static double CalculateDurationFromTimestamp(long begin)
         => Stopwatch.GetElapsedTime(begin).TotalSeconds;
+
+    private static Activity? StartActivityWithRestoredExecutionContext(string name, TagList tags)
+    {
+        Activity? activity = null;
+        ExecutionContextHelper.RunIsolated(() =>
+        {
+            if (ActivitySource.CreateActivity(name, ActivityKind.Client, default(ActivityContext), tags) is { } created)
+            {
+                activity = StartCommandActivity(created);
+            }
+        });
+
+        return activity;
+    }
+
+    private static Activity StartCommandActivity(Activity activity)
+    {
+        try
+        {
+            return activity.Start();
+        }
+        catch
+        {
+            if (activity.Id != null && !activity.IsStopped)
+            {
+                // ActivityStarted can throw after the span becomes current but before the
+                // command can track it. Close it without exporting a partially initialized span.
+                activity.IsAllDataRequested = false;
+                activity.ActivityTraceFlags &= ~ActivityTraceFlags.Recorded;
+                StopActivity(activity);
+            }
+
+            throw;
+        }
+    }
+
+    private static void RestoreCurrent(Activity? current, Activity? introduced)
+    {
+        Activity.Current = current;
+
+        // A listener or a concurrent operation can stop a previously live caller. The public setter
+        // refuses stopped activities. If it could not restore the caller, clear the activity this
+        // operation introduced instead of leaving it attached to the caller's context.
+        if (current is { IsStopped: true }
+            && !ReferenceEquals(current, introduced)
+            && ReferenceEquals(Activity.Current, introduced))
+        {
+            Activity.Current = null;
+        }
+    }
 }
