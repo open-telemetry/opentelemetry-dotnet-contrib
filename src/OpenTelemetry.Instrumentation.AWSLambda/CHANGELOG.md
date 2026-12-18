@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * **Breaking Change** Exception messages are no longer exported as the span
   status description, and `exception` events are no longer recorded by default,
   as they can contain data from the function input. Set the new
