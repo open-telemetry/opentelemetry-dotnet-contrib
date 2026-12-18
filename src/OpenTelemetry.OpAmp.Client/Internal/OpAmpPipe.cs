@@ -14,6 +14,8 @@ namespace OpenTelemetry.OpAmp.Client.Internal;
 
 internal sealed class OpAmpPipe : IDisposable
 {
+    internal const int MaxConsecutiveSynchronousSends = 64;
+
     private static readonly byte[] EmptyInstanceUid = new byte[16];
 
     private readonly IOpAmpTransport transport;
@@ -37,9 +39,9 @@ internal sealed class OpAmpPipe : IDisposable
     private bool hasAccumulatedData;
     private long pendingMessageBytes;
     private ByteString? assignedInstanceUid;
-    private Task? flushTask;
     private long framesBuilt;
     private long framesCompleted;
+    private Task drainTask = Task.CompletedTask;
 
     public OpAmpPipe(OpAmpClientSettings settings, FrameProcessor processor)
         : this(settings, processor, ConstructTransport(settings, processor))
@@ -57,6 +59,17 @@ internal sealed class OpAmpPipe : IDisposable
         this.frameHandler = new(this.OnServerFrameReceived);
         this.processor.Subscribe(this.frameHandler);
         this.applyAssignedInstanceUid = this.ApplyAssignedInstanceUid;
+    }
+
+    internal Task DrainTask
+    {
+        get
+        {
+            lock (this.frameLock)
+            {
+                return this.drainTask;
+            }
+        }
     }
 
     public async Task StartAsync(CancellationToken token = default)
@@ -281,45 +294,42 @@ internal sealed class OpAmpPipe : IDisposable
         }
     }
 
-    private bool HasDataToSendLocked()
-        => this.hasAccumulatedData || this.pendingFrames.Count > 0;
-
-    private Task? TryStartFlushLocked(CancellationToken token)
+    private AgentToServer? DequeueNextMessageLocked()
     {
-        if (this.isDisposed || !this.HasDataToSendLocked())
+        if (this.pendingFrames.Count > 0)
         {
-            return null;
+            var pending = this.pendingFrames.Dequeue();
+            this.pendingMessageBytes -= pending.Bytes;
+            return pending.Message;
         }
 
-        if (this.isBusy)
+        if (this.hasAccumulatedData)
         {
-            return null;
+            var message = this.currentFrame.Build();
+            this.framesBuilt++;
+            this.hasAccumulatedData = false;
+            return message;
+        }
+
+        return null;
+    }
+
+    private void TryStartFlushLocked(CancellationToken token)
+    {
+        if (this.isDisposed || this.isBusy || this.DequeueNextMessageLocked() is not { } firstMessage)
+        {
+            return;
         }
 
         this.isBusy = true;
 
-        AgentToServer message;
-        if (this.pendingFrames.Count > 0)
-        {
-            var pending = this.pendingFrames.Dequeue();
-            message = pending.Message;
-            this.pendingMessageBytes -= pending.Bytes;
-        }
-        else
-        {
-            message = this.currentFrame.Build();
-            this.framesBuilt++;
-            this.hasAccumulatedData = false;
-        }
-
-        // Always dispatch asynchronously so a synchronously completing transport cannot
-        // recursively drain the queue and eventually overflow the call stack. The send task
-        // must start even when token is canceled so SendMessageAsync can release the busy state.
-        this.flushTask = Task.Run(
-            () => this.SendMessageAsync(message, token),
+        // Start a single background drain loop for this burst so a synchronously completing
+        // transport cannot overflow the call stack and queued frames do not pay a Task.Run
+        // dispatch per message. The drain task must start even when token is canceled so it
+        // can release the busy state.
+        this.drainTask = Task.Run(
+            () => this.DrainMessagesAsync(firstMessage, token),
             CancellationToken.None);
-
-        return this.flushTask;
     }
 
     private void CompleteFlushWaitersLocked()
@@ -332,25 +342,75 @@ internal sealed class OpAmpPipe : IDisposable
         }
     }
 
-    private async Task SendMessageAsync(AgentToServer message, CancellationToken token)
+    private async Task DrainMessagesAsync(AgentToServer firstMessage, CancellationToken token)
     {
+        var message = firstMessage;
+        var consecutiveSyncSends = 0;
+
         try
         {
-            OpAmpClientEventSource.Log.SendingMessage();
+            while (true)
+            {
+                var completedSynchronously = true;
 
-            await this.transport.SendAsync(message, token, this.applyAssignedInstanceUid)
-                .ConfigureAwait(false);
+                try
+                {
+                    OpAmpClientEventSource.Log.SendingMessage();
+
+                    // HTTP sends include synchronous response dispatch. Keep the slot busy until
+                    // every listener has returned so later responses cannot overtake this one.
+                    var sendTask = this.transport.SendAsync(message, token, this.applyAssignedInstanceUid);
+                    completedSynchronously = sendTask.IsCompleted;
+                    await sendTask.ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    try
+                    {
+                        OpAmpClientEventSource.Log.SendMessageException(ex);
+                    }
+                    catch
+                    {
+                        // Isolate diagnostic logging failures so frame completion and draining still run.
+                    }
+                }
+
+                consecutiveSyncSends = completedSynchronously ? consecutiveSyncSends + 1 : 0;
+
+                lock (this.frameLock)
+                {
+                    this.framesCompleted++;
+                    this.CompleteFlushWaitersLocked();
+
+                    if (this.isDisposed || this.DequeueNextMessageLocked() is not { } nextMessage)
+                    {
+                        this.isBusy = false;
+                        return;
+                    }
+
+                    if (consecutiveSyncSends >= MaxConsecutiveSynchronousSends)
+                    {
+                        // Yield the thread-pool worker after a bounded synchronous batch while
+                        // keeping isBusy reserved so ordering is preserved and other work is not starved.
+                        this.drainTask = Task.Run(
+                            () => this.DrainMessagesAsync(nextMessage, token),
+                            CancellationToken.None);
+                        return;
+                    }
+
+                    message = nextMessage;
+                }
+            }
         }
-        catch (Exception ex)
+        catch
         {
-            OpAmpClientEventSource.Log.SendMessageException(ex);
-        }
-        finally
-        {
-            // HTTP sends include synchronous response dispatch. Keep the slot busy until
-            // every listener has returned so later responses cannot overtake this one.
-            this.ReleaseBusy();
-            this.TryFlush(token);
+            lock (this.frameLock)
+            {
+                this.isBusy = false;
+                this.CompleteFlushWaitersLocked();
+            }
+
+            throw;
         }
     }
 
@@ -394,15 +454,6 @@ internal sealed class OpAmpPipe : IDisposable
         lock (this.frameLock)
         {
             this.assignedInstanceUid = instanceUid;
-        }
-    }
-
-    private void ReleaseBusy()
-    {
-        lock (this.frameLock)
-        {
-            this.isBusy = false;
-            this.framesCompleted++;
         }
     }
 
