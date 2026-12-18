@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.6.0-alpha.3
+## 0.7.0-alpha.1
 
 Released 2026-Dec-18
 
