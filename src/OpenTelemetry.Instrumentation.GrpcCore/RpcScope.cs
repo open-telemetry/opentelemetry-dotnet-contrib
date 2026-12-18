@@ -47,6 +47,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     private Activity? activity;
 
+    private object? requestEventGate;
+
     /// <summary>
     /// The complete flag.
     /// </summary>
@@ -97,6 +99,16 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     protected string FullServiceName { get; }
 
     /// <summary>
+    /// Gets the activity owned by this scope.
+    /// </summary>
+    protected Activity? RpcActivity => this.activity;
+
+    /// <summary>
+    /// Gets a value indicating whether a span still needs its terminal status.
+    /// </summary>
+    protected bool HasOpenActivity => this.activity is not null && Volatile.Read(ref this.complete) == 0;
+
+    /// <summary>
     /// Records a request message.
     /// </summary>
     /// <param name="request">The request.</param>
@@ -106,7 +118,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
 
         this.requestMessageCounter++;
 
-        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents)
+        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents
+            || (this.requestEventGate is not null && !this.HasOpenActivity))
         {
             return;
         }
@@ -138,18 +151,46 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         }
     }
 
-    /// <summary>
-    /// Completes the RPC.
-    /// </summary>
-    public void Complete()
+    // Claim the activity before adding the message so a response that arrives after
+    // disposal's fallback cannot add an event to a span that has already stopped.
+    public void CompleteUnaryResponse(TResponse response)
     {
-        if (this.activity == null)
+        Guard.ThrowIfNull(response);
+        if (this.activity is null || !this.TryMarkAsCompleted())
         {
             return;
         }
 
-        // The overall Span status should remain unset however the grpc status code attribute is required
-        this.StopActivity((int)StatusCode.OK);
+        try
+        {
+            this.RecordResponse(response);
+        }
+        catch (Exception exception)
+        {
+            var statusCode = exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown;
+            this.CompleteWithException(exception, statusCode, markAsCompleted: false);
+            throw;
+        }
+
+        this.StopActivity((int)StatusCode.OK, markAsCompleted: false);
+    }
+
+    /// <summary>
+    /// Completes a successful RPC.
+    /// </summary>
+    public void Complete()
+        => this.Complete(StatusCode.OK);
+
+    /// <summary>
+    /// Completes the RPC with the assigned gRPC status.
+    /// </summary>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    public void Complete(StatusCode statusCode)
+    {
+        if (this.activity != null)
+        {
+            this.StopActivity((int)statusCode);
+        }
     }
 
     /// <summary>
@@ -160,12 +201,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         Guard.ThrowIfNull(exception);
 
-        if (this.activity == null)
-        {
-            return;
-        }
-
-        this.StopActivity(exception);
+        this.CompleteWithException(exception, exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown);
     }
 
     /// <inheritdoc/>
@@ -178,6 +214,63 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
 
         // If not already completed this will mark the Activity as cancelled.
         this.StopActivity((int)StatusCode.Cancelled);
+    }
+
+    /// <summary>
+    /// Restores an activity or clears the supplied replacement if restoration is rejected.
+    /// </summary>
+    /// <param name="activityToRestore">The activity originally current in this execution context.</param>
+    /// <param name="activityToClear">The activity to clear if it remains current after restoration.</param>
+    protected static void RestoreActivity(Activity? activityToRestore, Activity? activityToClear)
+    {
+        if (Activity.Current == activityToRestore)
+        {
+            return;
+        }
+
+        if (activityToRestore is not { IsStopped: true })
+        {
+            Activity.Current = activityToRestore;
+        }
+
+        // The setter may reject an activity that stops during restoration.
+        // Leave an activity chosen by a CurrentChanged observer during successful restoration.
+        if (activityToClear is not null &&
+            Activity.Current == activityToClear &&
+            activityToRestore is { IsStopped: true })
+        {
+            Activity.Current = null;
+        }
+    }
+
+    /// <summary>
+    /// Records a failed RPC with a known terminal status.
+    /// </summary>
+    /// <param name="exception">The exception.</param>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    /// <param name="markAsCompleted">Whether to claim completion before recording the exception.</param>
+    protected void CompleteWithException(Exception exception, StatusCode statusCode, bool markAsCompleted = true)
+    {
+        if (this.activity is null || (markAsCompleted && !this.TryMarkAsCompleted()))
+        {
+            return;
+        }
+
+        try
+        {
+            if (this.activity.IsAllDataRequested && this.recordException)
+            {
+                this.activity.AddException(exception);
+            }
+        }
+        catch (Exception observerError)
+        {
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("exception recording", observerError);
+        }
+        finally
+        {
+            this.StopActivity((int)statusCode, markAsCompleted: false);
+        }
     }
 
     /// <summary>
@@ -223,8 +316,14 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// Sets the activity for this RPC scope. Should only be called once.
     /// </summary>
     /// <param name="activity">The activity.</param>
-    protected void SetActivity(Activity? activity)
+    /// <param name="synchronizeRequestEvents">Whether request events can race a completion fallback.</param>
+    protected void SetActivity(Activity? activity, bool synchronizeRequestEvents = false)
     {
+        if (synchronizeRequestEvents && this.recordMessageEvents && activity is not null)
+        {
+            this.requestEventGate = new();
+        }
+
         this.activity = activity;
 
         if (activity != null && GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
@@ -260,7 +359,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     // See https://github.com/grpc/grpc/blob/v1.76.0/doc/naming.md.
     private static void AddServerTagsFromTarget(List<KeyValuePair<string, object?>> tags, string target)
     {
-        var colon = target.IndexOf(':');
+        var colon = target.AsSpan().IndexOf(':');
         var scheme = colon > 0 ? target.Substring(0, colon) : null;
         var rest = target.Substring(colon + 1);
 
@@ -291,12 +390,12 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             case "ipv4":
             case "ipv6":
                 if (string.Equals(scheme, "ipv6", StringComparison.Ordinal) &&
-                    !rest.StartsWith("[", StringComparison.Ordinal))
+                    (rest.Length == 0 || rest[0] != '['))
                 {
                     rest = $"[{rest}]";
                 }
 
-                if (rest.IndexOf(',') < 0 && TryAddServerTags(tags, rest))
+                if (rest.AsSpan().IndexOf(',') < 0 && TryAddServerTags(tags, rest))
                 {
                     return;
                 }
@@ -347,44 +446,37 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             this.activity.SetTag(SemanticConventions.AttributeErrorType, grpcStatusName);
         }
 
-        // Stopping an Activity makes the Activity that was current when it was started the current one.
-        // The Activity of a client RPC is not left as the current one and the call may be completed or
-        // disposed by a different operation than the one that started it, so unless the Activity of the
-        // RPC is the current one, keep the current Activity of the execution context it is stopped on.
+        // Stop restores the activity that was current when the RPC started. If the RPC
+        // completes on another operation, preserve that operation's current activity.
         var current = Activity.Current;
-
-        this.activity.Stop();
-
-        if (current != this.activity && current != Activity.Current)
+        try
         {
-            // An Activity that has been stopped cannot be made the current one again.
-            Activity.Current = current is { IsStopped: true } ? null : current;
+            this.activity.Stop();
         }
-    }
-
-    /// <summary>
-    /// Stops the activity.
-    /// </summary>
-    /// <param name="exception">The exception.</param>
-    private void StopActivity(Exception exception)
-    {
-        if (!this.TryMarkAsCompleted() || this.activity is null)
+        catch (Exception observerError)
         {
-            return;
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity stop", observerError);
         }
-
-        var grpcStatusCode = exception is RpcException rpcException
-            ? rpcException.StatusCode
-            : StatusCode.Unknown;
-
-        if (this.activity.IsAllDataRequested && this.recordException)
+        finally
         {
-            this.activity.AddException(exception);
+            try
+            {
+                var afterStop = Activity.Current;
+                if (current != this.activity)
+                {
+                    RestoreActivity(current, afterStop);
+                }
+                else if (afterStop == this.activity)
+                {
+                    // A throwing stop observer can prevent Stop from clearing the RPC span.
+                    Activity.Current = null;
+                }
+            }
+            catch (Exception observerError)
+            {
+                GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity restoration", observerError);
+            }
         }
-
-        // Defer to StopActivity to apply the span-kind specific status rules so that, for example,
-        // server spans do not report an error status for status codes the conventions consider successful.
-        this.StopActivity((int)grpcStatusCode, markAsCompleted: false);
     }
 
     /// <summary>
@@ -392,7 +484,17 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     /// <returns>Returns <c>true</c> if marked as completed successfully.</returns>
     private bool TryMarkAsCompleted()
-        => Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    {
+        if (this.requestEventGate is { } gate)
+        {
+            lock (gate)
+            {
+                return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+            }
+        }
+
+        return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    }
 
     /// <summary>
     /// Atomically reserves one of the message events allowed for the RPC.
@@ -451,11 +553,40 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             new("name", "message"),
             new(SemanticConventions.AttributeMessageType, sent ? "SENT" : "RECEIVED"),
             new(SemanticConventions.AttributeMessageId, request ? this.requestMessageCounter : this.responseMessageCounter),
-
-            // The compressed size is not set, because an interceptor sees the message before compression.
-            new(SemanticConventions.AttributeMessageUncompressedSize, message.CalculateSize()),
         ]);
 
-        this.activity.AddEvent(new ActivityEvent(eventName, default, attributes));
+        int? uncompressedSize = null;
+        try
+        {
+            uncompressedSize = message.CalculateSize();
+        }
+        catch (Exception)
+        {
+            // A custom marshaller can process the message independently of CalculateSize.
+            // Keep the event and leave the RPC result to the application and transport.
+        }
+
+        if (uncompressedSize is { } size)
+        {
+            attributes.Add(SemanticConventions.AttributeMessageUncompressedSize, size);
+        }
+
+        var messageEvent = new ActivityEvent(eventName, default, attributes);
+        if (request && this.requestEventGate is { } gate)
+        {
+            // Serialize publication with the completion claim. Custom message sizing
+            // stays outside the gate so it cannot delay cancellation of the span.
+            lock (gate)
+            {
+                if (this.complete == 0)
+                {
+                    this.activity.AddEvent(messageEvent);
+                }
+            }
+
+            return;
+        }
+
+        this.activity.AddEvent(messageEvent);
     }
 }
