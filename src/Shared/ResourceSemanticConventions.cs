@@ -21,7 +21,7 @@ internal static class ResourceSemanticConventions
     public const string AttributeFaasName = "faas.name";
     public const string AttributeFaasId = "faas.id";
     public const string AttributeFaasVersion = "faas.version";
-    public const string AttributeFaasInstance = "faas.instance";
+    public const string AttributeFaasInstanceId = "faas.instance.id";
 
     public const string AttributeK8sCluster = "k8s.cluster.name";
     public const string AttributeK8sNamespace = "k8s.namespace.name";
