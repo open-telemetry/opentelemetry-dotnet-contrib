@@ -2327,10 +2327,11 @@ public class FileBlobProviderTests
         using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
-        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var blob));
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 1, out var blob));
         var leasePath = ((FileBlob)blob).FullPath;
 
         // Another process expires the lease, and removes the blob once it has processed it, which this process does not see
+        Thread.Sleep(50);
         File.Delete(leasePath);
         File.Delete(Assert.Single(GetOwnerFiles(temp.Path, leasePath)));
 
@@ -2566,39 +2567,58 @@ public class FileBlobProviderTests
     }
 
     [Fact]
-    public void RetireExpiredLeases_LeaseHasExpiredAndProviderWasDisposed_ReleasesProcessFile()
+    public void RetireExpiredLeases_LeasesHaveExpiredAndProviderWasDisposed_ReleasesProcessFile()
     {
         using var temp = new StorageDirectory();
 
-        string leasePath;
-
         using (var provider = new FileBlobProvider(temp.Path))
         {
-            Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var created));
-            leasePath = ((FileBlob)created).FullPath;
+            Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out _));
         }
 
-        // The lease has not expired, so it is kept
-        PersistentStorageHelper.RetireExpiredLeases();
+        // The lease has not expired, so the file stays locked
+        PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow);
         Assert.Single(Directory.GetFiles(temp.Path, "*.process"));
-        Assert.Single(GetOwnerFiles(temp.Path, leasePath));
+        Assert.Single(Directory.GetFiles(temp.Path, "*.owner"));
 
-        // The lease expires, which is shown by the time in its name
-        var owner = Assert.Single(GetOwnerFiles(temp.Path, leasePath));
-        var suffix = Path.GetFileName(owner).Substring(Path.GetFileName(leasePath).Length);
-        var blobName = Path.GetFileName(leasePath).Split('@')[0];
-        var expiry = PersistentStorageHelper.FormatTimestamp(DateTime.UtcNow.AddMinutes(-1));
-        var expired = Path.Combine(temp.Path, blobName + "@" + expiry + ".lock");
-
-        File.Move(leasePath, expired);
-        File.Move(owner, expired + suffix);
-
-        PersistentStorageHelper.RetireExpiredLeases();
+        PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow.AddMinutes(2));
 
         // The file that was locked no longer is, so that the directory can be removed
         Assert.Empty(Directory.GetFiles(temp.Path, "*.process"));
         Assert.Empty(Directory.GetFiles(temp.Path, "*.owner"));
-        Assert.Empty(Directory.GetFiles(temp.Path, "*.lock"));
+        Directory.Delete(temp.Path, recursive: true);
+    }
+
+    [Fact]
+    public void RetireExpiredLeases_OneLeaseHasNotExpired_KeepsProcessFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 1, out _));
+        Assert.True(provider.TryCreateBlob([4, 5, 6], 60 * 60 * 1000, out _));
+
+        PersistentStorageHelper.RetireExpiredLeases(DateTime.UtcNow.AddMinutes(2));
+
+        Assert.Single(Directory.GetFiles(temp.Path, "*.process"));
+    }
+
+    [Fact]
+    public void Maintenance_NoOwnerFilesAreSeenForLeaseThatIsActive_KeepsProcessFile()
+    {
+        using var temp = new StorageDirectory();
+        using var provider = new FileBlobProvider(temp.Path);
+
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 60 * 60 * 1000, out var blob));
+        var leasePath = ((FileBlob)blob).FullPath;
+
+        // The path refers to a directory that does not have the owner files of the leases that were taken, such as if a
+        // link to the directory was changed, which does not show that the leases have ended
+        File.Delete(Assert.Single(GetOwnerFiles(temp.Path, leasePath)));
+
+        PersistentStorageHelper.RemoveExpiredBlobs(temp.Path, 172800000, 60000);
+
+        Assert.Single(Directory.GetFiles(temp.Path, "*.process"));
     }
 
     [Fact]
@@ -2770,8 +2790,9 @@ public class FileBlobProviderTests
         using var temp = new StorageDirectory();
         using var provider = new FileBlobProvider(temp.Path);
 
-        Assert.True(provider.TryCreateBlob([1, 2, 3], 60_000, out var first));
-        Assert.True(provider.TryCreateBlob([4, 5, 6], 60_000, out var second));
+        Assert.True(provider.TryCreateBlob([1, 2, 3], 1, out var first));
+        Assert.True(provider.TryCreateBlob([4, 5, 6], 1, out var second));
+        Thread.Sleep(50);
         var firstPath = ((FileBlob)first).FullPath;
         var secondPath = ((FileBlob)second).FullPath;
 

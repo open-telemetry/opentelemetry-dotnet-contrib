@@ -735,71 +735,68 @@ internal static class PersistentStorageHelper
                 ReferenceEquals(current, own) &&
                 own.Changes == changes + ownRemoved)
             {
-                own.Leases = ownFiles;
-
-                if (ownFiles == 0)
+                // The path may refer to another directory than the one the leases were taken in, such as if it is a
+                // link that has since been changed, in which case none of their owner files would be seen, so the lock
+                // is kept for as long as any lease that was taken is still active
+                if (ownFiles > 0 || !HasActiveLeases(own, DateTime.UtcNow))
                 {
-                    ReleaseProcessFile(directory, own);
+                    own.Leases = ownFiles;
+
+                    if (ownFiles == 0)
+                    {
+                        ReleaseProcessFile(directory, own);
+                    }
                 }
             }
         }
     }
 
     /// <summary>
-    /// Retires the leases of this process that have expired, and the files that were kept locked for them, in
-    /// every directory that it has leases in.
+    /// Retires the files that are kept locked for leases of this process that have all expired, which is known from
+    /// the leases that it took, and so does not depend on the directories they were taken in, which may since have
+    /// been replaced or removed.
     /// </summary>
     internal static void RetireExpiredLeases()
-    {
-        List<KeyValuePair<string, string>> directories;
+        => RetireExpiredLeases(DateTime.UtcNow);
 
+    /// <summary>
+    /// Retires the files that are kept locked for leases of this process that have all expired at the specified time.
+    /// </summary>
+    /// <param name="now">The time to retire the leases that have expired at.</param>
+    internal static void RetireExpiredLeases(DateTime now)
+    {
         lock (ProcessFilesSync)
         {
-            directories =
-            [
-                .. ProcessFiles.Select(pair => new KeyValuePair<string, string>(pair.Key, pair.Value.Token)),
-            ];
-        }
-
-        foreach (var pair in directories)
-        {
-            try
+            foreach (var pair in ProcessFiles.ToList())
             {
-                if (!Directory.Exists(pair.Key))
+                var process = pair.Value;
+                var expired = process.Deadlines.Where(lease => lease.Value <= now).Select(lease => lease.Key).ToList();
+
+                foreach (var ownerPath in expired)
+                {
+                    process.Deadlines.Remove(ownerPath);
+                }
+
+                if (HasActiveLeases(process, now))
                 {
                     continue;
                 }
 
-                var now = DateTime.UtcNow;
-                var owned = new DirectoryInfo(pair.Key).EnumerateFiles("*." + pair.Value + OwnerExtension);
+                // Nothing the process took is still held, so nothing needs the file to be locked, which would stop the
+                // directory from being removed, and others may take the leases that have expired in any case
+                process.Stream.Dispose();
+                ProcessFiles.Remove(pair.Key);
 
-                foreach (var file in owned)
+                // The files are named with the token of the process, so they are no one else's if the path is not
+                // the same, and are otherwise removed when the storage is maintained
+                foreach (var ownerPath in expired)
                 {
-                    if (IsOwnerFile(file, out var leaseName, out var token) &&
-                        string.Equals(token, pair.Value, StringComparison.Ordinal))
-                    {
-                        var leasePath = Path.Combine(pair.Key, leaseName);
-
-                        if (File.Exists(leasePath))
-                        {
-                            RemoveExpiredLease(now, leasePath);
-                        }
-                    }
+                    TryDeleteFile(ownerPath);
                 }
 
-                RemoveOrphanedOwnerFiles(pair.Key);
+                TryDeleteFile(process.FilePath);
             }
-            catch (Exception ex)
-            {
-                PersistentStorageEventSource.Log.PersistentStorageException(
-                    nameof(PersistentStorageHelper),
-                    "Could not retire expired leases",
-                    ex);
-            }
-        }
 
-        lock (ProcessFilesSync)
-        {
             // Nothing is left to do once the process has no files that are locked
             if (ProcessFiles.Count == 0)
             {
@@ -1690,6 +1687,7 @@ internal static class PersistentStorageHelper
 
             process.Leases++;
             process.Changes++;
+            process.Deadlines[ownerPath] = GetDateTimeFromLeaseName(leasePath);
 
             return ownerPath;
         }
@@ -1725,6 +1723,7 @@ internal static class PersistentStorageHelper
             // The file that is locked is no longer of any use once the last lease that it was for has gone, and
             // would otherwise stop the directory being removed, or be left behind, for each directory that is used
             process.Changes++;
+            process.Deadlines.Remove(ownerPath);
 
             if (--process.Leases <= 0)
             {
@@ -1744,6 +1743,9 @@ internal static class PersistentStorageHelper
             ReleaseProcessFile(directory, process);
         }
     }
+
+    private static bool HasActiveLeases(ProcessFile process, DateTime now)
+        => process.Deadlines.Values.Any(deadline => deadline > now);
 
     private static void ReleaseProcessFile(string directory, ProcessFile process)
     {
@@ -2428,5 +2430,12 @@ internal static class PersistentStorageHelper
         /// Access is synchronized using <see cref="ProcessFilesSync"/>.
         /// </summary>
         public long Changes { get; set; }
+
+        /// <summary>
+        /// Gets the time that each lease that the process has taken expires, by the path of its owner file, which is
+        /// known without looking at the directory, whose path may since have come to refer to another one.
+        /// Access is synchronized using <see cref="ProcessFilesSync"/>.
+        /// </summary>
+        public Dictionary<string, DateTime> Deadlines { get; } = new(StringComparer.Ordinal);
     }
 }
