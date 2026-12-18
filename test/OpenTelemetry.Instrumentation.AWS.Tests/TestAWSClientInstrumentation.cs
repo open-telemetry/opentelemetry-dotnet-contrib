@@ -1238,6 +1238,62 @@ public class TestAWSClientInstrumentation : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("json")]
+    [InlineData("JSON")]
+#if NETFRAMEWORK
+    public void TestSNSPublishJsonMessageNotInjected(string messageStructure)
+#else
+    public async Task TestSNSPublishJsonMessageNotInjected(string messageStructure)
+#endif
+    {
+        // SNS does not deliver the message attributes of JSON messages, so they cannot carry the span's context.
+        var exportedItems = new List<Activity>();
+        Dictionary<string, Amazon.SimpleNotificationService.Model.MessageAttributeValue>? sent = null;
+        var request = new Amazon.SimpleNotificationService.Model.PublishRequest
+        {
+            TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+            Message = """{ "default": "Hello" }""",
+            MessageStructure = messageStructure,
+        };
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build())
+        {
+            using var sns = new AmazonSimpleNotificationServiceClient(
+                new AnonymousAWSCredentials(),
+                RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(sns, httpRequest =>
+            {
+                var sentRequest = (Amazon.SimpleNotificationService.Model.PublishRequest)httpRequest.SentRequest!;
+                sent = sentRequest.MessageAttributes;
+                return CustomResponses.Create(
+                    """
+                    <PublishResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                      <PublishResult><MessageId>567910cd-659e-55d4-bc19-f29d9g3b2378</MessageId></PublishResult>
+                      <ResponseMetadata>
+                        <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                      </ResponseMetadata>
+                    </PublishResponse>
+                    """,
+                    "fakerequ-esti-dfak-ereq-uestidfakere",
+                    "extended-request-id",
+                    true)(httpRequest);
+            });
+#if NETFRAMEWORK
+            sns.Publish(request);
+#else
+            await sns.PublishAsync(request, TestContext.Current.CancellationToken);
+#endif
+        }
+
+        Assert.Equal(ActivityKind.Client, Assert.Single(exportedItems, a => a.DisplayName == "SNS.Publish").Kind);
+        Assert.False(sent?.ContainsKey("traceparent") ?? false);
+    }
+
     // The injected attributes add 88 bytes to a message: traceparent (11 + 6 + 55) and the room kept
     // for tracestate (10 + 6).
     [Theory]

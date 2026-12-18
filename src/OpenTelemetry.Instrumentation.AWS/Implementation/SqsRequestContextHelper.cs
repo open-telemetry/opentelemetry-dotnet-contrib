@@ -64,9 +64,10 @@ internal class SqsRequestContextHelper
         switch (context.OriginalRequest)
         {
             case SendMessageRequest request:
-                // Assigning unchanged attributes back could overwrite those of a concurrent send of the request.
-                var sentAttributes = AddAttributes(request.MessageAttributes, AttributesFor(0));
-                if (!ReferenceEquals(sentAttributes, request.MessageAttributes))
+                // Read once: assigning unchanged attributes back could overwrite those of a concurrent send.
+                var existingAttributes = request.MessageAttributes;
+                var sentAttributes = AddAttributes(existingAttributes, AttributesFor(0));
+                if (!ReferenceEquals(sentAttributes, existingAttributes))
                 {
                     request.MessageAttributes = sentAttributes;
                 }

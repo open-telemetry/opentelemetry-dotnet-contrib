@@ -38,9 +38,10 @@
   ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
 
 * **Breaking Change**: With semantic conventions v1.45.0 or later,
-  `SQS.SendMessage` and `SNS.Publish` inject nothing into a message without
-  room for the propagated attributes and `tracestate`, such as one with nine
-  attributes, and no longer inject baggage added when the span starts.
+  `SQS.SendMessage` and `SNS.Publish` inject nothing into a JSON SNS message or
+  a message without room for the propagated attributes and `tracestate`, such
+  as one with nine attributes, and no longer inject baggage added when the span
+  starts.
   ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
 
 ## 1.21.0

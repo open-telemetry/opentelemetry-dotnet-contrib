@@ -168,18 +168,18 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
                 KeepWithinSizeLimits(canInjectMessages);
                 break;
             case SNS.PublishRequest publishRequest:
-                canInjectMessages = [AddSnsMessage(publishRequest.MessageAttributes)];
+                canInjectMessages =
+                [
+                    AddSnsMessage(publishRequest.MessageAttributes) && !IsJson(publishRequest.MessageStructure),
+                ];
                 break;
             case SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries }:
                 canInjectMessages = new bool[entries.Count];
                 for (var i = 0; i < entries.Count; i++)
                 {
-                    // SNS only delivers the message attributes of messages with a string structure, so JSON
-                    // messages cannot take the injected attributes.
-                    // See https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html.
                     canInjectMessages[i] = entries[i] is { } entry
                         && AddSnsMessage(entry.MessageAttributes)
-                        && !string.Equals(entry.MessageStructure, "json", StringComparison.OrdinalIgnoreCase);
+                        && !IsJson(entry.MessageStructure);
                 }
 
                 KeepWithinSizeLimits(canInjectMessages);
@@ -258,6 +258,12 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
             }
         }
     }
+
+    // SNS only delivers the message attributes of messages with a string structure, so JSON messages
+    // cannot take the injected attributes.
+    // See https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html.
+    private static bool IsJson(string? messageStructure)
+        => string.Equals(messageStructure, "json", StringComparison.OrdinalIgnoreCase);
 
     // Gets the size of each message of a batch, by index, as SQS or SNS counts it.
     private static long[] GetMessageSizes(AmazonWebServiceRequest request) => request switch
