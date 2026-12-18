@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.0.0-beta.22
+
+Released 2026-Dec-18
+
 * Isolated new inbound RPCs from ambient activity and baggage, including
   ThreadLocal baggage across awaits. With no valid incoming trace context, a
   span created at the inbound boundary starts a new trace. The propagation
