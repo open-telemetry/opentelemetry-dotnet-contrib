@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-* Isolated inbound RPCs from startup activity and baggage, including
-  ThreadLocal baggage across awaits.
+* Isolated new inbound RPCs from ambient activity and baggage, including
+  ThreadLocal baggage across awaits. With no valid incoming trace context, a
+  span created at the inbound boundary starts a new trace.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
-* Fixed trace context and baggage propagation through repeated metadata and
-  reused client headers, including when the GrpcCore source has no listeners or
-  a client span is dropped.
+* Replaced caller-supplied propagation fields when creating a client span and
+  fixed propagation through repeated metadata and reused headers. Existing
+  propagation metadata takes precedence when a client span is dropped or the
+  GrpcCore source has no listeners.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 * Preserved the caller's current activity during async client calls and
