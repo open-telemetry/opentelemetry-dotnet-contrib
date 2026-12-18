@@ -148,6 +148,30 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         }
     }
 
+    // Claim the activity before adding the message so a response that arrives after
+    // disposal's fallback cannot add an event to a span that has already stopped.
+    public void CompleteUnaryResponse(TResponse response)
+    {
+        Guard.ThrowIfNull(response);
+        if (this.activity is null || !this.TryMarkAsCompleted())
+        {
+            return;
+        }
+
+        try
+        {
+            this.RecordResponse(response);
+        }
+        catch (Exception exception)
+        {
+            var statusCode = exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown;
+            this.CompleteWithException(exception, statusCode, markAsCompleted: false);
+            throw;
+        }
+
+        this.StopActivity((int)StatusCode.OK, markAsCompleted: false);
+    }
+
     /// <summary>
     /// Completes a successful RPC.
     /// </summary>
@@ -221,9 +245,10 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     /// <param name="exception">The exception.</param>
     /// <param name="statusCode">The final gRPC status code.</param>
-    protected void CompleteWithException(Exception exception, StatusCode statusCode)
+    /// <param name="markAsCompleted">Whether to claim completion before recording the exception.</param>
+    protected void CompleteWithException(Exception exception, StatusCode statusCode, bool markAsCompleted = true)
     {
-        if (this.activity is null || !this.TryMarkAsCompleted())
+        if (this.activity is null || (markAsCompleted && !this.TryMarkAsCompleted()))
         {
             return;
         }

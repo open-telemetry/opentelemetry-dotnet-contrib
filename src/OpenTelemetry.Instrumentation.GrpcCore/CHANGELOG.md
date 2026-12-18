@@ -14,8 +14,9 @@
 * Preserved the caller's current activity during async client calls and
   disposed calls that fail before handoff. Recorded final client and server
   statuses, kept canceled responses canceled, and forwarded cancellable stream
-  writes on supported runtimes. Preserved RPC outcomes when message sizing or
-  activity completion observers fail.
+  writes on supported runtimes. Finished client spans when a disposed call's
+  response never settles. Preserved RPC outcomes when message sizing or activity
+  completion observers fail.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 ## 1.0.0-beta.21

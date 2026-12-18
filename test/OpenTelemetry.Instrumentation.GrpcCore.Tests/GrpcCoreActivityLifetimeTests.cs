@@ -490,6 +490,89 @@ public class GrpcCoreActivityLifetimeTests
         static Status GetTransportStatus() => new(StatusCode.DeadlineExceeded, string.Empty);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DisposingAClientCallWithAnUnsettledResponseEventuallyStopsItsSpan(bool clientStreaming, bool lateResponseFails)
+    {
+        using var caller = new Activity("dispose caller").Start();
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags, RecordMessageEvents = true });
+        var response = new TaskCompletionSource<ThrowingPayload>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var headers = Task.FromResult(new Metadata());
+        var payload = new ThrowingPayload(null);
+        var statusCalls = 0;
+
+        Task<ThrowingPayload> tracked;
+        if (clientStreaming)
+        {
+            using var call = interceptor.AsyncClientStreamingCall(
+                CreateContext(MethodType.ClientStreaming),
+                _ => new AsyncClientStreamingCall<ThrowingPayload, ThrowingPayload>(
+                    new TestClientStreamWriter(),
+                    response.Task,
+                    headers,
+                    GetStatus,
+                    static () => [],
+                    static () => { }));
+            tracked = call.ResponseAsync;
+        }
+        else
+        {
+            using var call = interceptor.AsyncUnaryCall(
+                payload,
+                CreateContext(MethodType.Unary),
+                (_, _) => new AsyncUnaryCall<ThrowingPayload>(
+                    response.Task,
+                    headers,
+                    GetStatus,
+                    static () => [],
+                    static () => { }));
+            tracked = call.ResponseAsync;
+        }
+
+        var lateFailure = new RpcException(new Status(StatusCode.DeadlineExceeded, string.Empty));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        try
+        {
+            Assert.Same(listener.Stopped, await Task.WhenAny(listener.Stopped, Task.Delay(TimeSpan.FromSeconds(5), timeout.Token)));
+            Assert.Same(caller, Activity.Current);
+            Assert.False(response.Task.IsCompleted);
+            Assert.False(tracked.IsCompleted);
+            Assert.Equal(0, Volatile.Read(ref statusCalls));
+            AssertTerminalStatus(listener, "CANCELLED");
+        }
+        finally
+        {
+            timeout.Cancel();
+            if (lateResponseFails)
+            {
+                response.SetException(lateFailure);
+                Assert.Same(lateFailure, await Assert.ThrowsAsync<RpcException>(() => tracked));
+            }
+            else
+            {
+                response.SetResult(payload);
+                Assert.Same(payload, await tracked);
+            }
+        }
+
+        AssertTerminalStatus(listener, "CANCELLED");
+
+        Assert.NotNull(listener.Activity);
+        Assert.DoesNotContain(listener.Activity.Events, candidate =>
+            candidate.Tags.Any(tag => tag.Key == "message.type" && (string?)tag.Value == "RECEIVED"));
+
+        Status GetStatus()
+        {
+            Interlocked.Increment(ref statusCalls);
+            throw new InvalidOperationException();
+        }
+    }
+
     [Fact]
     public async Task UnaryResponseObserverCanFinishAfterTheCallerSchedulerCloses()
     {

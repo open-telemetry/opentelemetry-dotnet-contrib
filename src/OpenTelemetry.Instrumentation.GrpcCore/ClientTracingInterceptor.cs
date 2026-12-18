@@ -103,7 +103,7 @@ public class ClientTracingInterceptor : Interceptor
                 responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.GetStatus));
+                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.ResponseAsync, responseContinuation.GetStatus));
         }
         catch (Exception e)
         {
@@ -144,7 +144,7 @@ public class ClientTracingInterceptor : Interceptor
                 responseHeaders,
                 responseContinuation.GetStatus,
                 responseContinuation.GetTrailers,
-                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.GetStatus));
+                () => rpcScope.DisposeUnaryResponse(responseContinuation, responseContinuation.ResponseAsync, responseContinuation.GetStatus));
         }
         catch (Exception e)
         {
@@ -238,8 +238,7 @@ public class ClientTracingInterceptor : Interceptor
         }
     }
 
-    // For unary responses, the native transport settles ResponseAsync after disposal.
-    // The response observer owns completion so cancellation requests do not hide the final status.
+    // Observe the transport response so cancellation requests do not hide its terminal status.
     private static Task<TResponse> RestoreCallerAndTrackResponse<TRequest, TResponse>(
         Task<TResponse> response,
         ClientRpcScope<TRequest, TResponse> scope,
@@ -278,8 +277,7 @@ public class ClientTracingInterceptor : Interceptor
 
                 try
                 {
-                    scope.RecordResponse(result);
-                    scope.Complete();
+                    scope.CompleteUnaryResponse(result);
                     return responseTask;
                 }
                 catch (Exception ex)
@@ -332,6 +330,8 @@ public class ClientTracingInterceptor : Interceptor
         where TRequest : class
         where TResponse : class
     {
+        private const int DisposedResponseGracePeriodMilliseconds = 1000;
+
         /// <summary>
         /// The parent activity.
         /// </summary>
@@ -339,6 +339,7 @@ public class ClientTracingInterceptor : Interceptor
 
         private int pendingResponseReads;
         private int responseStreamDisposed;
+        private int unaryDisposalFallbackScheduled;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ClientRpcScope{TRequest, TResponse}" /> class.
@@ -470,7 +471,7 @@ public class ClientTracingInterceptor : Interceptor
             this.CompleteWithException(exception, statusCode.Value);
         }
 
-        public void DisposeUnaryResponse(IDisposable call, Func<Status> getStatus)
+        public void DisposeUnaryResponse(IDisposable call, Task response, Func<Status> getStatus)
         {
             try
             {
@@ -481,6 +482,24 @@ public class ClientTracingInterceptor : Interceptor
                 // A custom interceptor can fail to dispose before settling its response.
                 this.CompleteAbandonedResponse(getStatus);
                 throw;
+            }
+
+            // Native disposal requests cancellation, and its status can arrive asynchronously.
+            // A wrapped call may never settle, so give the transport a bounded grace period.
+            if (this.HasOpenActivity && !response.IsCompleted &&
+                Interlocked.Exchange(ref this.unaryDisposalFallbackScheduled, 1) == 0)
+            {
+                if (ExecutionContext.IsFlowSuppressed())
+                {
+                    _ = this.CompleteUnsettledResponseAsync(response);
+                }
+                else
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        _ = this.CompleteUnsettledResponseAsync(response);
+                    }
+                }
             }
         }
 
@@ -606,6 +625,20 @@ public class ClientTracingInterceptor : Interceptor
 
             var fields = propagator.Fields;
             return fields is not null && !headers.Any(entry => fields.Contains(entry.Key, StringComparer.OrdinalIgnoreCase));
+        }
+
+        private async Task CompleteUnsettledResponseAsync(Task response)
+        {
+            using var timeout = new CancellationTokenSource();
+            await Task.WhenAny(response, Task.Delay(DisposedResponseGracePeriodMilliseconds, timeout.Token)).ConfigureAwait(false);
+            if (response.IsCompleted)
+            {
+                timeout.Cancel();
+            }
+            else
+            {
+                this.Complete(StatusCode.Cancelled);
+            }
         }
 
         private void CompleteAbandonedResponse(Func<Status> getStatus)
