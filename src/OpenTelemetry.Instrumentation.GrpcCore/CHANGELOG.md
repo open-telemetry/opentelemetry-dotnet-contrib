@@ -4,7 +4,8 @@
 
 * Isolated new inbound RPCs from ambient activity and baggage, including
   ThreadLocal baggage across awaits. With no valid incoming trace context, a
-  span created at the inbound boundary starts a new trace.
+  span created at the inbound boundary starts a new trace. The propagation
+  activity source includes the gRPC schema URL.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 * Replaced caller-supplied propagation fields when creating a client span and

@@ -9,7 +9,11 @@ namespace OpenTelemetry.Instrumentation.GrpcCore;
 // separate source so the propagation bridge does not notify legacy listeners.
 internal static class ServerPropagationActivity
 {
-    private static readonly ActivitySource Source = new(new ActivitySourceOptions("OpenTelemetry.Instrumentation.GrpcCore.Propagation"));
+    private static readonly ActivitySource Source = Trace.ActivitySourceFactory.Create(
+        typeof(ServerPropagationActivity),
+        GrpcCoreInstrumentation.SemanticConventionsVersion,
+        name: "OpenTelemetry.Instrumentation.GrpcCore.Propagation");
+
     private static readonly ActivityListener Listener = new()
     {
         ShouldListenTo = static source => ReferenceEquals(source, Source),

@@ -59,9 +59,12 @@ public class GrpcCoreServerSamplingTests
             Assert.False(GrpcCoreInstrumentation.ActivitySource.HasListeners());
             if (includeTrace)
             {
-                Assert.NotNull(Activity.Current);
-                Assert.False(Activity.Current.IsAllDataRequested);
-                Assert.True(Activity.Current.Recorded);
+                var bridge = Activity.Current;
+                Assert.NotNull(bridge);
+                Assert.Equal("OpenTelemetry.Instrumentation.GrpcCore.Propagation", bridge.Source.Name);
+                Assert.Equal("https://opentelemetry.io/schemas/1.45.0", bridge.Source.TelemetrySchemaUrl);
+                Assert.False(bridge.IsAllDataRequested);
+                Assert.True(bridge.Recorded);
                 using var handler = source.StartActivity("handler");
                 Assert.NotNull(handler);
                 Assert.Equal(TraceId, handler.TraceId.ToHexString());
