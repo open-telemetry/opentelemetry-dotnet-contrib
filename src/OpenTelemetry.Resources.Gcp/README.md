@@ -88,6 +88,9 @@ which Google Cloud Platform environment an application is running in.
 | cloud.availability_zone | auto          |
 | cloud.region            | auto          |
 | cloud.resource_id       | auto          |
+| faas.instance           | auto          |
+| faas.name               | auto          |
+| faas.version            | auto          |
 
 ### Google Cloud Run Jobs
 
@@ -99,6 +102,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.availability_zone      | auto          |
 | cloud.region                 | auto          |
 | cloud.resource_id            | auto          |
+| faas.instance                | auto          |
 | faas.name                    | auto          |
 | gcp.cloud_run.job.execution  | auto          |
 | gcp.cloud_run.job.task_index | auto          |
