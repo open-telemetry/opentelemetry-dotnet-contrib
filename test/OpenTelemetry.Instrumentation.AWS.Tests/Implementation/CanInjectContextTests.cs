@@ -88,7 +88,7 @@ public class CanInjectContextTests
             comparer => new Dictionary<string, SQS.MessageAttributeValue>(comparer),
             value => new SQS.MessageAttributeValue { DataType = "String", StringValue = value },
             SqsRequestContextHelper.CanInjectContext,
-            SqsRequestContextHelper.AddAttributes);
+            (context, attributes) => SqsRequestContextHelper.AddAttributes(context, attributes));
 
     private static (bool Predicted, bool Injected) EvaluateSns(Scenario scenario)
         => Evaluate(
@@ -97,7 +97,7 @@ public class CanInjectContextTests
             comparer => new Dictionary<string, SNS.MessageAttributeValue>(comparer),
             value => new SNS.MessageAttributeValue { DataType = "String", StringValue = value },
             SnsRequestContextHelper.CanInjectContext,
-            SnsRequestContextHelper.AddAttributes);
+            (context, attributes) => SnsRequestContextHelper.AddAttributes(context, attributes));
 
     private static (bool Predicted, bool Injected) Evaluate<TRequest, TValue>(
         Scenario scenario,

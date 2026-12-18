@@ -406,6 +406,48 @@ public class RequestContextHelperTests
         Assert.Equal(applicationValue, request.MessageAttributes["traceparent"].StringValue);
     }
 
+    [Fact]
+    public void SQS_AddAttributes_BatchWithNullEntries_NullsSkipped()
+    {
+        var attributes = AWSMessagingUtils.InjectIntoDictionary(CreatePropagationContext());
+        var entry = new SQS.SendMessageBatchRequestEntry();
+        var noEntries = new SQS.SendMessageBatchRequest { Entries = null };
+        var nullEntry = new SQS.SendMessageBatchRequest { Entries = [null!, entry] };
+
+        var nullEntryContext = new TestRequestContext(nullEntry, new TestRequest());
+        SqsRequestContextHelper.AddAttributes(new TestRequestContext(noEntries, new TestRequest()), attributes);
+        SqsRequestContextHelper.AddAttributes(nullEntryContext, attributes);
+
+        // The call sends its own copy of the request, and the application's request is unchanged.
+        var sent = Assert.IsType<SQS.SendMessageBatchRequest>(nullEntryContext.OriginalRequest);
+        Assert.Null(noEntries.Entries);
+        Assert.Null(sent.Entries[0]);
+        Assert.Equal($"00-{TraceId}-{ParentId}-00", sent.Entries[1].MessageAttributes["traceparent"].StringValue);
+        Assert.Null(entry.MessageAttributes);
+    }
+
+    [Fact]
+    public void SNS_AddAttributes_BatchWithNullEntries_NullsSkipped()
+    {
+        var attributes = AWSMessagingUtils.InjectIntoDictionary(CreatePropagationContext());
+        var entry = new SNS.PublishBatchRequestEntry();
+        var noEntries = new SNS.PublishBatchRequest { PublishBatchRequestEntries = null };
+        var nullEntry = new SNS.PublishBatchRequest { PublishBatchRequestEntries = [null!, entry] };
+
+        var nullEntryContext = new TestRequestContext(nullEntry, new TestRequest());
+        SnsRequestContextHelper.AddAttributes(new TestRequestContext(noEntries, new TestRequest()), attributes);
+        SnsRequestContextHelper.AddAttributes(nullEntryContext, attributes);
+
+        // The call sends its own copy of the request, and the application's request is unchanged.
+        var sent = Assert.IsType<SNS.PublishBatchRequest>(nullEntryContext.OriginalRequest);
+        Assert.Null(noEntries.PublishBatchRequestEntries);
+        Assert.Null(sent.PublishBatchRequestEntries[0]);
+        Assert.Equal(
+            $"00-{TraceId}-{ParentId}-00",
+            sent.PublishBatchRequestEntries[1].MessageAttributes["traceparent"].StringValue);
+        Assert.Null(entry.MessageAttributes);
+    }
+
     private static PropagationContext CreatePropagationContext(string parentSpanId = ParentId)
     {
         var traceId = ActivityTraceId.CreateFromString(TraceId.AsSpan());
