@@ -63,6 +63,9 @@ public class GrpcCoreClientHandoffTests
 
             Assert.Same(failure, exception);
             Assert.Equal(1, state.DisposeCount);
+#if NETFRAMEWORK
+            Assert.True(diagnostics.DidThrow);
+#endif
             Assert.NotNull(listener.Activity);
             Assert.True(listener.Activity.IsStopped);
             Assert.Equal(ActivityStatusCode.Error, listener.Activity.Status);
@@ -73,6 +76,26 @@ public class GrpcCoreClientHandoffTests
             Activity.CurrentChanged -= OnCurrentChanged;
         }
     }
+
+#if NETFRAMEWORK
+    [Fact]
+    public async Task CleanupEventListenerIgnoresEventsFromOtherThreads()
+    {
+        using var listener = new ThrowingCleanupEventListener();
+        var registeringThread = Environment.CurrentManagedThreadId;
+
+        await Task.Factory.StartNew(
+            () =>
+            {
+                Assert.NotEqual(registeringThread, Environment.CurrentManagedThreadId);
+                GrpcCoreInstrumentationEventSource.Log.CallHandoffCleanupFailed("test", "test");
+            },
+            TestContext.Current.CancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
+    }
+
+#endif
 
     [Fact]
     public async Task UnaryResponseStopsInTheRpcExecutionContextAfterAHealthyHandoff()
@@ -168,6 +191,10 @@ public class GrpcCoreClientHandoffTests
 #if NETFRAMEWORK
     private sealed class ThrowingCleanupEventListener : EventListener
     {
+        private readonly int registeringThread = Environment.CurrentManagedThreadId;
+
+        public bool DidThrow { get; private set; }
+
         protected override void OnEventSourceCreated(EventSource eventSource)
         {
             if (eventSource.Name == "OpenTelemetry-Instrumentation-GrpcCore")
@@ -178,8 +205,10 @@ public class GrpcCoreClientHandoffTests
 
         protected override void OnEventWritten(EventWrittenEventArgs eventData)
         {
-            if (eventData.EventId == 2)
+            // Handoff cleanup writes synchronously on the registering thread.
+            if (eventData.EventId == 2 && Environment.CurrentManagedThreadId == this.registeringThread)
             {
+                this.DidThrow = true;
                 throw new InvalidOperationException("The cleanup diagnostic listener failed.");
             }
         }
