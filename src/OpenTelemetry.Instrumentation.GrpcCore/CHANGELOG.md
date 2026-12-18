@@ -13,12 +13,13 @@
   GrpcCore source has no listeners.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
-* Preserved the caller's current activity during async client calls and
-  disposed calls that fail before handoff. Recorded final client and server
-  statuses, kept canceled responses canceled, and forwarded cancellable stream
-  writes on supported runtimes. Finished client spans when a disposed call's
-  response never settles. Preserved RPC outcomes when message sizing or activity
-  completion observers fail.
+* Fixed async client calls leaving their span as the current `Activity` when the
+  caller's activity had already stopped, which could make later calls children
+  of the previous call. Disposed calls that fail before handoff, recorded final
+  client and server statuses, kept canceled responses canceled, and forwarded
+  cancellable stream writes on supported runtimes. Finished client spans when a
+  disposed call's response never settles. Preserved RPC outcomes when message
+  sizing or activity completion observers fail.
   ([#TODO](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/TODO))
 
 ## 1.0.0-beta.21
