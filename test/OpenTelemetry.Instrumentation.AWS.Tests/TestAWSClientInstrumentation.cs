@@ -776,6 +776,7 @@ public class TestAWSClientInstrumentation : IDisposable
     [InlineData(SemanticConventionVersion.V1_29_0, null, null, ActivityKind.Client)]
     [InlineData(SemanticConventionVersion.V1_40_0, "messaging.system", "aws_sqs", ActivityKind.Client)]
     [InlineData(SemanticConventionVersion.V1_45_0, "messaging.system.name", "aws.sqs", ActivityKind.Producer)]
+    [InlineData(SemanticConventionVersion.V1_46_0, "messaging.system.name", "aws.sqs", ActivityKind.Producer)]
     [InlineData(SemanticConventionVersion.Latest, "messaging.system.name", "aws.sqs", ActivityKind.Producer)]
 #if NETFRAMEWORK
     public void TestSQSSendMessageForSemanticConventionVersion(SemanticConventionVersion version, string? expectedKey, string? expectedValue, ActivityKind expectedKind)

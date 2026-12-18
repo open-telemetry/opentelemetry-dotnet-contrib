@@ -30,6 +30,12 @@
   `AWS_LAMBDA_LOG_GROUP_NAME` environment variable.
   ([#6088](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6088))
 
+* **Breaking Change**: Update latest AWS Semantic Conventions to 1.46.0
+  (`SemanticConventionVersion.V1_46_0`). Spans now use
+  `faas.invocation.cold_start` instead of `faas.coldstart`, and both spans and
+  the resource now use `faas.instance.id` instead of `faas.instance`.
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
+
 ## 1.21.0
 
 Released 2026-Nov-11

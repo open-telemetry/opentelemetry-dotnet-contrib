@@ -77,9 +77,68 @@ internal sealed class AWSEC2Detector : IResourceDetector
                 .AddAttributeHostImageId(identity?.ImageId)
                 .AddAttributeHostType(identity?.InstanceType)
                 .AddAttributeCloudRegion(identity?.Region)
+                .AddAttributeCloudResourceId(GetInstanceArn(identity))
                 .Build();
 
         return resourceAttributes;
+    }
+
+    /// <summary>
+    /// Builds the ARN of the EC2 instance from the instance identity document.
+    /// </summary>
+    /// <param name="identity">The instance identity document.</param>
+    /// <returns>The instance ARN, or <see langword="null"/> if any part of it is not known.</returns>
+    private static string? GetInstanceArn(AWSEC2IdentityDocumentModel? identity)
+    {
+        // https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonec2.html#amazonec2-resources-for-iam-policies
+        if (identity is { Region: { Length: > 0 } region, AccountId: { Length: > 0 } accountId, InstanceId: { Length: > 0 } instanceId })
+        {
+            return $"arn:{GetPartition(region)}:ec2:{region}:{accountId}:instance/{instanceId}";
+        }
+
+        return null;
+    }
+
+    private static string GetPartition(string region)
+    {
+        // The identity document does not include the partition, so derive it from the region.
+        // https://docs.aws.amazon.com/IAM/latest/UserGuide/reference-arns.html
+        if (region.StartsWith("cn-", StringComparison.Ordinal))
+        {
+            return "aws-cn";
+        }
+
+        if (region.StartsWith("us-gov-", StringComparison.Ordinal))
+        {
+            return "aws-us-gov";
+        }
+
+        if (region.StartsWith("us-iso-", StringComparison.Ordinal))
+        {
+            return "aws-iso";
+        }
+
+        if (region.StartsWith("us-isob-", StringComparison.Ordinal))
+        {
+            return "aws-iso-b";
+        }
+
+        if (region.StartsWith("eu-isoe-", StringComparison.Ordinal))
+        {
+            return "aws-iso-e";
+        }
+
+        if (region.StartsWith("us-isof-", StringComparison.Ordinal))
+        {
+            return "aws-iso-f";
+        }
+
+        if (region.StartsWith("eusc-", StringComparison.Ordinal))
+        {
+            return "aws-eusc";
+        }
+
+        return "aws";
     }
 
     private static string GetAWSEC2Token()
