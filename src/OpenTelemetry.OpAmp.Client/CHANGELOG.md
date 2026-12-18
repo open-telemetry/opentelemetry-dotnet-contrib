@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Retry failed OpAMP HTTP sends with exponential backoff instead of dropping the
+  frame, merging newly accumulated state into the retried frame and honoring
+  `Retry-After` on throttling responses. Retries stop cleanly on shutdown.
+  ([#6249](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6249))
+
 ## 0.11.0-alpha.1
 
 Released 2026-Nov-11

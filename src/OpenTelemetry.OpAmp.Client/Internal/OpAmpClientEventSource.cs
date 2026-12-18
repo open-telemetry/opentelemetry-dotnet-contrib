@@ -37,6 +37,7 @@ internal sealed class OpAmpClientEventSource : EventSource
     private const int EventIdQueueingCustomMessageMessage = 1_006;
     private const int EventIdQueueingRemoteConfigStatusMessage = 1_007;
     private const int EventIdQueueingFullStateReportMessage = 1_008;
+    private const int EventIdRetryingMessage = 1_009;
 
     // Message errors 1100-1199
     private const int EventIdFailedToSendMessage = 1_100;
@@ -228,6 +229,12 @@ internal sealed class OpAmpClientEventSource : EventSource
     public void SendingMessage()
     {
         this.WriteEvent(EventIdSendingMessage);
+    }
+
+    [Event(EventIdRetryingMessage, Message = "Retrying OpAMP message in {0} ms.", Level = EventLevel.Informational)]
+    public void RetryingMessage(int delayMilliseconds)
+    {
+        this.WriteEvent(EventIdRetryingMessage, delayMilliseconds);
     }
 
     [NonEvent]

@@ -17,6 +17,8 @@ internal sealed class PlainHttpTransport : IOpAmpTransport, IDisposable
 {
     private const string HeaderContentType = "Content-Type";
     private const string HeaderOpAmpInstanceUUID = "OpAMP-Instance-UID";
+    private const int TooManyRequestsStatusCode = 429;
+    private const int ServiceUnavailableStatusCode = 503;
 
     private readonly Uri uri;
     private readonly HttpClient httpClient;
@@ -55,11 +57,25 @@ internal sealed class PlainHttpTransport : IOpAmpTransport, IDisposable
 
         // ResponseHeadersRead prevents HttpClient from buffering the entire response body
         // before we can enforce the transport size limit.
-        using var response = await this.httpClient
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
-            .ConfigureAwait(false);
+        using var response = await this.SendRequestAsync(request, token).ConfigureAwait(false);
 
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+        {
+            var statusCode = (int)response.StatusCode;
+            var errorMessage = $"The OpAMP HTTP request failed with status code {statusCode} ({response.ReasonPhrase}).";
+
+            // Throttling and server errors may succeed when the frame is sent again later.
+            if (statusCode == TooManyRequestsStatusCode || statusCode >= 500)
+            {
+                throw new OpAmpHttpRequestException(
+                    errorMessage,
+                    retryAfter: GetRetryAfter(response),
+                    innerException: null);
+            }
+
+            // Other error responses reject the request itself, so resending the frame cannot succeed.
+            throw new HttpRequestException(errorMessage);
+        }
 
         var responseMessage = await HttpClientHelpers.GetResponseBodyAsByteArrayAsync(
             TransportConstants.MaxMessageSize,
@@ -72,4 +88,52 @@ internal sealed class PlainHttpTransport : IOpAmpTransport, IDisposable
     }
 
     public void Dispose() => this.httpClient?.Dispose();
+
+    private static TimeSpan? GetRetryAfter(HttpResponseMessage response)
+    {
+        var statusCode = (int)response.StatusCode;
+        if (statusCode != TooManyRequestsStatusCode && statusCode != ServiceUnavailableStatusCode)
+        {
+            return null;
+        }
+
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter is null)
+        {
+            return null;
+        }
+
+        if (retryAfter.Delta is { } delta)
+        {
+            return delta > TimeSpan.Zero ? delta : TimeSpan.Zero;
+        }
+
+        if (retryAfter.Date is { } date)
+        {
+            var delay = date - DateTimeOffset.UtcNow;
+            return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
+        }
+
+        return null;
+    }
+
+    private async Task<HttpResponseMessage> SendRequestAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        try
+        {
+            return await this.httpClient
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // No response was received (connection failure, timeout, ...), so the request
+            // can be retried. The caller decides whether the frame is retained.
+            throw new OpAmpHttpRequestException("Failed to send the OpAMP HTTP request.", retryAfter: null, innerException: ex);
+        }
+    }
 }
