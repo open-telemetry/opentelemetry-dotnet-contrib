@@ -9,10 +9,9 @@ namespace OpenTelemetry.Instrumentation.AWS.Implementation;
 
 internal static class AWSMessagingUtils
 {
-    // Queues and topics reject a message, or a batch of messages, larger than their maximum message size, which
-    // the instrumentation does not know. It is 256 KiB by default for SNS topics, and at most 1 MiB for SNS topics
-    // and SQS queues. A queue or topic configured with a smaller limit, or one between 256 KiB and 1 MiB, can still
-    // reject a message that is within these limits.
+    // A destination rejects a message or batch above its maximum message size, which the instrumentation cannot
+    // see: 256 KiB by default for SNS topics, and at most 1 MiB for topics and queues. A destination configured
+    // below these limits can still reject a message within them.
     // See https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html
     // and https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html.
     private const long DefaultMaximumMessageSize = 262_144;
@@ -25,8 +24,8 @@ internal static class AWSMessagingUtils
         return carrier;
     }
 
-    // Gets whether adding to a message, or a batch, keeps it within the size limit it is already within: 256 KiB,
-    // or 1 MiB for a larger one, which the destination must then accept.
+    // Gets whether adding bytes keeps a message or batch within its current limit: 256 KiB, or 1 MiB if it is
+    // already larger, as its destination must then accept more.
     internal static bool FitsWithinSizeLimit(long size, long added)
         => size + added <= (size <= DefaultMaximumMessageSize ? DefaultMaximumMessageSize : MaximumMessageSize);
 

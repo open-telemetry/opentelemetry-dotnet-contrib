@@ -1068,7 +1068,11 @@ public class TestAWSClientInstrumentation : IDisposable
             ["traceparent"] = TraceParent,
             ["tracestate"] = TraceState,
         };
-        List<Dictionary<string, string>?> entries = [fullEntry, applicationContextEntry, new(applicationContextEntry)];
+        var otherTraceStateEntry = new Dictionary<string, string>(applicationContextEntry)
+        {
+            ["tracestate"] = "other=value",
+        };
+        List<Dictionary<string, string>?> entries = [fullEntry, applicationContextEntry, otherTraceStateEntry];
         if (includePlainEntry)
         {
             entries.Add(null);
@@ -1081,7 +1085,7 @@ public class TestAWSClientInstrumentation : IDisposable
 #endif
 
         // Only the plain entry can take the span's context, so the span is a producer span only when it is included.
-        // The two identical application contexts give a single link.
+        // The two application contexts of one span give a single link, to the first.
         var activity = Assert.Single(sends);
         Assert.Equal(expectedKind, activity.Kind);
         Assert.True(ActivityContext.TryParse(TraceParent, TraceState, isRemote: true, out var creationContext));
@@ -1089,7 +1093,7 @@ public class TestAWSClientInstrumentation : IDisposable
 
         Assert.Equal(fullEntry, sentEntries[0]);
         Assert.Equal(applicationContextEntry, sentEntries[1]);
-        Assert.Equal(applicationContextEntry, sentEntries[2]);
+        Assert.Equal(otherTraceStateEntry, sentEntries[2]);
 
         if (includePlainEntry)
         {
@@ -1142,8 +1146,8 @@ public class TestAWSClientInstrumentation : IDisposable
     public async Task TestMessageSendBatchEntryWithoutRoomForTraceStateNotInjected(bool isSqs)
 #endif
     {
-        // Room is kept for a trace state that a sampler could add, so an entry with nine attributes
-        // cannot take the span's context and must not be given it while the span is a client span.
+        // Nine attributes leave no room for traceparent and the slot reserved for tracestate, so the entry
+        // takes no context and the span stays a client span.
         Dictionary<string, string>?[] entries =
             [Enumerable.Range(0, 9).ToDictionary(i => $"application-{i}", _ => "value")];
 
@@ -1322,6 +1326,79 @@ public class TestAWSClientInstrumentation : IDisposable
         Assert.Equal(expectedTraceState, sent.ContainsKey("tracestate"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchBaggageAddedWhenSpanStartsNotInjected(bool isSqs)
+#else
+    public async Task TestMessageSendBatchBaggageAddedWhenSpanStartsNotInjected(bool isSqs)
+#endif
+    {
+        // The entry has room for traceparent and tracestate only. With the processor's baggage it would exceed
+        // the attribute limit and take no context, although the span is a producer span.
+        Dictionary<string, string>?[] entries =
+            [Enumerable.Range(0, 8).ToDictionary(i => $"application-{i}", _ => "value")];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            processor: new BaggageProcessor());
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            processor: new BaggageProcessor());
+#endif
+
+        var send = Assert.Single(sends);
+        var sent = Assert.Single(sentEntries);
+        Assert.Equal(ActivityKind.Producer, send.Kind);
+        Assert.Contains($"-{send.SpanId.ToHexString()}-", sent["traceparent"], StringComparison.Ordinal);
+        Assert.DoesNotContain("baggage", sent.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchFailureWhileInspectingEntriesSendsThemUnchanged(bool isSqs)
+#else
+    public async Task TestMessageSendBatchFailureWhileInspectingEntriesSendsThemUnchanged(bool isSqs)
+#endif
+    {
+        // Inspecting the entry fails, so it is sent unchanged. The sampler's trace state would trigger the
+        // size recheck if an entry took the context.
+        var comparer = new FailingComparer();
+        Dictionary<string, string>?[] entries = [new() { ["application"] = "value" }];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            attributeComparer: comparer,
+            beforeSend: () => comparer.Fail = true);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            attributeComparer: comparer,
+            beforeSend: () => comparer.Fail = true);
+#endif
+
+        Assert.Equal(ActivityKind.Client, Assert.Single(sends).Kind);
+        Assert.Equal(entries[0], Assert.Single(sentEntries));
+    }
+
     [Fact]
     public async Task TestSQSSendMessageBatchOverlappingSendsOfSharedEntryPassValidation()
     {
@@ -1367,7 +1444,9 @@ public class TestAWSClientInstrumentation : IDisposable
                 if (call == 0)
                 {
                     firstSent.Set();
-                    Assert.True(secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                    Assert.True(
+                        secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The second send did not reach the service.");
                 }
                 else
                 {
@@ -1378,7 +1457,9 @@ public class TestAWSClientInstrumentation : IDisposable
             });
 
             var first = Send(requests[0]);
-            Assert.True(firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.True(
+                firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                "The first send did not reach the service.");
             await Send(requests[1]);
             await first;
 
@@ -1441,19 +1522,25 @@ public class TestAWSClientInstrumentation : IDisposable
                 if (call == 0)
                 {
                     firstSent.Set();
-                    Assert.True(secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                    Assert.True(
+                        secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The second send did not reach the service.");
                 }
                 else
                 {
                     secondSent.Set();
-                    Assert.True(firstCompleted.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+                    Assert.True(
+                        firstCompleted.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The first send did not complete.");
                 }
 
                 return CustomResponses.Create(content, RequestId, "extended-request-id", true)(httpRequest);
             });
 
             var first = Send();
-            Assert.True(firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            Assert.True(
+                firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                "The first send did not reach the service.");
             var second = Send();
             Exception? firstError = null;
             try
@@ -1536,7 +1623,9 @@ public class TestAWSClientInstrumentation : IDisposable
             }
             else
             {
-                using var sns = new AmazonSimpleNotificationServiceClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+                using var sns = new AmazonSimpleNotificationServiceClient(
+                    new AnonymousAWSCredentials(),
+                    RegionEndpoint.USEast1);
                 var entries = new List<Amazon.SimpleNotificationService.Model.PublishBatchRequestEntry>
                 {
                     new() { Id = "0", Message = "Hello" },
@@ -1556,7 +1645,9 @@ public class TestAWSClientInstrumentation : IDisposable
                         """
                         <PublishBatchResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
                           <PublishBatchResult><Successful /><Failed /></PublishBatchResult>
-                          <ResponseMetadata><RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId></ResponseMetadata>
+                          <ResponseMetadata>
+                            <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                          </ResponseMetadata>
                         </PublishBatchResponse>
                         """,
                         RequestId,
@@ -2345,8 +2436,8 @@ public class TestAWSClientInstrumentation : IDisposable
     public void Dispose() =>
         RuntimePipelineCustomizerRegistry.Instance.Deregister(AWS.Implementation.AWSTracingPipelineCustomizer.UniqueName);
 
-    // Sends one batch request sendCount times, each entry with the given attributes (none if null)
-    // and a body of the given size in bytes, if any.
+    // Sends one batch request sendCount times, each entry with the given attributes (none if null), keyed with
+    // the given comparer, and a body of the given size in bytes, if any. beforeSend runs once the request is built.
     // Returns the send spans and each entry's attributes as sent by the last send.
 #if NETFRAMEWORK
     private static (List<Activity> Sends, List<Dictionary<string, string>> Entries) SendBatch(
@@ -2358,17 +2449,25 @@ public class TestAWSClientInstrumentation : IDisposable
         IReadOnlyList<Dictionary<string, string>?> entries,
         int sendCount = 1,
         int[]? bodySizes = null,
-        Sampler? sampler = null)
+        Sampler? sampler = null,
+        BaseProcessor<Activity>? processor = null,
+        IEqualityComparer<string>? attributeComparer = null,
+        Action? beforeSend = null)
     {
         const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
         var exportedItems = new List<Activity>();
         List<Dictionary<string, string>> sentEntries = [];
 
-        using (Sdk.CreateTracerProviderBuilder()
-                   .SetSampler(sampler ?? new AlwaysOnSampler())
-                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = version)
-                   .AddInMemoryExporter(exportedItems)
-                   .Build())
+        var tracerProviderBuilder = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(sampler ?? new AlwaysOnSampler())
+            .AddAWSInstrumentation(o => o.SemanticConventionVersion = version)
+            .AddInMemoryExporter(exportedItems);
+        if (processor != null)
+        {
+            tracerProviderBuilder.AddProcessor(processor);
+        }
+
+        using (tracerProviderBuilder.Build())
         {
             if (isSqs)
             {
@@ -2376,7 +2475,8 @@ public class TestAWSClientInstrumentation : IDisposable
                 var applicationAttributes = entries
                     .Select(e => e?.ToDictionary(
                         a => a.Key,
-                        a => new MessageAttributeValue { DataType = "String", StringValue = a.Value }))
+                        a => new MessageAttributeValue { DataType = "String", StringValue = a.Value },
+                        attributeComparer))
                     .ToList();
                 var request = new SendMessageBatchRequest
                 {
@@ -2403,6 +2503,7 @@ public class TestAWSClientInstrumentation : IDisposable
                         true)(httpRequest);
                 });
 
+                beforeSend?.Invoke();
                 for (var i = 0; i < sendCount; i++)
                 {
 #if NETFRAMEWORK
@@ -2417,7 +2518,9 @@ public class TestAWSClientInstrumentation : IDisposable
             }
             else
             {
-                using var sns = new AmazonSimpleNotificationServiceClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+                using var sns = new AmazonSimpleNotificationServiceClient(
+                    new AnonymousAWSCredentials(),
+                    RegionEndpoint.USEast1);
                 var applicationAttributes = entries
                     .Select(e => e?.ToDictionary(
                         a => a.Key,
@@ -2425,7 +2528,8 @@ public class TestAWSClientInstrumentation : IDisposable
                         {
                             DataType = "String",
                             StringValue = a.Value,
-                        }))
+                        },
+                        attributeComparer))
                     .ToList();
                 var request = new Amazon.SimpleNotificationService.Model.PublishBatchRequest
                 {
@@ -2450,7 +2554,9 @@ public class TestAWSClientInstrumentation : IDisposable
                         """
                         <PublishBatchResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
                           <PublishBatchResult><Successful /><Failed /></PublishBatchResult>
-                          <ResponseMetadata><RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId></ResponseMetadata>
+                          <ResponseMetadata>
+                            <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                          </ResponseMetadata>
                         </PublishBatchResponse>
                         """,
                         RequestId,
@@ -2458,6 +2564,7 @@ public class TestAWSClientInstrumentation : IDisposable
                         true)(httpRequest);
                 });
 
+                beforeSend?.Invoke();
                 for (var i = 0; i < sendCount; i++)
                 {
 #if NETFRAMEWORK
@@ -2626,5 +2733,11 @@ public class TestAWSClientInstrumentation : IDisposable
     {
         public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
             => new(SamplingDecision.RecordAndSample, attributes: null, traceStateString: "ot=th:0");
+    }
+
+    // Adds baggage when a span starts, after the messages have been checked for room for the injected attributes.
+    private sealed class BaggageProcessor : BaseProcessor<Activity>
+    {
+        public override void OnStart(Activity data) => Baggage.SetBaggage("processor", "value");
     }
 }

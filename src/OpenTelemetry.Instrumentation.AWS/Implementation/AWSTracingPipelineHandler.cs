@@ -81,13 +81,18 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
             or Amazon.SimpleNotificationService.Model.PublishBatchRequest;
         IReadOnlyList<bool>? canInjectMessages = null;
         long injectedSize = 0;
+        var baggage = Baggage.Current;
         if (AWSServiceHelper.UsesProducerSpansForMessageSend(this.options.SemanticConventionVersion))
         {
-            // Only the messages that made the span a producer span take its context, so the span kind
+            // Only the messages that the send context marks take the propagated attributes, so the span kind
             // matches what is injected.
             var sendContext = AWSMessageContextPipelineHandler.SendContext;
             canInjectMessages = sendContext.CanInjectMessages;
             injectedSize = sendContext.InjectedSize;
+            if (canInjectMessages != null)
+            {
+                baggage = sendContext.Baggage;
+            }
         }
         else if (isBatch)
         {
@@ -101,10 +106,11 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
         // injected by an earlier send of a reused request must still be removed.
         var attributes = activity is null
             ? NoPropagationData
-            : AWSMessagingUtils.InjectIntoDictionary(new PropagationContext(activity.Context, Baggage.Current));
+            : AWSMessagingUtils.InjectIntoDictionary(new PropagationContext(activity.Context, baggage));
 
         if (isBatch
             && canInjectMessages != null
+            && canInjectMessages.Contains(true)
             && attributes.ContainsKey(AWSMessageContextPipelineHandler.TraceStateKey)
             && AWSMessagingUtils.GetSize(attributes) is var size
             && size > injectedSize
@@ -113,9 +119,8 @@ internal sealed class AWSTracingPipelineHandler : PipelineHandler
                 canInjectMessages,
                 size))
         {
-            // The size limits of the batch were checked before the span was created, and a trace state that
-            // a sampler has added since does not fit, so the span's trace state is left out. Its context fits,
-            // as room was kept for it.
+            // A trace state the sampler added after the size checks does not fit, so it is left out.
+            // traceparent still fits, as room was reserved for it.
             attributes = attributes
                 .Where(a => !string.Equals(
                     a.Key,

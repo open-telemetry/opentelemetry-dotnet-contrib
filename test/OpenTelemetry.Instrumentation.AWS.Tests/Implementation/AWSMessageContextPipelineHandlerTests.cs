@@ -324,7 +324,7 @@ public class AWSMessageContextPipelineHandlerTests
         Assert.Empty(sendContext.CreationContexts);
         Assert.False(sendContext.CanInjectContext);
 
-        // Without a decision for each entry, none is changed, so the batch keeps within its size limits.
+        // Without a decision for each entry, none is changed.
         Assert.NotNull(sendContext.CanInjectMessages);
         Assert.DoesNotContain(true, sendContext.CanInjectMessages);
     }
@@ -458,7 +458,9 @@ public class AWSMessageContextPipelineHandlerTests
                         """
                         <PublishResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
                           <PublishResult><MessageId>567910cd-659e-55d4-bc19-f29d9g3b2378</MessageId></PublishResult>
-                          <ResponseMetadata><RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId></ResponseMetadata>
+                          <ResponseMetadata>
+                            <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                          </ResponseMetadata>
                         </PublishResponse>
                         """,
                         RequestId,
@@ -598,19 +600,6 @@ public class AWSMessageContextPipelineHandlerTests
         {
             MessageAttributes = attributes?.ToDictionary(a => a.Key, a => new SNS.MessageAttributeValue { DataType = "String", StringValue = a.Value }),
         };
-    }
-
-    private sealed class FailingComparer : IEqualityComparer<string>
-    {
-        public bool Fail { get; set; }
-
-        public bool Equals(string? x, string? y)
-            => this.Fail ? ThrowFailure<bool>() : string.Equals(x, y, StringComparison.Ordinal);
-
-        public int GetHashCode(string obj)
-            => this.Fail ? ThrowFailure<int>() : StringComparer.Ordinal.GetHashCode(obj);
-
-        private static T ThrowFailure<T>() => throw new InvalidOperationException("Failed.");
     }
 
     // Injects the span context as a single value and never any trace state, similar to B3 or X-Ray.

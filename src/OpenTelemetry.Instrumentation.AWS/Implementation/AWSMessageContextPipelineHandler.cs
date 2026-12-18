@@ -11,7 +11,8 @@ using SQS = Amazon.SQS.Model;
 namespace OpenTelemetry.Instrumentation.AWS.Implementation;
 
 /// <summary>
-/// Makes the creation contexts of the messages that are being sent available before the AWS SDK creates its send span.
+/// Decides, before the AWS SDK creates its send span, which messages take the span's context and which
+/// creation contexts the span links to.
 /// </summary>
 internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
 {
@@ -64,7 +65,7 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
     /// <param name="request">The request.</param>
     /// <param name="sendContext">When this method returns, the context if the request sends messages.</param>
     /// <returns>
-    /// <see langword="true"/> if the request sends one or more messages; otherwise <see langword="false"/>.
+    /// <see langword="true"/> if the request is a message send request; otherwise <see langword="false"/>.
     /// </returns>
     internal static bool TryGetSendContext(AmazonWebServiceRequest request, out MessageSendContext sendContext)
     {
@@ -84,32 +85,23 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
             // Instrumentation must not fail the request: without a context to link to
             // or one that is known to be injected, the span remains a client span,
             // so no message takes its context.
-            sendContext = new(null, [], injectsSpanContext: false, injectedSize: 0);
+            sendContext = new(null, [], injectsSpanContext: false, injectedSize: 0, baggage: default);
         }
 
         return true;
     }
 
-    // Gets whether the messages of a batch that take the injected attributes, and the batch, stay within
-    // their size limits with attributes of the specified size.
+    // Gets whether the marked messages and the batch stay within their size limits when injectedSize bytes
+    // are added to each marked message.
     internal static bool FitsWithinSizeLimits(
         AmazonWebServiceRequest request,
         IReadOnlyList<bool> canInjectMessages,
         long injectedSize)
     {
-        var sizes = request switch
-        {
-            SQS.SendMessageBatchRequest { Entries: { } entries } => entries
-                .Select(e => e is null ? 0 : SqsRequestContextHelper.GetSize(e.MessageBody, e.MessageAttributes))
-                .ToList(),
-            SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries } => entries
-                .Select(e => e is null ? 0 : SnsRequestContextHelper.GetSize(e.Message, e.MessageAttributes))
-                .ToList(),
-            _ => [],
-        };
+        var sizes = GetMessageSizes(request);
 
         var injected = 0;
-        for (var i = 0; i < sizes.Count && i < canInjectMessages.Count; i++)
+        for (var i = 0; i < sizes.Length && i < canInjectMessages.Count; i++)
         {
             if (canInjectMessages[i])
             {
@@ -157,6 +149,10 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         Dictionary<string, string>? attributesToInject = null;
         var injectsSpanContext = false;
 
+        // Injection reuses this baggage, so a processor changing it when the span starts cannot invalidate
+        // the checks below.
+        var baggage = Baggage.Current;
+
         switch (request)
         {
             case SQS.SendMessageRequest sendRequest:
@@ -164,53 +160,29 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
                 break;
             case SQS.SendMessageBatchRequest { Entries: { } entries }:
                 canInjectMessages = new bool[entries.Count];
-                var sqsSizes = new long[entries.Count];
-                var sqsBatchSize = 0L;
                 for (var i = 0; i < entries.Count; i++)
                 {
-                    sqsSizes[i] = entries[i] is { } entry
-                        ? SqsRequestContextHelper.GetSize(entry.MessageBody, entry.MessageAttributes)
-                        : 0;
-                    sqsBatchSize += sqsSizes[i];
+                    canInjectMessages[i] = entries[i] is { } entry && AddSqsMessage(entry.MessageAttributes);
                 }
 
-                for (var i = 0; i < entries.Count; i++)
-                {
-                    if (entries[i] is { } entry && AddSqsMessage(entry.MessageAttributes))
-                    {
-                        canInjectMessages[i] = FitsInBatch(sqsSizes[i], ref sqsBatchSize);
-                    }
-                }
-
+                KeepWithinSizeLimits(canInjectMessages);
                 break;
             case SNS.PublishRequest publishRequest:
                 canInjectMessages = [AddSnsMessage(publishRequest.MessageAttributes)];
                 break;
             case SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries }:
                 canInjectMessages = new bool[entries.Count];
-                var snsSizes = new long[entries.Count];
-                var snsBatchSize = 0L;
-                for (var i = 0; i < entries.Count; i++)
-                {
-                    snsSizes[i] = entries[i] is { } entry
-                        ? SnsRequestContextHelper.GetSize(entry.Message, entry.MessageAttributes)
-                        : 0;
-                    snsBatchSize += snsSizes[i];
-                }
-
                 for (var i = 0; i < entries.Count; i++)
                 {
                     // SNS only delivers the message attributes of messages with a string structure, so JSON
                     // messages cannot take the injected attributes.
                     // See https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html.
-                    if (entries[i] is { } entry
+                    canInjectMessages[i] = entries[i] is { } entry
                         && AddSnsMessage(entry.MessageAttributes)
-                        && !string.Equals(entry.MessageStructure, "json", StringComparison.OrdinalIgnoreCase))
-                    {
-                        canInjectMessages[i] = FitsInBatch(snsSizes[i], ref snsBatchSize);
-                    }
+                        && !string.Equals(entry.MessageStructure, "json", StringComparison.OrdinalIgnoreCase);
                 }
 
+                KeepWithinSizeLimits(canInjectMessages);
                 break;
         }
 
@@ -218,7 +190,8 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
             creationContexts,
             canInjectMessages,
             injectsSpanContext,
-            attributesToInject is null ? 0 : AWSMessagingUtils.GetSize(attributesToInject));
+            attributesToInject is null ? 0 : AWSMessagingUtils.GetSize(attributesToInject),
+            baggage);
 
         // Adds the creation context supplied by the application, if any, and returns whether the message
         // can take the injected attributes.
@@ -231,7 +204,7 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
                 return false;
             }
 
-            attributesToInject ??= GetAttributesToInject(out injectsSpanContext);
+            attributesToInject ??= GetAttributesToInject(baggage, out injectsSpanContext);
             return SqsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
         }
 
@@ -244,36 +217,61 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
                 return false;
             }
 
-            attributesToInject ??= GetAttributesToInject(out injectsSpanContext);
+            attributesToInject ??= GetAttributesToInject(baggage, out injectsSpanContext);
             return SnsRequestContextHelper.CanInjectContext(attributes, attributesToInject);
         }
 
-        // Gets whether the message and the batch stay within their size limits with the attributes to inject,
-        // and if so adds their size to the batch. Entries take the context in order while the budget lasts.
-        bool FitsInBatch(long messageSize, ref long batchSize)
+        // Unmarks the messages that would exceed their own or the batch's size limit with the injected
+        // attributes. Earlier entries use the batch budget first.
+        void KeepWithinSizeLimits(bool[] canInject)
         {
-            var added = AWSMessagingUtils.GetSize(attributesToInject!);
-            if (!AWSMessagingUtils.FitsWithinSizeLimit(messageSize, added)
-                || !AWSMessagingUtils.FitsWithinSizeLimit(batchSize, added))
+            if (Array.IndexOf(canInject, true) < 0)
             {
-                return false;
+                return;
             }
 
-            batchSize += added;
-            return true;
+            var sizes = GetMessageSizes(request);
+            var batchSize = sizes.Sum();
+            var added = AWSMessagingUtils.GetSize(attributesToInject!);
+            for (var i = 0; i < canInject.Length; i++)
+            {
+                if (canInject[i])
+                {
+                    canInject[i] = AWSMessagingUtils.FitsWithinSizeLimit(sizes[i], added)
+                        && AWSMessagingUtils.FitsWithinSizeLimit(batchSize, added);
+                    if (canInject[i])
+                    {
+                        batchSize += added;
+                    }
+                }
+            }
         }
 
         void AddCreationContext(ActivityContext creationContext)
         {
+            // One link per span, even if its messages carry different trace states.
             creationContexts ??= [];
-            if (!creationContexts.Contains(creationContext))
+            if (!creationContexts.Exists(
+                c => c.TraceId == creationContext.TraceId && c.SpanId == creationContext.SpanId))
             {
                 creationContexts.Add(creationContext);
             }
         }
     }
 
-    private static Dictionary<string, string> GetAttributesToInject(out bool injectsSpanContext)
+    // Gets the size of each message of a batch, by index, as SQS or SNS counts it.
+    private static long[] GetMessageSizes(AmazonWebServiceRequest request) => request switch
+    {
+        SQS.SendMessageBatchRequest { Entries: { } entries } => entries
+            .Select(e => e is null ? 0 : SqsRequestContextHelper.GetSize(e.MessageBody, e.MessageAttributes))
+            .ToArray(),
+        SNS.PublishBatchRequest { PublishBatchRequestEntries: { } entries } => entries
+            .Select(e => e is null ? 0 : SnsRequestContextHelper.GetSize(e.Message, e.MessageAttributes))
+            .ToArray(),
+        _ => [],
+    };
+
+    private static Dictionary<string, string> GetAttributesToInject(Baggage baggage, out bool injectsSpanContext)
     {
         // Gets the attributes that would be injected into the message for the span that is about to be created.
         // The span inherits the trace state of the current activity, which the propagator injects as a further
@@ -285,7 +283,7 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
             ActivityTraceFlags.Recorded,
             Activity.Current?.TraceStateString);
 
-        var attributes = AWSMessagingUtils.InjectIntoDictionary(new PropagationContext(context, Baggage.Current));
+        var attributes = AWSMessagingUtils.InjectIntoDictionary(new PropagationContext(context, baggage));
 
         // A span is only the creation context of a message if the propagator injects the context of the span,
         // as opposed to only injecting other information, such as baggage, which is the case if the context
@@ -348,16 +346,19 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         /// <param name="injectedSize">
         /// The size of the attributes that the size limits of the messages were checked with.
         /// </param>
+        /// <param name="baggage">The baggage that the messages were checked with.</param>
         public MessageSendContext(
             IReadOnlyList<ActivityContext>? creationContexts,
             IReadOnlyList<bool>? canInjectMessages,
             bool injectsSpanContext,
-            long injectedSize)
+            long injectedSize,
+            Baggage baggage)
         {
             this.creationContexts = creationContexts;
             this.CanInjectMessages = canInjectMessages;
             this.CanInjectContext = injectsSpanContext && (canInjectMessages?.Contains(true) ?? false);
             this.InjectedSize = injectedSize;
+            this.Baggage = baggage;
         }
 
         /// <summary>
@@ -367,7 +368,7 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
 
         /// <summary>
         /// Gets whether each message of the request, by index, will take the injected attributes,
-        /// or <see langword="null"/> if the request does not send messages.
+        /// or <see langword="null"/> if no messages were inspected.
         /// </summary>
         public IReadOnlyList<bool>? CanInjectMessages { get; }
 
@@ -375,6 +376,11 @@ internal sealed class AWSMessageContextPipelineHandler : PipelineHandler
         /// Gets the size of the attributes that the size limits of the messages were checked with.
         /// </summary>
         public long InjectedSize { get; }
+
+        /// <summary>
+        /// Gets the baggage that the messages were checked with, which is the baggage to inject.
+        /// </summary>
+        public Baggage Baggage { get; }
 
         /// <summary>
         /// Gets a value indicating whether the span's context will be injected into at least one message

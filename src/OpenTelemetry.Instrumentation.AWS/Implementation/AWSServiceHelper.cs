@@ -8,8 +8,8 @@ namespace OpenTelemetry.Instrumentation.AWS.Implementation;
 
 internal class AWSServiceHelper
 {
-    // The semantic conventions for AWS SNS and AWS SQS describe the span for sending messages as a producer span
-    // that preserves any existing message creation context, rather than a client span, since v1.44.0.
+    // Since v1.44.0, the AWS SNS and SQS conventions make the send span a producer span, which keeps any
+    // creation context a message already has.
     private static readonly Version MessageSendProducerSpanVersion = new(1, 44, 0);
 
     public AWSServiceHelper(AWSSemanticConventions semanticConventions)
@@ -150,7 +150,8 @@ internal class AWSServiceHelper
     internal HashSet<string> ArrayValueAttributeNames { get; }
 
     /// <summary>
-    /// Gets whether the specified semantic conventions version describes sending a single SNS or SQS message as a producer span.
+    /// Gets whether the specified semantic conventions version describes sending SNS or SQS messages,
+    /// singly or in a batch, as a producer span.
     /// </summary>
     /// <param name="semanticConventionVersion">The semantic conventions version.</param>
     /// <returns>

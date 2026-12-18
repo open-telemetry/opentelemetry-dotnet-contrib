@@ -51,15 +51,13 @@ internal sealed class AWSTracer : Tracer
             var sendContext = AWSMessageContextPipelineHandler.SendContext;
             if (sendContext.CreationContexts.Count > 0)
             {
-                // Messages keep the creation contexts supplied by the application;
-                // the span only transports them, so links to them.
+                // Messages keep the creation contexts the application supplied, so the span links to them.
                 links = [.. sendContext.CreationContexts.Select(static context => new ActivityLink(context))];
             }
 
             if (sendContext.CanInjectContext)
             {
-                // A producer span is the creation context of at least one message. If no message can take its
-                // context, the span stays a client span.
+                // A producer span must be the creation context of at least one message.
                 activityKind = ActivityKind.Producer;
             }
         }

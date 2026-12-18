@@ -64,12 +64,17 @@ internal class SnsRequestContextHelper
         switch (context.OriginalRequest)
         {
             case PublishRequest request:
-                request.MessageAttributes = AddAttributes(request.MessageAttributes, AttributesFor(0));
+                // Assigning unchanged attributes back could overwrite those of a concurrent send of the request.
+                var sentAttributes = AddAttributes(request.MessageAttributes, AttributesFor(0));
+                if (!ReferenceEquals(sentAttributes, request.MessageAttributes))
+                {
+                    request.MessageAttributes = sentAttributes;
+                }
+
                 break;
             case PublishBatchRequest { PublishBatchRequestEntries: { } entries } batchRequest:
-                // The entries and their list belong to the application, which can share them between requests
-                // or refill the list before sending the request again, so the call is given its own list with
-                // a copy of each entry that changes.
+                // The application can share the entries or refill the list before resending the request, so the
+                // call gets its own list with a copy of each entry that changes.
                 List<PublishBatchRequestEntry>? requestEntries = null;
                 for (var i = 0; i < entries.Count; i++)
                 {
@@ -91,9 +96,8 @@ internal class SnsRequestContextHelper
 
                 if (requestEntries != null)
                 {
-                    // The SDK marshals the request of the call, and validates the response against it, so the
-                    // call sends its own copy and the request of the application, which can be sent again
-                    // meanwhile, is unchanged.
+                    // The SDK marshals this copy and validates the response against it, so an overlapping resend
+                    // of the application's request cannot change what this call sent.
                     var sentRequest = AWSMessagingUtils.ShallowCopy(batchRequest);
                     sentRequest.PublishBatchRequestEntries = requestEntries;
                     context.OriginalRequest = sentRequest;
@@ -136,6 +140,13 @@ internal class SnsRequestContextHelper
         Dictionary<string, MessageAttributeValue>? existing,
         IReadOnlyDictionary<string, string> attributes)
     {
+        if (attributes.Count == 0 && (existing == null || !existing.Values.Any(IsInjectedByInstrumentation)))
+        {
+            // Nothing to inject or remove. Copying calls the application's comparer, which may be what
+            // failed when the message was inspected.
+            return existing;
+        }
+
         // Never write into the dictionary assigned by the application: it may be shared between
         // requests (or threads), and anything left in it would be sent again with later messages.
         var messageAttributes = new Dictionary<string, MessageAttributeValue>((existing?.Count ?? 0) + attributes.Count, existing?.Comparer);
