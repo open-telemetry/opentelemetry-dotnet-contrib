@@ -62,6 +62,27 @@ using var loggerFactory = LoggerFactory.Create(builder =>
 | service.instance.id         | The specific instance of the Azure App Service from `WEBSITE_INSTANCE_ID`, useful in a scaled-out configuration.                                                                                                                                                                             |
 | service.name                | The name of the Azure App Service from `WEBSITE_SITE_NAME`.                                                                                                                                                                                                                                  |
 
+### Deployment slot swaps
+
+The detector reads these environment variables once, when the resource is
+built at application startup. OpenTelemetry resources can't change after
+that, so the attributes keep the values that were read at startup.
+
+During a [slot swap][app-service-swap], App Service restarts the instances of
+the source slot with the target slot's settings, then swaps the two slots by
+switching their routing rules. The instances aren't restarted again at that
+point. Values such as `WEBSITE_SITE_NAME` and `WEBSITE_SLOT_NAME` that were
+read before the routing switch can still describe the slot the instance
+started in. This can affect `service.name`, `cloud.resource_id` and
+`deployment.environment.name` (see [#1452][issue-1452]).
+
+If you rely on these attributes to tell slots apart, check them after a swap.
+Restarting the app after the swap builds the resource again with the current
+values.
+
+[app-service-swap]: https://learn.microsoft.com/azure/app-service/deploy-staging-slots#what-happens-during-a-swap
+[issue-1452]: https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/1452
+
 ## VM Resource Detector
 
 Adds resource attributes for the applications running in an Azure virtual machine.
