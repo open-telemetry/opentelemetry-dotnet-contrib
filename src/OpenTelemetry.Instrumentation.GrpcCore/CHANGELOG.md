@@ -4,7 +4,7 @@
 
 * Added `network.peer.address` and `network.peer.port` to server spans for IPv4
   and IPv6 peers.
-  ([#PLACEHOLDER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PLACEHOLDER))
+  ([#6344](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6344))
 
 ## 1.0.0-beta.22
 
