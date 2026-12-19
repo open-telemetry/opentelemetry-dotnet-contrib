@@ -101,7 +101,7 @@ public class GrpcClientDiagnosticListenerTests
         {
             if (isIPAddress)
             {
-                Assert.Equal(uri.Host, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerAddress));
+                Assert.Equal(uri.Host.Trim('[', ']'), activity.GetTagValue(SemanticConventions.AttributeNetworkPeerAddress));
                 Assert.Equal(uri.Port, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerPort));
             }
             else
@@ -110,6 +110,35 @@ public class GrpcClientDiagnosticListenerTests
                 Assert.Null(activity.GetTagValue(SemanticConventions.AttributeNetworkPeerPort));
             }
         }
+    }
+
+    [Theory]
+    [InlineData("http://10.1.2.80:65123/", "10.1.2.80")]
+    [InlineData("http://[::1]:65123/", "::1")]
+    [InlineData("http://[2001:db8::1]:65123/", "2001:db8::1")]
+    [InlineData("http://[::ffff:10.1.2.80]:65123/", "::ffff:10.1.2.80")]
+    [InlineData("http://[fe80::1%2514]:65123/", "fe80::1")]
+    public void NetworkPeerTagsFromStartAreKeptWhenCallFails(string requestUri, string expectedAddress)
+    {
+        var listener = new GrpcClientDiagnosticListener(new GrpcClientTraceInstrumentationOptions());
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, requestUri);
+
+        using var activity = new Activity("Grpc.Net.Client.GrpcOut");
+        activity.SetTag(GrpcTagHelper.GrpcMethodTagName, "/greet.Greeter/SayHello");
+        activity.SetTag(GrpcTagHelper.GrpcStatusCodeTagName, "14");
+        activity.Start();
+
+        listener.OnStartActivity(activity, new { Request = request });
+
+        Assert.Equal(expectedAddress, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerAddress));
+        Assert.Equal(65123, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerPort));
+
+        // Grpc.Net.Client has no response when the call fails before SendAsync returns
+        listener.OnStopActivity(activity, new { Response = (HttpResponseMessage?)null });
+
+        Assert.Equal(expectedAddress, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerAddress));
+        Assert.Equal(65123, activity.GetTagValue(SemanticConventions.AttributeNetworkPeerPort));
     }
 
     [Theory]

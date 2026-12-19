@@ -11,6 +11,7 @@ using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.AspNetCore.Tests;
 
+[Collection("AspNetCore")]
 public class GrpcTests
 {
     [Fact]
@@ -33,8 +34,8 @@ public class GrpcTests
         AssertTag(activity, SemanticConventions.AttributeHttpResponseStatusCode, 200);
 
         AssertTag(activity, SemanticConventions.AttributeRpcSystemName, "grpc");
-        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "127.0.0.1");
-        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 4317);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, null);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, null);
         AssertTag(activity, SemanticConventions.AttributeRpcMethod, "package.Service/Method");
         AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, null);
         AssertTag(activity, SemanticConventions.AttributeRpcStatusCode, "INTERNAL");
@@ -162,8 +163,8 @@ public class GrpcTests
         AssertTag(activity, SemanticConventions.AttributeHttpResponseStatusCode, 200);
 
         AssertTag(activity, SemanticConventions.AttributeRpcSystemName, "grpc");
-        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "127.0.0.1");
-        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 4317);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, null);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, null);
         AssertTag(activity, SemanticConventions.AttributeRpcMethod, "_OTHER");
         AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, expectedRpcMethodOriginal);
         AssertTag(activity, SemanticConventions.AttributeRpcStatusCode, "UNIMPLEMENTED");
@@ -301,6 +302,262 @@ public class GrpcTests
         AssertTag(activity, SemanticConventions.AttributeRpcMethodOriginal, null);
     }
 
+    [Theory]
+    [InlineData("application/grpc")]
+    [InlineData("application/grpc+proto")]
+    [InlineData("application/grpc-web")]
+    [InlineData("application/grpc-web-text")]
+    [InlineData("APPLICATION/GRPC")]
+    public void OnStartActivitySetsNetworkPeerForGrpcRequest(string contentType)
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = CreateListener();
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = contentType;
+
+        // Act
+        listener.OnStartActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("application/json")]
+    public void OnStartActivityDoesNotSetNetworkPeerForNonGrpcRequest(string? contentType)
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = CreateListener();
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = contentType;
+
+        // Act
+        listener.OnStartActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, null);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, null);
+    }
+
+    [Fact]
+    public void OnStartActivityDoesNotSetNetworkPeerWhenGrpcSupportIsDisabled()
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = new HttpInListener(new AspNetCoreTraceInstrumentationOptions());
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = "application/grpc";
+
+        // Act
+        listener.OnStartActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, null);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, null);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnStopActivityKeepsNetworkPeerFromStartWhenConnectionIsRewritten(bool unimplementedMethod)
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = CreateListener();
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = "application/grpc";
+
+        // Act
+        listener.OnStartActivity(activity, context);
+
+        // As ForwardedHeadersMiddleware does for "X-Forwarded-For: 203.0.113.7"
+        context.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.7");
+        context.Connection.RemotePort = 0;
+        SetGrpcResponse(activity, context, unimplementedMethod);
+
+        listener.OnStopActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeRpcSystemName, "grpc");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+    }
+
+    [Theory]
+    [InlineData(null, 65123, null, null)]
+    [InlineData("10.1.2.80", 0, "10.1.2.80", null)]
+    [InlineData("::ffff:10.1.2.80", 65123, "::ffff:10.1.2.80", 65123)]
+    [InlineData("fe80::1%14", 65123, "fe80::1%14", 65123)]
+    public void OnStartActivitySetsNetworkPeerPortOnlyWithAddress(string? remoteIpAddress, int remotePort, string? expectedAddress, int? expectedPort)
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = CreateListener();
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(remoteIpAddress is null ? null : IPAddress.Parse(remoteIpAddress), remotePort);
+        context.Request.ContentType = "application/grpc";
+
+        // Act
+        listener.OnStartActivity(activity, context);
+        SetGrpcResponse(activity, context, unimplementedMethod: false);
+        listener.OnStopActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, expectedAddress);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, expectedPort);
+    }
+
+    [Fact]
+    public void OnStartActivitySetsNetworkPeerWhenAspNetCoreEmitsNativeTags()
+    {
+        Assert.SkipWhen(HttpInListener.Net11OrGreater, "ASP.NET Core 11+ sets network.peer.address and network.peer.port natively.");
+
+        const string SwitchName = "Microsoft.AspNetCore.Hosting.SuppressActivityOpenTelemetryData";
+
+        var wasConfigured = AppContext.TryGetSwitch(SwitchName, out var originalValue);
+        AppContext.SetSwitch(SwitchName, false);
+
+        try
+        {
+            // Arrange
+            var listener = CreateListener();
+            using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+            var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+            context.Request.ContentType = "application/grpc";
+
+            // Act
+            listener.OnStartActivity(activity, context);
+
+            // Assert
+            AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+            AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+        }
+        finally
+        {
+            var resetValue = wasConfigured ? originalValue : Environment.Version.Major < 11;
+            AppContext.SetSwitch(SwitchName, resetValue);
+        }
+    }
+
+    [Fact]
+    public void OnStartActivitySetsNetworkPeerWhenAspNetCoreNativeTagsAreSuppressed()
+    {
+        Assert.SkipUnless(HttpInListener.Net11OrGreater, "ASP.NET Core 10 and earlier never set network.peer.address and network.peer.port natively.");
+
+        const string SwitchName = "Microsoft.AspNetCore.Hosting.SuppressActivityOpenTelemetryData";
+
+        var wasConfigured = AppContext.TryGetSwitch(SwitchName, out var originalValue);
+        AppContext.SetSwitch(SwitchName, true);
+
+        try
+        {
+            // Arrange
+            var listener = CreateListener();
+            using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+            var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+            context.Request.ContentType = "application/grpc";
+
+            // Act
+            listener.OnStartActivity(activity, context);
+
+            // Assert
+            AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+            AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+        }
+        finally
+        {
+            var resetValue = wasConfigured ? originalValue : Environment.Version.Major < 11;
+            AppContext.SetSwitch(SwitchName, resetValue);
+        }
+    }
+
+    [Fact]
+    public void OnStopActivityDoesNotOverwriteNativeNetworkPeer()
+    {
+        Assert.SkipUnless(HttpInListener.Net11OrGreater, "ASP.NET Core 10 and earlier never set network.peer.address and network.peer.port natively.");
+
+        // Arrange
+        var listener = CreateListener();
+        using var activity = new Activity(HttpInListener.ActivityOperationName).Start();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = "application/grpc";
+
+        // The values ASP.NET Core 11 sets when it creates the activity
+        activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+        activity.SetTag(SemanticConventions.AttributeNetworkPeerPort, 65123);
+
+        // Act
+        listener.OnStartActivity(activity, context);
+
+        context.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.7");
+        context.Connection.RemotePort = 0;
+        SetGrpcResponse(activity, context, unimplementedMethod: false);
+
+        listener.OnStopActivity(activity, context);
+
+        // Assert
+        AssertTag(activity, SemanticConventions.AttributeRpcSystemName, "grpc");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+    }
+
+    [Fact]
+    public void OnStartActivitySetsNetworkPeerOnNewRootSpan()
+    {
+        // Arrange
+        var activitySourceName = typeof(GrpcTests).FullName!;
+        var exportedItems = new List<Activity>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddSource(activitySourceName)
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+        using var source = new ActivitySource(activitySourceName);
+
+        var traceId = ActivityTraceId.CreateRandom();
+        var spanId = ActivitySpanId.CreateRandom();
+        var context = CreateContext(IPAddress.Parse("10.1.2.80"), remotePort: 65123);
+        context.Request.ContentType = "application/grpc";
+        context.Request.Headers.TraceParent = $"00-{traceId}-{spanId}-01";
+
+        var listener = new HttpInListener(new AspNetCoreTraceInstrumentationOptions
+        {
+            EnableGrpcAspNetCoreSupport = true,
+            EnableNewRootSpan = true,
+        });
+
+        using var frameworkActivity = source.CreateActivity(
+            HttpInListener.ActivityOperationName,
+            ActivityKind.Server,
+            new ActivityContext(traceId, spanId, ActivityTraceFlags.Recorded, isRemote: true))!;
+        frameworkActivity.Start();
+
+        // Act
+        listener.OnStartActivity(frameworkActivity, context);
+        listener.OnStopActivity(Activity.Current!, context);
+        frameworkActivity.Stop();
+
+        // Assert
+        var activity = Assert.Single(exportedItems);
+
+        Assert.Null(activity.ParentId);
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerAddress, "10.1.2.80");
+        AssertTag(activity, SemanticConventions.AttributeNetworkPeerPort, 65123);
+    }
+
     private static void AssertTag(Activity activity, string name, object? expected) =>
         Assert.Equal(expected, activity.GetTagValue(name));
 
@@ -321,6 +578,24 @@ public class GrpcTests
         activity.SetTag(GrpcTagHelper.GrpcStatusCodeTagName, grpcStatusCode);
 
         return activity;
+    }
+
+    private static void SetGrpcResponse(Activity activity, DefaultHttpContext context, bool unimplementedMethod)
+    {
+        context.Response.ContentType = "application/grpc";
+
+        if (unimplementedMethod)
+        {
+            context.Request.Path = "/package.Service/Missing";
+            context.Request.RouteValues["unimplementedMethod"] = "Missing";
+            context.SetEndpoint(CreateEndpoint("{unimplementedService}/{unimplementedMethod:grpcunimplemented}"));
+            context.Response.Headers["grpc-status"] = "12";
+        }
+        else
+        {
+            activity.SetTag(GrpcTagHelper.GrpcMethodTagName, "/package.Service/Method");
+            activity.SetTag(GrpcTagHelper.GrpcStatusCodeTagName, "0");
+        }
     }
 
     private static RouteEndpoint CreateEndpoint(string routePattern) =>
