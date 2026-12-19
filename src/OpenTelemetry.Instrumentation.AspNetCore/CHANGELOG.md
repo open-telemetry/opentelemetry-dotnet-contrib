@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* **Breaking Change**: Fixed `network.peer.address` and `network.peer.port` on
+  gRPC server spans when gRPC support is on. Middleware such as
+  `ForwardedHeadersMiddleware` no longer changes them. A port of 0 gives no
+  `network.peer.port`.
+  ([#PLACEHOLDER](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/PLACEHOLDER))
+
 ## 1.22.0
 
 Released 2026-Dec-18

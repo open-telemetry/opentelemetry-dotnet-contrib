@@ -462,7 +462,6 @@ internal class HttpInListener : ListenerHandler
                     GrpcTagHelper.SetGrpcMethodAndDisplayNameFromActivity(activity, grpcMethod);
                     AddGrpcAttributes(
                         activity,
-                        context,
                         grpcStatusCode,
                         hasGrpcStatusCode);
                 }
@@ -491,7 +490,7 @@ internal class HttpInListener : ListenerHandler
                 activity.SetTag(
                     SemanticConventions.AttributeRpcMethodOriginal,
                     GetGrpcMethodPath(context.Request.Path.Value.AsSpan()).ToString());
-                AddGrpcAttributes(activity, context, grpcStatusCode, validStatusCode: true);
+                AddGrpcAttributes(activity, grpcStatusCode, validStatusCode: true);
             }
 #endif
 
@@ -586,22 +585,12 @@ internal class HttpInListener : ListenerHandler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AddGrpcAttributes(
         Activity activity,
-        HttpContext context,
         int grpcStatusCode,
         bool validStatusCode)
     {
         // See the specs for semantic conventions.
         // https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/rpc-spans.md
         GrpcTagHelper.SetGrpcSystemName(activity);
-
-        if (context.Connection.RemoteIpAddress != null)
-        {
-            activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, context.Connection.RemoteIpAddress.ToString());
-        }
-
-        // Intentionally not caching the port value here: this is the client's ephemeral
-        // TCP source port, which is different on essentially every connection.
-        activity.SetTag(SemanticConventions.AttributeNetworkPeerPort, PortTelemetryHelper.GetBoxedPort(context.Connection.RemotePort));
 
         var spanStatus = ActivityStatusCode.Unset;
         if (validStatusCode)
@@ -742,6 +731,20 @@ internal class HttpInListener : ListenerHandler
 
             // See the spec: https://github.com/open-telemetry/semantic-conventions/blob/v1.40.0/docs/http/http-spans.md
             tags.Add(SemanticConventions.AttributeUrlPath, (request.PathBase.HasValue || request.Path.HasValue) ? (request.PathBase + request.Path).ToString() : "/");
+        }
+
+        // Read at start, as middleware such as ForwardedHeadersMiddleware can rewrite the connection before the request ends.
+        if (this.options.EnableGrpcAspNetCoreSupport &&
+            (!Net11OrGreater || !this.nativeAspNetCoreOpenTelemetryEnabled || createdSibling) &&
+            request.ContentType?.StartsWith("application/grpc", StringComparison.OrdinalIgnoreCase) == true &&
+            request.HttpContext.Connection is { RemoteIpAddress: { } remoteIpAddress, RemotePort: var remotePort })
+        {
+            tags.Add(SemanticConventions.AttributeNetworkPeerAddress, remoteIpAddress.ToString());
+
+            if (remotePort > 0)
+            {
+                tags.Add(SemanticConventions.AttributeNetworkPeerPort, PortTelemetryHelper.GetBoxedPort(remotePort));
+            }
         }
 
         if (request.QueryString.HasValue)

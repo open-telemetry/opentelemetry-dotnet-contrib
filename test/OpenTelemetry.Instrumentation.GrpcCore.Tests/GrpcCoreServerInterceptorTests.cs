@@ -544,6 +544,40 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates the network peer attributes set from the address of the client.
+    /// </summary>
+    /// <param name="peer">The address of the client.</param>
+    /// <param name="expectedAddress">The expected network peer address, if any.</param>
+    /// <param name="expectedPort">The expected network peer port, if any.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData("ipv4:10.1.2.80:65123", "10.1.2.80", 65123)]
+    [InlineData("ipv6:[::1]:65123", "::1", 65123)]
+    [InlineData("ipv6:[2001:db8::1]:65123", "2001:db8::1", 65123)]
+    [InlineData("ipv6:[fe80::1%2514]:65123", "fe80::1%14", 65123)]
+    [InlineData("ipv6:[fe80::1%2525]:65123", "fe80::1%25", 65123)]
+    [InlineData("ipv4:203.0.113.7:0", "203.0.113.7", null)]
+    [InlineData("unix:/tmp/my.sock", null, null)]
+    [InlineData("unknown", null, null)]
+    [InlineData(null, null, null)]
+    public async Task UnaryServerHandlerSetsNetworkPeerAttributesFromPeer(string? peer, string? expectedAddress, int? expectedPort)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], peer: peer),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedAddress, activity.GetTagItem(SemanticConventions.AttributeNetworkPeerAddress));
+        Assert.Equal(expectedPort, (int?)activity.GetTagItem(SemanticConventions.AttributeNetworkPeerPort));
+    }
+
+    /// <summary>
     /// A common method to test server interceptor handler failure.
     /// </summary>
     /// <param name="clientRequestFunc">The specific client request function.</param>
