@@ -8,6 +8,11 @@ namespace OpenTelemetry.OpAmp.Client.Internal.Transport;
 internal interface IOpAmpTransport
 {
     /// <summary>
+    /// Gets a value indicating whether the transport currently has an active connection ready to transmit frames.
+    /// </summary>
+    bool IsConnected { get; }
+
+    /// <summary>
     /// Sends an OpAMP message.
     /// </summary>
     /// <typeparam name="T">The protobuf message type to send.</typeparam>

@@ -62,7 +62,10 @@ internal class OpAmpFakeWebSocketServer : IDisposable
                             var frame = ProcessReceive(ms);
                             this.frames.Add(frame);
 
-                            await responseHandler(frame, socket, this.cts.Token).ConfigureAwait(false);
+                            if (frame.AgentDisconnect is null)
+                            {
+                                await responseHandler(frame, socket, this.cts.Token).ConfigureAwait(false);
+                            }
                         }
                     }
                 }

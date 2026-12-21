@@ -1,9 +1,11 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Net.WebSockets;
 using Google.Protobuf;
 using OpAmp.Proto.V1;
 using OpenTelemetry.OpAmp.Client.Internal.Messages;
+using OpenTelemetry.OpAmp.Client.Internal.Services.Heartbeat;
 using OpenTelemetry.OpAmp.Client.Internal.Transport;
 using OpenTelemetry.OpAmp.Client.Internal.Transport.Http;
 using OpenTelemetry.OpAmp.Client.Internal.Transport.WebSocket;
@@ -16,8 +18,10 @@ internal sealed class OpAmpPipe : IDisposable
 {
     private static readonly byte[] EmptyInstanceUid = new byte[16];
 
+    private readonly OpAmpClientSettings settings;
     private readonly IOpAmpTransport transport;
     private readonly FrameProcessor processor;
+    private readonly ulong pipeStartTimeUnixNano;
     private readonly int maxPendingCustomMessages;
     private readonly int maxPendingMessageBytes;
     private readonly Lock frameLock = new();
@@ -31,6 +35,8 @@ internal sealed class OpAmpPipe : IDisposable
     // so appending keeps the list sorted.
     private readonly LinkedList<FlushWaiter> flushWaiters = new();
 
+    private PendingFrame? retryFrame;
+    private bool needsConnectionStatus;
     private bool isBusy;
     private bool isDisposed;
     private bool isStopped;
@@ -46,10 +52,15 @@ internal sealed class OpAmpPipe : IDisposable
     {
     }
 
-    public OpAmpPipe(OpAmpClientSettings settings, FrameProcessor processor, IOpAmpTransport transport)
+    public OpAmpPipe(
+        OpAmpClientSettings settings,
+        FrameProcessor processor,
+        IOpAmpTransport transport)
     {
+        this.settings = settings;
         this.processor = processor;
         this.transport = transport;
+        this.pipeStartTimeUnixNano = GetCurrentTimeInNanoseconds();
         this.currentFrame = new FrameBuilder(settings);
         this.maxPendingCustomMessages = settings.MaxPendingCustomMessages;
         this.maxPendingMessageBytes = settings.MaxPendingMessageBytes;
@@ -57,10 +68,24 @@ internal sealed class OpAmpPipe : IDisposable
         this.frameHandler = new(this.OnServerFrameReceived);
         this.processor.Subscribe(this.frameHandler);
         this.applyAssignedInstanceUid = this.ApplyAssignedInstanceUid;
+
+        if (this.transport is WsTransport wsTransport)
+        {
+            this.needsConnectionStatus = true;
+            wsTransport.ConfigurePipeCallbacks(
+                this.OnTransportConnected,
+                this.OnTransportDisconnected,
+                this.BuildOversizedDisconnectFrame);
+        }
     }
 
     public async Task StartAsync(CancellationToken token = default)
     {
+        lock (this.frameLock)
+        {
+            this.needsConnectionStatus = true;
+        }
+
         if (this.transport is WsTransport wsTransport)
         {
             await wsTransport.StartAsync(token)
@@ -76,32 +101,43 @@ internal sealed class OpAmpPipe : IDisposable
 
     public async Task StopAsync(CancellationToken token = default)
     {
+        var wsTransport = this.transport as WsTransport;
+        wsTransport?.SuppressReconnects();
+
         // Set the pipe to stopped state. New data should not accumulate.
         lock (this.frameLock)
         {
             this.isStopped = true;
         }
 
-        // Drain all accumulated data.
+        // Drain all accumulated data on the current connection on a best-effort basis.
         await this.FlushAsyncCore(force: true, token)
             .ConfigureAwait(false);
 
         token.ThrowIfCancellationRequested();
 
+        var shouldSendDisconnect = false;
         lock (this.frameLock)
         {
-            // Do not use AppendMessage(), it is already locked for closure and does extra flush attempt.
-            MessageBuilderHelper.AppendAgentDisconnect(this.currentFrame);
+            if (this.transport.IsConnected)
+            {
+                // Do not use AppendMessage(), it is already locked for closure and does extra flush attempt.
+                MessageBuilderHelper.AppendAgentDisconnect(this.currentFrame);
 
-            // Mark the stop frame is available.
-            this.hasAccumulatedData = true;
+                // Mark the stop frame is available.
+                this.hasAccumulatedData = true;
+                shouldSendDisconnect = true;
+            }
         }
 
-        // Do final flush and send disconnect
-        await this.FlushAsyncCore(force: true, token)
-            .ConfigureAwait(false);
+        if (shouldSendDisconnect)
+        {
+            // Do final flush and send disconnect
+            await this.FlushAsyncCore(force: true, token)
+                .ConfigureAwait(false);
+        }
 
-        if (this.transport is WsTransport wsTransport)
+        if (wsTransport is not null)
         {
             await wsTransport.StopAsync(token)
                 .ConfigureAwait(false);
@@ -135,7 +171,8 @@ internal sealed class OpAmpPipe : IDisposable
                 return; // Discard any new messages
             }
 
-            if (this.pendingFrames.Count >= this.maxPendingCustomMessages)
+            var queuedCustomCount = this.pendingFrames.Count + (this.retryFrame is { IsCustom: true } ? 1 : 0);
+            if (queuedCustomCount >= this.maxPendingCustomMessages)
             {
                 throw new InvalidOperationException(
                     $"The pending message queue has reached its limit of {this.maxPendingCustomMessages} messages.");
@@ -161,7 +198,7 @@ internal sealed class OpAmpPipe : IDisposable
 
             MessageBuilderHelper.AppendCustomMessage(this.currentFrame, capability, type, data);
 
-            this.pendingFrames.Enqueue(new PendingFrame(this.currentFrame.Build(), frameBytes));
+            this.pendingFrames.Enqueue(new PendingFrame(this.currentFrame.Build(), frameBytes, isCustom: true));
             this.framesBuilt++;
             this.pendingMessageBytes += frameBytes;
             this.hasAccumulatedData = false;
@@ -183,6 +220,7 @@ internal sealed class OpAmpPipe : IDisposable
             }
 
             this.isDisposed = true;
+            this.retryFrame = null;
             this.pendingFrames.Clear();
             this.pendingMessageBytes = 0;
             this.CompleteFlushWaitersLocked();
@@ -199,12 +237,84 @@ internal sealed class OpAmpPipe : IDisposable
         }
     }
 
+    private static ulong GetCurrentTimeInNanoseconds()
+        => (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
+
     private static IOpAmpTransport ConstructTransport(OpAmpClientSettings settings, FrameProcessor processor) => settings.ConnectionType switch
     {
         ConnectionType.WebSocket => new WsTransport(settings, processor),
         ConnectionType.Http => new PlainHttpTransport(settings, processor),
         _ => throw new NotSupportedException("Unsupported transport type"),
     };
+
+    private void OnTransportConnected(bool isReconnect)
+    {
+        lock (this.frameLock)
+        {
+            if (this.isDisposed || this.isStopped)
+            {
+                return;
+            }
+
+            this.needsConnectionStatus = true;
+
+            if (isReconnect && !this.HasDataToSendLocked() && this.IsAcceptingMessagesLocked())
+            {
+                MessageBuilderHelper.AppendIdentification(this.currentFrame);
+                this.hasAccumulatedData = true;
+            }
+
+            this.TryStartFlushLocked(this.tokenSource.Token);
+            this.CompleteFlushWaitersLocked();
+        }
+    }
+
+    private void OnTransportDisconnected()
+    {
+        lock (this.frameLock)
+        {
+            this.needsConnectionStatus = true;
+
+            if (this.isStopped && !this.isBusy)
+            {
+                this.AbandonUnsentLocked();
+            }
+        }
+    }
+
+    private AgentToServer BuildOversizedDisconnectFrame()
+    {
+        lock (this.frameLock)
+        {
+            return this.currentFrame.BuildDisconnectFrame(this.assignedInstanceUid);
+        }
+    }
+
+    private HealthReport? CreateCurrentHealthReport()
+        => this.settings.Heartbeat.IsEnabled
+            ? new HealthReport
+            {
+                StartTime = this.pipeStartTimeUnixNano,
+                StatusTime = GetCurrentTimeInNanoseconds(),
+                IsHealthy = true,
+                Status = "OK",
+            }
+            : null;
+
+    private void AbandonUnsentLocked()
+    {
+        this.retryFrame = null;
+        this.pendingFrames.Clear();
+        this.pendingMessageBytes = 0;
+        if (this.hasAccumulatedData)
+        {
+            this.framesBuilt++;
+            this.hasAccumulatedData = false;
+        }
+
+        this.framesCompleted = this.framesBuilt;
+        this.CompleteFlushWaitersLocked();
+    }
 
     private async Task WaitForFlushAsync(LinkedListNode<FlushWaiter> waiterNode, CancellationToken token)
     {
@@ -282,41 +392,64 @@ internal sealed class OpAmpPipe : IDisposable
     }
 
     private bool HasDataToSendLocked()
-        => this.hasAccumulatedData || this.pendingFrames.Count > 0;
+        => this.retryFrame is not null || this.hasAccumulatedData || this.pendingFrames.Count > 0;
 
     private Task? TryStartFlushLocked(CancellationToken token)
     {
-        if (this.isDisposed || !this.HasDataToSendLocked())
+        if (this.isDisposed || !this.HasDataToSendLocked() || this.isBusy)
         {
             return null;
         }
 
-        if (this.isBusy)
+        if (!this.transport.IsConnected)
         {
+            if (this.isStopped)
+            {
+                this.AbandonUnsentLocked();
+            }
+
             return null;
         }
 
         this.isBusy = true;
 
-        AgentToServer message;
-        if (this.pendingFrames.Count > 0)
+        PendingFrame inFlight;
+        var attachConnectionStatus = this.needsConnectionStatus;
+        this.needsConnectionStatus = false;
+
+        if (this.retryFrame is { } retry)
         {
-            var pending = this.pendingFrames.Dequeue();
-            message = pending.Message;
-            this.pendingMessageBytes -= pending.Bytes;
+            this.retryFrame = null;
+            if (retry.IsCustom)
+            {
+                this.pendingMessageBytes -= retry.Bytes;
+            }
+
+            inFlight = retry;
+        }
+        else if (this.pendingFrames.Count > 0)
+        {
+            inFlight = this.pendingFrames.Dequeue();
+            this.pendingMessageBytes -= inFlight.Bytes;
         }
         else
         {
-            message = this.currentFrame.Build();
+            var message = this.currentFrame.Build();
             this.framesBuilt++;
             this.hasAccumulatedData = false;
+            inFlight = new PendingFrame(message, bytes: 0, isCustom: false);
+        }
+
+        if (attachConnectionStatus && inFlight.Message.AgentDisconnect is null)
+        {
+            this.currentFrame.PopulateConnectionStatus(inFlight.Message, this.CreateCurrentHealthReport());
         }
 
         // Always dispatch asynchronously so a synchronously completing transport cannot
         // recursively drain the queue and eventually overflow the call stack. The send task
         // must start even when token is canceled so SendMessageAsync can release the busy state.
         this.flushTask = Task.Run(
-            () => this.SendMessageAsync(message, token),
+            () => this.SendMessageAsync(inFlight, attachConnectionStatus, token),
             CancellationToken.None);
 
         return this.flushTask;
@@ -332,14 +465,19 @@ internal sealed class OpAmpPipe : IDisposable
         }
     }
 
-    private async Task SendMessageAsync(AgentToServer message, CancellationToken token)
+    private async Task SendMessageAsync(PendingFrame inFlight, bool hadConnectionStatus, CancellationToken token)
     {
+        var retainForNextConnection = false;
         try
         {
             OpAmpClientEventSource.Log.SendingMessage();
 
-            await this.transport.SendAsync(message, token, this.applyAssignedInstanceUid)
+            await this.transport.SendAsync(inFlight.Message, token, this.applyAssignedInstanceUid)
                 .ConfigureAwait(false);
+        }
+        catch (WebSocketException ex) when (WsConnectionUnavailable.IsBeforeWrite(ex))
+        {
+            retainForNextConnection = true;
         }
         catch (Exception ex)
         {
@@ -349,8 +487,43 @@ internal sealed class OpAmpPipe : IDisposable
         {
             // HTTP sends include synchronous response dispatch. Keep the slot busy until
             // every listener has returned so later responses cannot overtake this one.
-            this.ReleaseBusy();
-            this.TryFlush(token);
+            lock (this.frameLock)
+            {
+                this.isBusy = false;
+
+                if (retainForNextConnection && !this.isDisposed && !this.isStopped)
+                {
+                    this.retryFrame = inFlight;
+                    if (inFlight.IsCustom)
+                    {
+                        this.pendingMessageBytes += inFlight.Bytes;
+                    }
+
+                    if (hadConnectionStatus)
+                    {
+                        this.needsConnectionStatus = true;
+                    }
+                }
+                else
+                {
+                    if (hadConnectionStatus && !this.transport.IsConnected)
+                    {
+                        this.needsConnectionStatus = true;
+                    }
+
+                    this.framesCompleted++;
+                }
+
+                if (this.isStopped && !this.transport.IsConnected)
+                {
+                    this.AbandonUnsentLocked();
+                }
+                else
+                {
+                    this.TryStartFlushLocked(token);
+                    this.CompleteFlushWaitersLocked();
+                }
+            }
         }
     }
 
@@ -397,21 +570,21 @@ internal sealed class OpAmpPipe : IDisposable
         }
     }
 
-    private void ReleaseBusy()
-    {
-        lock (this.frameLock)
-        {
-            this.isBusy = false;
-            this.framesCompleted++;
-        }
-    }
-
     // A queued frame and the bytes it counts towards MaxPendingMessageBytes.
-    private readonly struct PendingFrame(AgentToServer message, long bytes)
+    private readonly struct PendingFrame
     {
-        public AgentToServer Message { get; } = message;
+        public PendingFrame(AgentToServer message, long bytes, bool isCustom)
+        {
+            this.Message = message;
+            this.Bytes = bytes;
+            this.IsCustom = isCustom;
+        }
 
-        public long Bytes { get; } = bytes;
+        public AgentToServer Message { get; }
+
+        public long Bytes { get; }
+
+        public bool IsCustom { get; }
     }
 
     private readonly struct FlushWaiter
