@@ -21,9 +21,14 @@ internal static class PersistentStorageHelper
     // files that only differ by case, which are distinct files on case-sensitive file systems, are left alone.
     private const string BlobExtension = ".blob";
     private const string LeaseExtension = ".lock";
+    private const string OwnerExtension = ".owner";
+    private const string ProcessExtension = ".process";
     private const string TemporaryExtension = ".tmp";
     private const string TimestampFormat = "yyyy-MM-ddTHHmmss.fffffffZ";
     private const int GuidLength = 32;
+    private const int TokenLength = GuidLength;
+    private const int MachineKeyLength = 16;
+    private const int MaxLeasesReleasedPerScan = 256;
 
 #if NET
     private const int MaximumSymbolicLinks = 40;
@@ -43,8 +48,17 @@ internal static class PersistentStorageHelper
     private const int TarHeaderTypeFlagOffset = 156;
 #endif
 
+    private static readonly Dictionary<string, ProcessFile> ProcessFiles = new(StringComparer.Ordinal);
+    private static readonly List<ProcessFile> ReplacedProcessFiles = [];
+    private static readonly string MachineKey = GetMachineKey();
+    private static readonly Dictionary<string, bool> LockSupport = new(StringComparer.Ordinal);
+    private static readonly TimeSpan ProcessFileGracePeriod = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan ForeignProcessFilePeriod = TimeSpan.FromHours(1);
+    private static readonly object ProcessFilesSync = new();
     private static readonly TimeSpan MaximumPastTimestampOffset = TimeSpan.FromDays(100 * 365);
     private static readonly TimeSpan MaximumFutureTimestampOffset = TimeSpan.FromDays(365);
+
+    private static Timer? retirementTimer;
 
 #if NET
     /// <summary>
@@ -84,7 +98,10 @@ internal static class PersistentStorageHelper
         }
     }
 
-    internal static bool RemoveExpiredLease(DateTime leaseDeadline, string filePath)
+    internal static bool RemoveExpiredLease(
+        DateTime leaseDeadline,
+        string filePath,
+        Dictionary<string, List<string>>? ownerFiles = null)
     {
         var success = false;
 
@@ -120,6 +137,7 @@ internal static class PersistentStorageHelper
                 {
                     File.Move(filePath, newFilePath);
                     success = true;
+                    RemoveOwnerFiles(filePath, ownerFiles);
                 }
                 catch (Exception ex)
                 {
@@ -164,7 +182,25 @@ internal static class PersistentStorageHelper
         var retentionDeadline = currentUtcDateTime - TimeSpan.FromMilliseconds(retentionPeriodInMilliseconds);
         var timeoutDeadline = currentUtcDateTime - TimeSpan.FromMilliseconds(writeTimeoutInMilliseconds);
 
-        foreach (var file in Directory.EnumerateFiles(directoryPath).OrderByDescending(filename => filename))
+        var files = Directory.EnumerateFiles(directoryPath).OrderByDescending(filename => filename).ToList();
+
+        // The owner files are found once, rather than for each lease that expires, which would look at every file for each
+        var ownerFiles = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles("*" + OwnerExtension))
+        {
+            if (IsOwnerFile(info, out var leaseName, out _))
+            {
+                if (!ownerFiles.TryGetValue(leaseName, out var owners))
+                {
+                    ownerFiles[leaseName] = owners = [];
+                }
+
+                owners.Add(info.FullName);
+            }
+        }
+
+        foreach (var file in files)
         {
             var success = RemoveTimedOutTmpFiles(timeoutDeadline, file);
 
@@ -173,13 +209,15 @@ internal static class PersistentStorageHelper
                 continue;
             }
 
-            success = RemoveExpiredLease(leaseDeadline, file);
+            success = RemoveExpiredLease(leaseDeadline, file, ownerFiles);
 
             if (!success)
             {
                 RemoveExpiredBlob(retentionDeadline, file);
             }
         }
+
+        RemoveOrphanedOwnerFiles(directoryPath);
     }
 
     internal static void WriteAllBytes(string path, ReadOnlySpan<byte> buffer)
@@ -340,6 +378,438 @@ internal static class PersistentStorageHelper
         {
             PersistentStorageEventSource.Log.CouldNotDeleteFileBlob(claimedPath, ex);
             return 0;
+        }
+    }
+
+    /// <summary>
+    /// Creates a token that identifies a process, which starts with a value that is the same for the processes of a machine.
+    /// </summary>
+    /// <remarks>
+    /// A storage directory may be shared by machines, which do not necessarily see each other's locks, so a process is
+    /// only taken to have exited if it is one of this machine.
+    /// </remarks>
+    /// <returns>The token.</returns>
+    internal static string CreateToken()
+        => MachineKey + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture).Remove(0, MachineKey.Length);
+
+    internal static string GetMachineKey(string name)
+    {
+        // FNV-1a, as the value must be the same for every process, which the hash codes of strings are not
+        var hash = 14695981039346656037;
+
+        foreach (var c in name.ToUpperInvariant())
+        {
+            hash = (hash ^ c) * 1099511628211;
+        }
+
+        return hash.ToString("x16", CultureInfo.InvariantCulture);
+    }
+
+    internal static bool IsOwnershipFileName(string fileName)
+        => TryParseOwnerFileName(fileName, out _, out _) || TryParseProcessFileName(fileName, out _);
+
+    /// <summary>
+    /// Determines whether a file is one that is created to record which process owns leases.
+    /// </summary>
+    /// <param name="file">The file.</param>
+    /// <returns>
+    /// <see langword="true"/> if it is named like one, and is empty, as they are created;
+    /// otherwise <see langword="false"/>.
+    /// </returns>
+    internal static bool IsOwnershipFile(FileInfo file)
+        => IsOwnershipFileName(file.Name) && file.Length == 0;
+
+    /// <summary>
+    /// Takes ownership of a lease, for as long as the process is running, while it is being published.
+    /// </summary>
+    /// <remarks>
+    /// The expiry of a lease is a time in the future that is recorded in the name of the file, so it outlives the
+    /// process that took the lease. To let other processes tell that the process that took a lease has exited, each
+    /// process holds an exclusive lock on a file in the storage directory that is named with a token that is unique to
+    /// the process. The operating system releases the lock when the process exits or is terminated. Each lease that the
+    /// process takes has an owner file, which is empty and has the token of the process in its name after that of the
+    /// lease, which is when other processes may release the lease.
+    /// <para/>
+    /// As each lease has an owner file for each process that took it, a lease that is taken by a process that does not
+    /// create owner files, such as an earlier version, has none and is only released when it expires. The owner file is
+    /// created before the lease is published, so that a process that is terminated while it is publishing a lease
+    /// cannot leave a lease that has no owner, and is only removed here if it was created here and the lease could not
+    /// be published. Nothing is read from the files, so they cannot be used to make the process do anything but what
+    /// their names say.
+    /// </remarks>
+    /// <param name="leasePath">The path that the blob is to be given, which includes its lease.</param>
+    /// <param name="publish">The action that gives the blob the path.</param>
+    /// <exception cref="IOException">Another attempt to take the same lease is in progress.</exception>
+    internal static void PublishLease(string leasePath, Action publish)
+    {
+        var ownerPath = TryCreateOwnerFile(leasePath);
+
+        try
+        {
+            publish();
+        }
+        catch (Exception)
+        {
+            if (ownerPath != null)
+            {
+                RemoveOwnerFile(ownerPath);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Removes the owner file that this process has for a lease that no longer exists.
+    /// </summary>
+    /// <param name="leasePath">The path of the lease.</param>
+    internal static void ReleaseOwnership(string leasePath)
+    {
+        // The owner file is kept if the lease was replaced by one with the same name
+        if (!leasePath.EndsWith(LeaseExtension, StringComparison.Ordinal) || File.Exists(leasePath))
+        {
+            return;
+        }
+
+        var directory = GetDirectory(leasePath);
+
+        lock (ProcessFilesSync)
+        {
+            if (ProcessFiles.TryGetValue(directory, out var process))
+            {
+                RemoveOwnerFile(GetOwnerPath(leasePath, process.Token));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases the lock that the process holds on a storage directory, and on any directory in it, such as when the
+    /// directory is to be removed.
+    /// </summary>
+    /// <remarks>
+    /// The leases of the process in the directory are no longer owned by it, so may be released by other processes.
+    /// </remarks>
+    /// <param name="directoryPath">The path of the storage directory.</param>
+    internal static void ReleaseProcessFile(string directoryPath)
+    {
+        var directory = GetFullDirectory(directoryPath);
+
+        lock (ProcessFilesSync)
+        {
+            foreach (var key in ProcessFiles.Keys.ToList())
+            {
+                if (string.Equals(key, directory, StringComparison.Ordinal)
+                    || key.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                {
+                    ProcessFiles[key].Stream.Dispose();
+                    ProcessFiles.Remove(key);
+                }
+            }
+
+            foreach (var replaced in ReplacedProcessFiles.ToList())
+            {
+                var path = Path.GetDirectoryName(replaced.FilePath) ?? string.Empty;
+
+                if (string.Equals(path, directory, StringComparison.Ordinal)
+                    || path.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                {
+                    replaced.Stream.Dispose();
+                    ReplacedProcessFiles.Remove(replaced);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Releases the leases of blobs that are owned by processes that are no longer running, and removes the files of
+    /// the processes.
+    /// </summary>
+    /// <param name="directoryPath">The path of the storage directory.</param>
+    /// <param name="boundary">
+    /// The name of the blob of the newest lease that was not considered, if any, so that blobs that are older are not
+    /// returned until the lease could be released.
+    /// </param>
+    /// <returns>
+    /// <see langword="true"/> if more leases remain that could be released, which a further call releases;
+    /// otherwise <see langword="false"/>.
+    /// </returns>
+    internal static bool ReleaseAbandonedLeases(string directoryPath, out string? boundary)
+    {
+        boundary = null;
+
+        // A process cannot be told to have exited if locks do not show that it is running
+        if (!AreLocksEnforced(GetFullDirectory(directoryPath)))
+        {
+            return false;
+        }
+
+        var leases = new List<string>();
+        var processes = new List<string>();
+        var ownerFiles = new List<string>();
+        var owners = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles())
+        {
+            var file = info.FullName;
+            var fileName = info.Name;
+
+            if (IsOwnerFile(info, out var leaseName, out var token))
+            {
+                if (!owners.TryGetValue(leaseName, out var tokens))
+                {
+                    owners[leaseName] = tokens = [];
+                }
+
+                tokens.Add(token);
+                ownerFiles.Add(file);
+            }
+            else if (TryParseProcessFileName(fileName, out _))
+            {
+                processes.Add(file);
+            }
+            else if (fileName.EndsWith(LeaseExtension, StringComparison.Ordinal) && IsLeaseFileName(fileName))
+            {
+                leases.Add(file);
+            }
+        }
+
+        // A process that owns many leases is only looked at once, rather than for each of them
+        var running = new HashSet<string>(StringComparer.Ordinal);
+        var released = 0;
+        var more = false;
+
+        // The newest are released first, as blobs are replayed from the newest, so those are the first to be available
+        leases.Sort((x, y) => string.CompareOrdinal(Path.GetFileName(y), Path.GetFileName(x)));
+
+        for (var i = 0; i < leases.Count; i++)
+        {
+            if (!owners.TryGetValue(Path.GetFileName(leases[i]), out var tokens) ||
+                !TryReleaseAbandonedLease(leases[i], tokens, running))
+            {
+                continue;
+            }
+
+            if (++released < MaxLeasesReleasedPerScan)
+            {
+                continue;
+            }
+
+            // Each lease that is released is checked against the files that are in the directory when it is, so
+            // the time taken before any are available is bounded for a large backlog, the rest of which is
+            // released by further calls. Blobs older than the next lease with an owner are held back until then.
+            for (var next = i + 1; next < leases.Count; next++)
+            {
+                if (owners.ContainsKey(Path.GetFileName(leases[next])))
+                {
+                    boundary = Path.GetFileName(RemoveLeases(leases[next]));
+                    more = true;
+                    break;
+                }
+            }
+
+            break;
+        }
+
+        // The files that are left behind are not left until the storage is maintained, as that may never happen in
+        // processes that do not run for long, such as command line tools that are run repeatedly
+        var leaseNames = new HashSet<string>(leases.Select(Path.GetFileName)!, StringComparer.Ordinal);
+
+        foreach (var ownerFile in ownerFiles)
+        {
+            if (TryParseOwnerFileName(Path.GetFileName(ownerFile), out var lease, out var token) &&
+                !leaseNames.Contains(lease))
+            {
+                RemoveOrphanedOwnerFile(ownerFile, Path.Combine(GetDirectory(ownerFile), lease), token, out _, running);
+            }
+        }
+
+        // The files of processes of other machines cannot be told to be in use, so they are only removed once
+        // nothing refers to them, and they have been there for much longer than it takes to take a lease
+        var referenced = new HashSet<string>(owners.Values.SelectMany(tokens => tokens), StringComparer.Ordinal);
+
+        foreach (var process in processes)
+        {
+            RemoveExitedProcessFile(process, referenced);
+        }
+
+        return more;
+    }
+
+    internal static bool TryReleaseAbandonedLease(
+        string leasePath,
+        IReadOnlyCollection<string> tokens,
+        HashSet<string>? running = null)
+    {
+        try
+        {
+            // The files of the processes are locked while the lease is released, so that it is only released by one process.
+            // A lease is only abandoned if every process that took it has exited, as more than one may have tried to.
+            return WhileExited(
+                tokens,
+                GetDirectory(leasePath),
+                () =>
+                {
+                    // The owners were listed before the files of the processes were locked, so the lease may have been
+                    // released by another process since, and taken again with the same name, or another process may
+                    // have since started to take it, which the owner files that were listed would not show, so the
+                    // owners are listed again, and the lease is only released if they are the same
+                    var current = GetOwnerTokens(leasePath);
+
+                    if (current.Count != tokens.Count || !tokens.All(current.Contains))
+                    {
+                        return false;
+                    }
+
+                    RenameFile(leasePath, RemoveLeases(leasePath));
+
+                    foreach (var token in tokens)
+                    {
+                        TryDeleteFile(GetOwnerPath(leasePath, token));
+                    }
+
+                    return true;
+                },
+                running);
+        }
+        catch (Exception ex)
+        {
+            PersistentStorageEventSource.Log.CouldNotRemoveExpiredLease(leasePath, RemoveLeases(leasePath), ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the owner files of leases that no longer exist, and the files of processes that are no longer running.
+    /// </summary>
+    /// <param name="directoryPath">The path of the storage directory.</param>
+    internal static void RemoveOrphanedOwnerFiles(string directoryPath)
+    {
+        var directory = GetFullDirectory(directoryPath);
+
+        // A process cannot be told to have exited if locks do not show that it is running
+        if (!AreLocksEnforced(directory))
+        {
+            return;
+        }
+
+        ProcessFile? own;
+        long changes;
+
+        lock (ProcessFilesSync)
+        {
+            ProcessFiles.TryGetValue(directory, out own);
+            changes = own?.Changes ?? 0;
+        }
+
+        var ownFiles = 0;
+        var ownRemoved = 0;
+
+        foreach (var info in new DirectoryInfo(directoryPath).EnumerateFiles())
+        {
+            var file = info.FullName;
+            var fileName = info.Name;
+
+            if (IsOwnerFile(info, out var leaseName, out var token))
+            {
+                var removed = RemoveOrphanedOwnerFile(
+                    file,
+                    Path.Combine(GetDirectory(file), leaseName),
+                    token,
+                    out var counted);
+
+                if (counted)
+                {
+                    // The count of the process was changed by it, which is not a change to what was listed
+                    ownRemoved++;
+                }
+                else if (!removed && own != null && string.Equals(token, own.Token, StringComparison.Ordinal))
+                {
+                    ownFiles++;
+                }
+            }
+            else if (TryParseProcessFileName(fileName, out _))
+            {
+                RemoveExitedProcessFile(file);
+            }
+        }
+
+        if (own == null)
+        {
+            return;
+        }
+
+        lock (ProcessFilesSync)
+        {
+            // The owner files of the process are removed by other processes when its leases expire, which it does not
+            // see, so the number it has is corrected, unless it has since created or removed any, other than those
+            // removed here, which may not have been listed, or may have been counted. The file that is locked is
+            // released if it has none, as it would otherwise stop the directory being removed.
+            if (ProcessFiles.TryGetValue(directory, out var current) &&
+                ReferenceEquals(current, own) &&
+                own.Changes == changes + ownRemoved)
+            {
+                // The path may refer to another directory than the one the leases were taken in, such as if it is a
+                // link that has since been changed, in which case none of their owner files would be seen, so the lock
+                // is kept for as long as any lease that was taken is still active
+                if (ownFiles > 0 || !HasActiveLeases(own, DateTime.UtcNow))
+                {
+                    own.Leases = ownFiles;
+
+                    if (ownFiles == 0)
+                    {
+                        ReleaseProcessFile(directory, own);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stops locking the files that are kept locked for leases of this process that have all expired, which is
+    /// known from the leases that it took, and so does not depend on the directories they were taken in, which may
+    /// since have been replaced or removed.
+    /// </summary>
+    internal static void RetireExpiredLeases()
+        => RetireExpiredLeases(DateTime.UtcNow);
+
+    /// <summary>
+    /// Stops locking the files that are kept locked for leases of this process that have all expired at the specified
+    /// time.
+    /// </summary>
+    /// <remarks>
+    /// Nothing is removed, as the directories may not be those that the leases were taken in. The leases and the files
+    /// that record them are released and removed by the storage when it is read or maintained, which treats the
+    /// process as no longer running as its file is no longer locked, which it no longer needs to be.
+    /// </remarks>
+    /// <param name="now">The time to retire the leases that have expired at.</param>
+    internal static void RetireExpiredLeases(DateTime now)
+    {
+        lock (ProcessFilesSync)
+        {
+            foreach (var pair in ProcessFiles.ToList())
+            {
+                if (ExpireLeases(pair.Value, now))
+                {
+                    pair.Value.Stream.Dispose();
+                    ProcessFiles.Remove(pair.Key);
+                }
+            }
+
+            foreach (var replaced in ReplacedProcessFiles.ToList())
+            {
+                if (ExpireLeases(replaced, now))
+                {
+                    replaced.Stream.Dispose();
+                    ReplacedProcessFiles.Remove(replaced);
+                }
+            }
+
+            // Nothing is left to do once the process has no files that are locked
+            if (ProcessFiles.Count == 0 && ReplacedProcessFiles.Count == 0)
+            {
+                retirementTimer?.Dispose();
+                retirementTimer = null;
+            }
         }
     }
 
@@ -911,6 +1381,740 @@ internal static class PersistentStorageHelper
         return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
     }
 
+    private static string GetDirectory(string path)
+        => Path.GetDirectoryName(Path.GetFullPath(path))!;
+
+    private static string GetFullDirectory(string directoryPath)
+        => GetDirectory(Path.Combine(directoryPath, "x"));
+
+    private static string GetOwnerPath(string leasePath, string token)
+        => leasePath + "." + token + OwnerExtension;
+
+    private static bool IsToken(string value)
+        => value.Length == TokenLength && IsLowercaseHexadecimal(value, 0);
+
+    private static bool IsThisMachine(string token)
+        => token.StartsWith(MachineKey, StringComparison.Ordinal);
+
+    private static string GetMachineKey()
+    {
+        string name;
+
+        try
+        {
+            name = Environment.MachineName;
+        }
+        catch (InvalidOperationException)
+        {
+            name = string.Empty;
+        }
+
+        if (string.IsNullOrEmpty(name))
+        {
+            // Nothing is known that processes could have in common, so none is taken to be of the same machine as another
+            return Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture).Remove(MachineKeyLength);
+        }
+
+        return GetMachineKey(name);
+    }
+
+    private static bool TryParseProcessFileName(string fileName, out string token)
+    {
+        token = string.Empty;
+
+        if (!fileName.EndsWith(ProcessExtension, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var value = fileName.Substring(0, fileName.Length - ProcessExtension.Length);
+
+        if (!IsToken(value))
+        {
+            return false;
+        }
+
+        token = value;
+        return true;
+    }
+
+    private static bool TryParseOwnerFileName(string fileName, out string leaseName, out string token)
+    {
+        leaseName = string.Empty;
+        token = string.Empty;
+
+        if (!fileName.EndsWith(OwnerExtension, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // The name is that of the lease, then a dot, then the token of the process, then the extension
+        var withoutExtension = fileName.Substring(0, fileName.Length - OwnerExtension.Length);
+        var tokenStart = withoutExtension.Length - TokenLength;
+
+        if (tokenStart < 2 || withoutExtension[tokenStart - 1] != '.')
+        {
+            return false;
+        }
+
+        var tokenValue = withoutExtension.Substring(tokenStart);
+        var leaseValue = withoutExtension.Substring(0, tokenStart - 1);
+
+        if (!IsToken(tokenValue) ||
+            !leaseValue.EndsWith(LeaseExtension, StringComparison.Ordinal) ||
+            !IsLeaseFileName(leaseValue))
+        {
+            return false;
+        }
+
+        leaseName = leaseValue;
+        token = tokenValue;
+        return true;
+    }
+
+    private static ProcessFile? GetProcessFile(string directory)
+    {
+        if (!AreLocksEnforced(directory))
+        {
+            return null;
+        }
+
+        if (ProcessFiles.TryGetValue(directory, out var existing))
+        {
+            if (IsLocked(existing.FilePath))
+            {
+                return existing;
+            }
+
+            // The file was removed, or replaced by another one, such as by the directory being replaced by a copy of it,
+            // so the lock is no longer of any use for new leases as nothing that looks at the file would see that the
+            // process is running. The path may now refer to another directory, so the lock is kept for as long as any
+            // lease that was taken with it is active, as the directory it was taken in may still be in use.
+            if (HasActiveLeases(existing, DateTime.UtcNow))
+            {
+                ReplacedProcessFiles.Add(existing);
+                StartRetirementTimer();
+            }
+            else
+            {
+                existing.Stream.Dispose();
+            }
+
+            ProcessFiles.Remove(directory);
+        }
+
+        // The file could be removed as that of a process that has exited between it being created and locked, if the process
+        // was suspended for long enough, which is not possible once it is locked, so it is checked for once it has been
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var token = CreateToken();
+            var path = Path.Combine(directory, token + ProcessExtension);
+            FileStream? stream = null;
+
+            try
+            {
+                // The file is created, and not opened, so that an existing file or link is never used
+                stream = OpenFile(path, FileMode.CreateNew, FileAccess.ReadWrite);
+
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+
+                var created = new ProcessFile(token, path, stream);
+
+                ProcessFiles.Add(directory, created);
+                stream = null;
+
+                StartRetirementTimer();
+
+                return created;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(PersistentStorageHelper),
+                    $"Could not create the process file {path}",
+                    ex);
+                return null;
+            }
+            finally
+            {
+                stream?.Dispose();
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Determines whether a file that is locked cannot be opened by the process that locked it, which is not the case
+    /// when locks are not supported by the file system, or have been turned off, so that a file that can be opened
+    /// cannot be taken to mean that the process that created it has exited.
+    /// </summary>
+    /// <param name="directory">The path of the storage directory.</param>
+    /// <returns><see langword="true"/> if locks are enforced; otherwise <see langword="false"/>.</returns>
+    private static bool AreLocksEnforced(string directory)
+    {
+        lock (ProcessFilesSync)
+        {
+            if (LockSupport.TryGetValue(directory, out var enforced))
+            {
+                return enforced;
+            }
+
+            // The file is named so that it is removed as a temporary file if this process is terminated before it is
+            var path = Path.Combine(directory, GetUniqueFileName(".blob.tmp"));
+            var tested = false;
+            FileStream? stream = null;
+
+            try
+            {
+                stream = OpenFile(path, FileMode.CreateNew, FileAccess.ReadWrite);
+                enforced = IsLocked(path);
+
+                if (!enforced && !File.Exists(path))
+                {
+                    // The file was removed, such as by the storage being maintained, which does not show that files
+                    // cannot be locked, so nothing is concluded, and it is tried again
+                    return false;
+                }
+
+                if (enforced)
+                {
+                    // The file could have failed to be opened for another reason, such as there being no more files
+                    // that can be opened, which it would not be possible to open another file for either
+                    var control = Path.Combine(directory, GetUniqueFileName(".blob.tmp"));
+
+                    try
+                    {
+                        using var other = OpenFile(control, FileMode.CreateNew, FileAccess.ReadWrite);
+                    }
+                    finally
+                    {
+                        TryDeleteFile(control);
+                    }
+                }
+
+                tested = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Nothing can be said about a directory that cannot be written to, such as because it was removed or
+                // the disk is full, so leases are left to expire for now, and it is tried again as that may not last
+                return false;
+            }
+            finally
+            {
+                stream?.Dispose();
+                TryDeleteFile(path);
+            }
+
+            if (!tested)
+            {
+                return false;
+            }
+
+            if (!enforced)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageInformation(
+                    nameof(PersistentStorageHelper),
+                    $"Files cannot be locked in {directory}, so leases are only released when they expire");
+            }
+
+            LockSupport[directory] = enforced;
+
+            return enforced;
+        }
+    }
+
+    private static bool IsLocked(string path)
+    {
+        try
+        {
+            // The file can only be opened if it is not the one that is locked
+            using var probe = OpenFile(path, FileMode.Open, FileAccess.ReadWrite);
+            return false;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static string? TryCreateOwnerFile(string leasePath)
+    {
+        if (!IsLeaseFileName(Path.GetFileName(leasePath)))
+        {
+            // Nothing could find the owner file of a lease that is not one that is created for a blob of the provider
+            return null;
+        }
+
+        var directory = GetDirectory(leasePath);
+
+        lock (ProcessFilesSync)
+        {
+            // The lease expires by time alone if its owner cannot be recorded
+            var process = GetProcessFile(directory);
+
+            if (process == null)
+            {
+                return null;
+            }
+
+            var ownerPath = GetOwnerPath(leasePath, process.Token);
+
+            try
+            {
+                // The file is created, and not opened, so that an existing file or link is never written to
+                using var stream = OpenFile(ownerPath, FileMode.CreateNew, FileAccess.Write);
+            }
+            catch (IOException) when (File.Exists(ownerPath) || Directory.Exists(ownerPath))
+            {
+                ReleaseUnusedProcessFile(directory, process);
+
+                if (File.Exists(leasePath))
+                {
+                    // The lease is replaced by one with the same name, such as when a blob is written to again before the
+                    // time has changed, so the owner file stays as it is, and is not removed if it cannot be replaced
+                    return null;
+                }
+
+                // Something else is taking the lease, so it is left to do so, as the owner file would not be its own
+                throw new IOException($"The lease '{leasePath}' is already being taken.");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(PersistentStorageHelper),
+                    $"Could not create the owner file {ownerPath}",
+                    ex);
+                ReleaseUnusedProcessFile(directory, process);
+                return null;
+            }
+
+            process.Leases++;
+            process.Changes++;
+            process.Deadlines[ownerPath] = GetDateTimeFromLeaseName(leasePath);
+
+            return ownerPath;
+        }
+    }
+
+    private static bool RemoveOwnerFile(string ownerPath)
+    {
+        lock (ProcessFilesSync)
+        {
+            // Only a file that is empty, as they are created, is one of them, and not another that is named like one
+            var info = new FileInfo(ownerPath);
+
+            if (!info.Exists || !IsEmpty(info))
+            {
+                return false;
+            }
+
+            TryDeleteFile(ownerPath);
+
+            // The lease is still owned if the file could not be removed, as it is then removed when the storage is maintained
+            if (File.Exists(ownerPath))
+            {
+                return false;
+            }
+
+            if (!TryParseOwnerFileName(Path.GetFileName(ownerPath), out _, out var token)
+                || !ProcessFiles.TryGetValue(GetDirectory(ownerPath), out var process)
+                || !string.Equals(process.Token, token, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            // The file that is locked is no longer of any use once the last lease that it was for has gone, and
+            // would otherwise stop the directory being removed, or be left behind, for each directory that is used
+            process.Changes++;
+            process.Deadlines.Remove(ownerPath);
+
+            if (--process.Leases <= 0)
+            {
+                ReleaseProcessFile(GetDirectory(ownerPath), process);
+            }
+
+            return true;
+        }
+    }
+
+    private static void ReleaseUnusedProcessFile(string directory, ProcessFile process)
+    {
+        // Nothing would otherwise close a file that was created for an owner file that could not be, which would
+        // stop the directory being removed, as there is no owner file for the process that could be removed
+        if (process.Leases <= 0)
+        {
+            ReleaseProcessFile(directory, process);
+        }
+    }
+
+    private static void StartRetirementTimer()
+    {
+        // The files are no longer locked once the leases they are for expire even if the storage is no longer being
+        // maintained, such as because it has been disposed, as they would otherwise stay locked for as long as the
+        // process runs
+        retirementTimer ??= new Timer(
+            _ => RetireExpiredLeases(),
+            null,
+            ProcessFileGracePeriod,
+            ProcessFileGracePeriod);
+    }
+
+    private static bool HasActiveLeases(ProcessFile process, DateTime now)
+        => process.Deadlines.Values.Any(deadline => deadline > now);
+
+    private static bool ExpireLeases(ProcessFile process, DateTime now)
+    {
+        var expired = process.Deadlines.Where(lease => lease.Value <= now).Select(lease => lease.Key).ToList();
+
+        foreach (var ownerPath in expired)
+        {
+            process.Deadlines.Remove(ownerPath);
+        }
+
+        return !HasActiveLeases(process, now);
+    }
+
+    private static void ReleaseProcessFile(string directory, ProcessFile process)
+    {
+        process.Stream.Dispose();
+        ProcessFiles.Remove(directory);
+        TryDeleteFile(process.FilePath);
+    }
+
+    private static bool IsProcessFile(FileInfo file)
+    {
+        // The files are created empty, so anything else is not one, nor is a link to something else
+        return !IsLink(file) && file.Length == 0;
+    }
+
+    private static bool IsLink(FileInfo file)
+    {
+#if NET
+        // FileAttributes.ReparsePoint is not used, as it is also set for files that are not links,
+        // such as OneDrive files
+        return file.LinkTarget != null;
+#else
+        return (file.Attributes & FileAttributes.ReparsePoint) != 0;
+#endif
+    }
+
+    private static HashSet<string> GetOwnerTokens(string leasePath)
+    {
+        var leaseName = Path.GetFileName(leasePath);
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+
+        var directory = new DirectoryInfo(GetDirectory(leasePath));
+
+        foreach (var file in directory.EnumerateFiles(leaseName + ".*" + OwnerExtension))
+        {
+            if (IsOwnerFile(file, out var name, out var token) &&
+                string.Equals(name, leaseName, StringComparison.Ordinal))
+            {
+                tokens.Add(token);
+            }
+        }
+
+        return tokens;
+    }
+
+    private static bool IsEmpty(FileInfo file)
+    {
+        try
+        {
+            return file.Length == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The file was removed, such as by another process, since it was listed
+            return false;
+        }
+    }
+
+    private static bool IsOwnerFile(FileInfo file, out string leaseName, out string token)
+    {
+        // The files are created empty, so anything else is not one that was created for a lease
+        if (TryParseOwnerFileName(file.Name, out leaseName, out token) && IsEmpty(file))
+        {
+            return true;
+        }
+
+        leaseName = string.Empty;
+        token = string.Empty;
+        return false;
+    }
+
+    private static void RemoveOwnerFiles(string leasePath, Dictionary<string, List<string>>? known)
+    {
+        var leaseName = Path.GetFileName(leasePath);
+
+        if (!IsLeaseFileName(leaseName))
+        {
+            return;
+        }
+
+        if (known != null)
+        {
+            if (known.TryGetValue(leaseName, out var owners))
+            {
+                foreach (var owner in owners)
+                {
+                    RemoveOwnerFile(owner);
+                }
+            }
+
+            return;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(GetDirectory(leasePath), leaseName + ".*" + OwnerExtension))
+        {
+            if (TryParseOwnerFileName(Path.GetFileName(file), out var name, out _) &&
+                string.Equals(name, leaseName, StringComparison.Ordinal))
+            {
+                RemoveOwnerFile(file);
+            }
+        }
+    }
+
+    private static FileStream OpenFile(string path, FileMode mode, FileAccess access)
+    {
+        // The files are not shared, which is what locks the file on Unix. Write access is also requested
+        // for the file that is locked, as file systems that emulate locks only support them for writers.
+#if NET
+        var options = new FileStreamOptions
+        {
+            Access = access,
+            Mode = mode,
+            Share = FileShare.None,
+        };
+
+        if (!OperatingSystem.IsWindows() && mode == FileMode.CreateNew)
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        return new FileStream(path, options);
+#else
+        return new FileStream(path, mode, access, FileShare.None);
+#endif
+    }
+
+    /// <summary>
+    /// Runs an action if the processes that have tokens have exited.
+    /// </summary>
+    /// <remarks>
+    /// The files of the processes stay locked while the action runs, if they still exist, so that nothing else can find
+    /// that the processes have exited until it is done.
+    /// </remarks>
+    /// <param name="tokens">The tokens of the processes.</param>
+    /// <param name="directory">The path of the storage directory.</param>
+    /// <param name="action">The action to run, which returns whether it did what it is for.</param>
+    /// <param name="running">The tokens of processes that have been found to be running, which is added to.</param>
+    /// <returns>
+    /// <see langword="true"/> if every process has exited and the action did what it is for;
+    /// otherwise <see langword="false"/>.
+    /// </returns>
+    private static bool WhileExited(
+        IEnumerable<string> tokens,
+        string directory,
+        Func<bool> action,
+        HashSet<string>? running = null)
+    {
+        var processFiles = new List<FileStream>();
+
+        try
+        {
+            foreach (var token in tokens)
+            {
+                if (running != null && running.Contains(token))
+                {
+                    // The process was found to be running already, which is not looked at again for each of its leases
+                    return false;
+                }
+
+                if (!IsThisMachine(token))
+                {
+                    // Whether the process is running cannot be told, as locks are not necessarily seen by other machines
+                    running?.Add(token);
+                    return false;
+                }
+
+                var path = Path.Combine(directory, token + ProcessExtension);
+                FileStream? processFile = null;
+
+                try
+                {
+                    // Only a file that is found not to exist shows that the process has exited, and not one that could not be
+                    // looked at, so the file is opened before it is looked at, which tells the two apart
+                    processFile = OpenFile(path, FileMode.Open, FileAccess.ReadWrite);
+
+                    if (processFile.Length != 0 || IsLink(new FileInfo(path)))
+                    {
+                        // The file is not one that was created by a process
+                        running?.Add(token);
+                        return false;
+                    }
+
+                    processFiles.Add(processFile);
+                    processFile = null;
+                }
+                catch (FileNotFoundException)
+                {
+                    // The file is removed once its process has exited
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The file is locked by the process that created it
+                    running?.Add(token);
+                    return false;
+                }
+                finally
+                {
+                    processFile?.Dispose();
+                }
+            }
+
+            return action();
+        }
+        finally
+        {
+            foreach (var processFile in processFiles)
+            {
+                processFile.Dispose();
+            }
+        }
+    }
+
+    private static bool RemoveOrphanedOwnerFile(
+        string ownerPath,
+        string leasePath,
+        string token,
+        out bool counted,
+        HashSet<string>? running = null)
+    {
+        counted = false;
+
+        if (File.Exists(leasePath))
+        {
+            return false;
+        }
+
+        // The lease could be about to be published, which does not take long, so the file is only in use for a short
+        // while after it is created. Once it has been there for longer, it is of no use whether or not its process is
+        // still running, and would otherwise stay for as long as it does if it could not be removed when it was no
+        // longer needed, such as because it was in use at the time.
+        if (File.GetLastWriteTimeUtc(ownerPath) < DateTime.UtcNow - ProcessFileGracePeriod)
+        {
+            counted = RemoveOwnerFile(ownerPath);
+            return !File.Exists(ownerPath);
+        }
+
+        // A process that has exited cannot publish a lease, but could have done so just before, so the lease is checked for again
+        var removed = false;
+
+        var gone = WhileExited(
+            [token],
+            GetDirectory(ownerPath),
+            () =>
+            {
+                if (File.Exists(leasePath))
+                {
+                    return false;
+                }
+
+                removed = RemoveOwnerFile(ownerPath);
+
+                return true;
+            },
+            running);
+
+        counted = removed;
+        return gone;
+    }
+
+    private static void RemoveExitedProcessFile(string processPath, HashSet<string>? referenced = null)
+    {
+        if (!TryParseProcessFileName(Path.GetFileName(processPath), out var token))
+        {
+            return;
+        }
+
+        var info = new FileInfo(processPath);
+        var period = ProcessFileGracePeriod;
+
+        if (!IsThisMachine(token))
+        {
+            // Whether the process of another machine is running cannot be told, as locks are not necessarily seen by
+            // this machine, so its file is only removed once nothing refers to it, and for much longer than it takes
+            // to take a lease. It is also only removed if it can be locked, as a lock that is seen shows it is in use.
+            if (referenced == null || referenced.Contains(token))
+            {
+                return;
+            }
+
+            period = ForeignProcessFilePeriod;
+        }
+
+        // A file that was only just created may not be locked yet, so is left until it is certain that it is not in use
+        if (!info.Exists || !IsProcessFile(info) || info.LastWriteTimeUtc > DateTime.UtcNow - period)
+        {
+            return;
+        }
+
+        var exited = false;
+        FileStream? processFile = null;
+
+        try
+        {
+            // The file can only be opened if the process that created it has exited
+            processFile = OpenFile(processPath, FileMode.Open, FileAccess.ReadWrite);
+            exited = true;
+
+            if (Path.DirectorySeparatorChar != '\\')
+            {
+                // The file is removed while it is locked, so that a process that is only just starting cannot lock it
+                // between the lock being released and the file being removed, which would leave it with a file that is
+                // not there. An open file cannot be removed on Windows, where such a process cannot lock the file
+                // before it is created.
+                TryDeleteFile(processPath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The file is locked by the process that created it
+        }
+        finally
+        {
+            processFile?.Dispose();
+        }
+
+        if (exited && File.Exists(processPath))
+        {
+            // The leases of the process are also released if the file does not exist, so nothing depends on it
+            TryDeleteFile(processPath);
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It is removed when the storage is maintained if it is still in use now
+        }
+    }
+
 #if NET
     /// <summary>
     /// Creates a directory, and every directory in its path that does not exist, accessible to the current user only.
@@ -919,13 +2123,12 @@ internal static class PersistentStorageHelper
     /// <see cref="Directory.CreateDirectory(string, UnixFileMode)"/> only applies the mode to the last directory of the
     /// path, and creates any missing parent directories with the default permissions, which leave them accessible to
     /// whichever other users the umask of the process allows. Each directory that does not exist is therefore created
-    /// on its own, starting with the first one that is missing. The permissions of directories that already exist
-    /// are left unchanged.<para/>
-    /// The part of the path that already exists may contain directories or symbolic links that were created by another
-    /// user. When the permissions are checked, each directory is therefore only created once the directory it is created
-    /// in has been verified in the same way as the path of the storage directory, so that nothing is created in, or
-    /// through a symbolic link in, a directory that another user could change. Another user that creates one of the
-    /// directories first is detected when the next one is verified.
+    /// on its own, starting with the first one that is missing. The permissions of directories that already exist are
+    /// left unchanged.<para/> The part of the path that already exists may contain directories or symbolic links that
+    /// were created by another user. When the permissions are checked, each directory is therefore only created once
+    /// the directory it is created in has been verified in the same way as the path of the storage directory, so that
+    /// nothing is created in, or through a symbolic link in, a directory that another user could change. Another user
+    /// that creates one of the directories first is detected when the next one is verified.
     /// </remarks>
     /// <param name="path">The path of the directory.</param>
     /// <param name="checkPermissions">Whether the directory each directory is created in is verified first.</param>
@@ -976,12 +2179,12 @@ internal static class PersistentStorageHelper
     /// </summary>
     /// <remarks>
     /// Every blob in the storage directory is sent with the exporter's credentials, and blobs cannot authenticate
-    /// themselves, so the directory has to be the boundary. It must be owned by the current user and must not be writable
-    /// by other users. Every directory and symbolic link that is traversed to reach it must also be owned by the current
-    /// user or root, and must not be writable by other users, so that no other user can replace the directory, or any
-    /// directory it is in, after it has been verified, or replace any of them while it is being read.<para/>
-    /// Owners are compared by user ID, which is not enough to identify the current user where the user ID of the current
-    /// user is also reported for the owners that are not mapped into a Linux user namespace (see
+    /// themselves, so the directory has to be the boundary. It must be owned by the current user and must not be
+    /// writable by other users. Every directory and symbolic link that is traversed to reach it must also be owned by
+    /// the current user or root, and must not be writable by other users, so that no other user can replace the
+    /// directory, or any directory it is in, after it has been verified, or replace any of them while it is being
+    /// read.<para/> Owners are compared by user ID, which is not enough to identify the current user where the user ID
+    /// of the current user is also reported for the owners that are not mapped into a Linux user namespace (see
     /// <see cref="IsUserIdAmbiguous"/>). There, the current user must also be able to do something to each directory
     /// that only its owner is permitted to do (see <see cref="CanChangeTimestamps"/>).
     /// </remarks>
@@ -1242,5 +2445,33 @@ internal static class PersistentStorageHelper
         internal Func<string, string> ReadProcFile { get; } = readProcFile;
 
         internal Func<string, bool> CanChangeTimestamps { get; } = canChangeTimestamps;
+    }
+
+    private sealed class ProcessFile(string token, string path, FileStream stream)
+    {
+        public string Token { get; } = token;
+
+        public string FilePath { get; } = path;
+
+        public FileStream Stream { get; } = stream;
+
+        /// <summary>
+        /// Gets or sets the number of owner files that the process has created in the directory that still exist.
+        /// Access is synchronized using <see cref="ProcessFilesSync"/>.
+        /// </summary>
+        public int Leases { get; set; }
+
+        /// <summary>
+        /// Gets or sets the number of times that the process has created or removed an owner file in the directory.
+        /// Access is synchronized using <see cref="ProcessFilesSync"/>.
+        /// </summary>
+        public long Changes { get; set; }
+
+        /// <summary>
+        /// Gets the time that each lease that the process has taken expires, by the path of its owner file, which is
+        /// known without looking at the directory, whose path may since have come to refer to another one.
+        /// Access is synchronized using <see cref="ProcessFilesSync"/>.
+        /// </summary>
+        public Dictionary<string, DateTime> Deadlines { get; } = new(StringComparer.Ordinal);
     }
 }
