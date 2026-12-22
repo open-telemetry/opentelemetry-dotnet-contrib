@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11

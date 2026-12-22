@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
 * Fixed activities started by a job excluded by `Filter` being collected as
   new root traces. The unrecorded job activity now stays current until the job
   completes, so the default sampler drops them.

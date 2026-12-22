@@ -9,10 +9,10 @@
     <OpenTelemetryCoreLatestVersion>1.22.0</OpenTelemetryCoreLatestVersion>
     <OpenTelemetryCoreUnstableLatestVersion>1.22.0-beta.1</OpenTelemetryCoreUnstableLatestVersion>
     <OpenTelemetryCoreLatestPrereleaseVersion>1.22.0-rc.2</OpenTelemetryCoreLatestPrereleaseVersion>
-    <OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>1.21.0</OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>
-    <OpenTelemetryInstrumentationHttpLatestStableVersion>1.21.0</OpenTelemetryInstrumentationHttpLatestStableVersion>
-    <OpenTelemetryInstrumentationRuntimeLatestStableVersion>1.21.0</OpenTelemetryInstrumentationRuntimeLatestStableVersion>
-    <OpenTelemetryExtensionsEnrichmentUnstableLatestVersion>1.21.0-beta.1</OpenTelemetryExtensionsEnrichmentUnstableLatestVersion>
+    <OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>1.22.0</OpenTelemetryInstrumentationAspNetCoreLatestStableVersion>
+    <OpenTelemetryInstrumentationHttpLatestStableVersion>1.22.0</OpenTelemetryInstrumentationHttpLatestStableVersion>
+    <OpenTelemetryInstrumentationRuntimeLatestStableVersion>1.22.0</OpenTelemetryInstrumentationRuntimeLatestStableVersion>
+    <OpenTelemetryExtensionsEnrichmentUnstableLatestVersion>1.22.0-beta.1</OpenTelemetryExtensionsEnrichmentUnstableLatestVersion>
   </PropertyGroup>
 
   <ItemGroup Label="OpenTelemetry packages">
@@ -86,7 +86,7 @@
     <PackageVersion Include="Microsoft.ServiceFabric.Actors" Version="[8.4.268,)" />
     <PackageVersion Include="Microsoft.ServiceFabric.Services.Remoting" Version="[8.4.268,)" />
     <PackageVersion Include="Quartz" Version="[3.6.3,)" />
-    <PackageVersion Include="StackExchange.Redis" Version="[2.6.122,)" />
+    <PackageVersion Include="StackExchange.Redis" Version="[2.13.26,)" />
   </ItemGroup>
 
   <!-- Non-production packages are kept up-to-date by dependency automation -->

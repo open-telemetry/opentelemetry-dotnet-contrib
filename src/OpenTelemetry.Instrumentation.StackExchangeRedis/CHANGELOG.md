@@ -2,8 +2,17 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-17
+
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
+* Raise the minimum `StackExchange.Redis` version to `2.13.26`. Applications
+  using `StackExchange.Redis` 3.x need `3.5.15` or later for the security fix.
+  Mitigates [GHSA-xwcw-j975-4rq6](https://github.com/seredis/StackExchange.Redis/security/advisories/GHSA-xwcw-j975-4rq6).
+  ([#6255](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6255))
 
 ## 1.21.0-beta.1
 
