@@ -1339,47 +1339,57 @@ public class TestAWSClientInstrumentation : IDisposable
             Assert.Single(sends).Kind);
     }
 
+    // The sampler adds 7 bytes of trace state value to each entry that takes the context.
     [Theory]
-    [InlineData(true, 262_056, false)] // The sampler's trace state would take the message over the default limit
-    [InlineData(false, 262_056, false)]
-    [InlineData(true, 5, true)]
-    [InlineData(false, 5, true)]
+    [InlineData(true, new[] { 262_056 }, false)] // The trace state would take the message over the default limit
+    [InlineData(false, new[] { 262_056 }, false)]
+    [InlineData(true, new[] { 5 }, true)]
+    [InlineData(false, new[] { 5 }, true)]
+    [InlineData(true, new[] { 262_056, 100 }, false)] // One message over the limit leaves the trace state out of all
+    [InlineData(false, new[] { 262_056, 100 }, false)]
+    [InlineData(true, new[] { 130_980, 130_980 }, false)] // The trace state would take the batch over the limit
+    [InlineData(false, new[] { 130_980, 130_980 }, false)]
+    [InlineData(true, new[] { 130_970, 130_970 }, true)] // The batch stays within the limit with the trace state
+    [InlineData(false, new[] { 130_970, 130_970 }, true)]
 #if NETFRAMEWORK
     public void TestMessageSendBatchSamplerTraceStateKeptWithinSizeLimits(
         bool isSqs,
-        int bodySize,
+        int[] bodySizes,
         bool expectedTraceState)
 #else
     public async Task TestMessageSendBatchSamplerTraceStateKeptWithinSizeLimits(
         bool isSqs,
-        int bodySize,
+        int[] bodySizes,
         bool expectedTraceState)
 #endif
     {
         // The size limits are checked before the sampler adds to the trace state of the span.
-        var entries = new Dictionary<string, string>?[1];
+        var entries = new Dictionary<string, string>?[bodySizes.Length];
 
 #if NETFRAMEWORK
         var (sends, sentEntries) = SendBatch(
             isSqs,
             SemanticConventionVersion.V1_45_0,
             entries,
-            bodySizes: [bodySize],
+            bodySizes: bodySizes,
             sampler: new TraceStateSampler());
 #else
         var (sends, sentEntries) = await SendBatchAsync(
             isSqs,
             SemanticConventionVersion.V1_45_0,
             entries,
-            bodySizes: [bodySize],
+            bodySizes: bodySizes,
             sampler: new TraceStateSampler());
 #endif
 
         var send = Assert.Single(sends);
-        var sent = Assert.Single(sentEntries);
         Assert.Equal(ActivityKind.Producer, send.Kind);
-        Assert.Contains($"-{send.SpanId.ToHexString()}-", sent["traceparent"], StringComparison.Ordinal);
-        Assert.Equal(expectedTraceState, sent.ContainsKey("tracestate"));
+        Assert.Equal(bodySizes.Length, sentEntries.Count);
+        Assert.All(sentEntries, sent =>
+        {
+            Assert.Contains($"-{send.SpanId.ToHexString()}-", sent["traceparent"], StringComparison.Ordinal);
+            Assert.Equal(expectedTraceState, sent.ContainsKey("tracestate"));
+        });
     }
 
     [Theory]
