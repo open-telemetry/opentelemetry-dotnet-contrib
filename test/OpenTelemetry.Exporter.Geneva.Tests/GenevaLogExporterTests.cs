@@ -778,14 +778,17 @@ public class GenevaLogExporterTests
             // logRecordList should have 14 logRecord entries as there were 14 Log calls
             Assert.Equal(14, logRecordList.Count);
 
+            var buffer = exporter.RentBuffer();
             foreach (var logRecord in logRecordList)
             {
-                var serializedLog = exporter.SerializeLogRecord(logRecord);
+                var size = exporter.SerializeLogRecord(logRecord, buffer);
 
-                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(serializedLog.AsSpan());
+                var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(buffer.Buffer.AsSpan(0, size));
 
                 this.AssertFluentdForwardModeForLogRecord(exporterOptions, resource, fluentdData, logRecord);
             }
+
+            buffer.Return();
         }
         finally
         {
