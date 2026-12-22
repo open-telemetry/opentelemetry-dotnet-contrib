@@ -71,6 +71,49 @@ public class AWSECSDetectorTests
         }
     }
 
+    [Fact]
+    public async Task TestEcsMetadataV3WindowsWithoutCgroup()
+    {
+        // Windows tasks have no /proc/self/cgroup and may only expose the v3
+        // metadata endpoint, so container.id must come from DockerId.
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-ec2.json",
+            "ecs_metadata/metadatav4-response-task-ec2.json");
+        metadataEndpoint.SetContainerJson(
+            """{"DockerId":"43481a6ce4842eec8fe72fc28500c6b52edcc0917f105b83379f88cac1ff3946","Name":"app"}""");
+        metadataEndpoint.SetTaskJson(
+            """{"Cluster":"default","TaskARN":"arn:aws:ecs:us-east-2:012345678910:task/9781c248-0edd-4cdb-9a93-f63cb662a5d3","Family":"app","Revision":"5","AvailabilityZone":"us-east-2b"}""");
+        using var cgroupFile = new TempFile("0::/");
+
+        using (EnvironmentVariableScope.Create(
+            (AWSECSMetadataURLKey, metadataEndpoint.Address.ToString()),
+            (AWSECSMetadataURLV4Key, null)))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resourceAttributes = ecsResourceDetector.Detect().Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.Equal("aws", resourceAttributes[ExpectedSemanticConventions.AttributeCloudProvider]);
+            Assert.Equal("aws_ecs", resourceAttributes[ExpectedSemanticConventions.AttributeCloudPlatform]);
+            Assert.Equal(
+                "43481a6ce4842eec8fe72fc28500c6b52edcc0917f105b83379f88cac1ff3946",
+                resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
+            Assert.Equal(
+                "arn:aws:ecs:us-east-2:012345678910:cluster/default",
+                resourceAttributes[ExpectedSemanticConventions.AttributeEcsClusterArn]);
+            Assert.Equal(
+                "arn:aws:ecs:us-east-2:012345678910:task/9781c248-0edd-4cdb-9a93-f63cb662a5d3",
+                resourceAttributes[ExpectedSemanticConventions.AttributeEcsTaskArn]);
+            Assert.Equal("app", resourceAttributes[ExpectedSemanticConventions.AttributeEcsTaskFamily]);
+            Assert.Equal("5", resourceAttributes[ExpectedSemanticConventions.AttributeEcsTaskRevision]);
+            Assert.Equal("us-east-2b", resourceAttributes[ExpectedSemanticConventions.AttributeCloudAvailabilityZone]);
+            Assert.Equal("us-east-2", resourceAttributes[ExpectedSemanticConventions.AttributeCloudRegion]);
+            Assert.Equal("012345678910", resourceAttributes[ExpectedSemanticConventions.AttributeCloudAccountID]);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(SemanticConventionVersions))]
     public async Task TestEcsMetadataV4Ec2(SemanticConventionVersion semanticConventionVersion)

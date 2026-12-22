@@ -62,7 +62,16 @@ internal sealed partial class AWSECSDetector : IResourceDetector
 
         try
         {
-            this.ExtractMetadataV4ResourceAttributes(resourceAttributes, hasContainerId);
+            if (Environment.GetEnvironmentVariable(AWSECSMetadataURLV4Key) != null)
+            {
+                this.ExtractMetadataV4ResourceAttributes(resourceAttributes, hasContainerId);
+            }
+            else
+            {
+                // Windows tasks (and older agents) may only expose the v3 endpoint,
+                // and have no cgroup file to read the container id from.
+                ExtractMetadataV3ResourceAttributes(resourceAttributes, hasContainerId);
+            }
         }
         catch (Exception ex)
         {
@@ -94,6 +103,67 @@ internal sealed partial class AWSECSDetector : IResourceDetector
     internal static bool IsECSProcess() =>
         Environment.GetEnvironmentVariable(AWSECSMetadataURLKey) != null ||
         Environment.GetEnvironmentVariable(AWSECSMetadataURLV4Key) != null;
+
+    internal static void ExtractMetadataV3ResourceAttributes(AWSSemanticConventions.AttributeBuilderImpl resourceAttributes, bool containerIdAlreadySet)
+    {
+        var metadataUrl = Environment.GetEnvironmentVariable(AWSECSMetadataURLKey);
+        if (metadataUrl == null)
+        {
+            return;
+        }
+
+        using var scope = SuppressInstrumentationScope.Begin();
+        using var httpClientHandler = new HttpClientHandler();
+
+        var containerResponseJson = ResourceDetectorUtils.SendOutRequest(metadataUrl, HttpMethod.Get, null, RequestTimeout, httpClientHandler);
+        using var containerResponse = JsonDocument.Parse(containerResponseJson);
+
+        if (!containerIdAlreadySet && TryGetString(containerResponse.RootElement, "DockerId", out var dockerId))
+        {
+            resourceAttributes.AddAttributeContainerId(dockerId);
+        }
+
+        var taskResponseJson = ResourceDetectorUtils.SendOutRequest($"{metadataUrl.TrimEnd('/')}/task", HttpMethod.Get, null, RequestTimeout, httpClientHandler);
+        using var taskResponse = JsonDocument.Parse(taskResponseJson);
+        var task = taskResponse.RootElement;
+
+        string? taskArn = null;
+        if (TryGetString(task, "TaskARN", out var taskArnValue))
+        {
+            taskArn = taskArnValue;
+            resourceAttributes.AddAttributeEcsTaskArn(taskArn);
+
+            var arnParts = taskArn.Split(':');
+            if (arnParts.Length > 5)
+            {
+                resourceAttributes.AddAttributeCloudRegion(arnParts[3]);
+                resourceAttributes.AddAttributeCloudAccountID(arnParts[4]);
+            }
+        }
+
+        if (TryGetString(task, "Cluster", out var cluster))
+        {
+            resourceAttributes.AddAttributeEcsClusterArn(
+                cluster.StartsWith("arn:", StringComparison.Ordinal) || taskArn == null
+                    ? cluster
+                    : BuildClusterArn(taskArn, cluster));
+        }
+
+        if (TryGetString(task, "AvailabilityZone", out var availabilityZone))
+        {
+            resourceAttributes.AddAttributeCloudAvailabilityZone(availabilityZone);
+        }
+
+        if (TryGetString(task, "Family", out var family))
+        {
+            resourceAttributes.AddAttributeEcsTaskFamily(family);
+        }
+
+        if (TryGetString(task, "Revision", out var revision))
+        {
+            resourceAttributes.AddAttributeEcsTaskRevision(revision);
+        }
+    }
 
     internal void ExtractMetadataV4ResourceAttributes(AWSSemanticConventions.AttributeBuilderImpl resourceAttributes, bool containerIdAlreadySet)
     {
@@ -237,6 +307,29 @@ internal sealed partial class AWSECSDetector : IResourceDetector
                 }
             }
         }
+    }
+
+    private static string BuildClusterArn(string taskArn, string clusterName)
+    {
+        // arn:aws:ecs:<region>:<account>:task/<id> -> arn:aws:ecs:<region>:<account>:cluster/<name>
+        var parts = taskArn.Split(':');
+        return parts.Length > 5
+            ? string.Join(":", parts[0], parts[1], parts[2], parts[3], parts[4], $"cluster/{clusterName}")
+            : clusterName;
+    }
+
+    private static bool TryGetString(JsonElement element, string propertyName, out string value)
+    {
+        if (element.TryGetProperty(propertyName, out var property)
+            && property.ValueKind == JsonValueKind.String
+            && property.GetString() is string { Length: > 0 } text)
+        {
+            value = text;
+            return true;
+        }
+
+        value = string.Empty;
+        return false;
     }
 
     [GeneratedRegex(@"arn:aws:ecs:([^:]+):([^:]+):.*")]
