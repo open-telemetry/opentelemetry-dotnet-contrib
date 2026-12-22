@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Fixed `network.peer.address` having square brackets for an IPv6 address. For
+  example, `[::1]` is now `::1`.
+  ([#6344](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6344))
+
 ## 1.22.0-beta.1
 
 Released 2026-Dec-18
