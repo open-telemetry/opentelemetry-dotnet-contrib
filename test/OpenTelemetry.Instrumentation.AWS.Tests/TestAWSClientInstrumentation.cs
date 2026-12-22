@@ -863,8 +863,6 @@ public class TestAWSClientInstrumentation : IDisposable
 
         var activity = Assert.Single(exportedItems, e => e.DisplayName == "SQS.SendMessageBatch");
 
-        // The context is not injected into the messages of a batch so these spans are not producer spans.
-        Assert.Equal(ActivityKind.Client, activity.Kind);
         Assert.Equal(expectedMessageCount, Utils.GetTagValue(activity, "messaging.batch.message_count"));
 
         if (expectedMessageCount is not null)
@@ -985,8 +983,6 @@ public class TestAWSClientInstrumentation : IDisposable
 
         var activity = Assert.Single(exportedItems, e => e.DisplayName == "SNS.PublishBatch");
 
-        // The context is not injected into the messages of a batch so these spans are not producer spans.
-        Assert.Equal(ActivityKind.Client, activity.Kind);
         Assert.Equal(expectedMessageCount, Utils.GetTagValue(activity, "messaging.batch.message_count"));
 
         if (expectedMessageCount is not null)
@@ -995,6 +991,801 @@ public class TestAWSClientInstrumentation : IDisposable
             Assert.Equal("send", Utils.GetTagValue(activity, "messaging.operation.type"));
             Assert.Equal("MyTestTopic", Utils.GetTagValue(activity, "messaging.destination.name"));
         }
+    }
+
+    [Theory]
+    [InlineData(true, SemanticConventionVersion.V1_28_0, false)]
+    [InlineData(false, SemanticConventionVersion.V1_28_0, false)]
+    [InlineData(true, SemanticConventionVersion.V1_40_0, false)]
+    [InlineData(false, SemanticConventionVersion.V1_40_0, false)]
+    [InlineData(true, SemanticConventionVersion.V1_45_0, true)]
+    [InlineData(false, SemanticConventionVersion.V1_45_0, true)]
+    [InlineData(true, SemanticConventionVersion.Latest, true)]
+    [InlineData(false, SemanticConventionVersion.Latest, true)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchContextInjectedIntoEachEntry(
+        bool isSqs,
+        SemanticConventionVersion version,
+        bool expectedInjected)
+#else
+    public async Task TestMessageSendBatchContextInjectedIntoEachEntry(
+        bool isSqs,
+        SemanticConventionVersion version,
+        bool expectedInjected)
+#endif
+    {
+        Dictionary<string, string>?[] entries = [null, new() { ["Custom"] = "Value" }];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(isSqs, version, entries);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(isSqs, version, entries);
+#endif
+
+        var activity = Assert.Single(sends);
+        Assert.Empty(activity.Links);
+
+        if (expectedInjected)
+        {
+            Assert.Equal(ActivityKind.Producer, activity.Kind);
+            Assert.All(sentEntries, entry => Assert.Contains(
+                $"-{activity.SpanId.ToHexString()}-",
+                entry["traceparent"],
+                StringComparison.Ordinal));
+            Assert.Equal("Value", sentEntries[1]["Custom"]);
+        }
+        else
+        {
+            Assert.Equal(ActivityKind.Client, activity.Kind);
+            Assert.Empty(sentEntries[0]);
+            Assert.Equal("Custom", Assert.Single(sentEntries[1].Keys));
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true, ActivityKind.Producer)]
+    [InlineData(false, true, ActivityKind.Producer)]
+    [InlineData(true, false, ActivityKind.Client)]
+    [InlineData(false, false, ActivityKind.Client)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchKindAndLinksDependOnEntries(
+        bool isSqs,
+        bool includePlainEntry,
+        ActivityKind expectedKind)
+#else
+    public async Task TestMessageSendBatchKindAndLinksDependOnEntries(
+        bool isSqs,
+        bool includePlainEntry,
+        ActivityKind expectedKind)
+#endif
+    {
+        const string TraceParent = "00-5759e988bd862e3fe1be46a994272793-53995c3f42cd8ad8-01";
+        const string TraceState = "key=value";
+
+        var fullEntry = Enumerable.Range(0, 10).ToDictionary(i => $"application-{i}", _ => "value");
+        var applicationContextEntry = new Dictionary<string, string>
+        {
+            ["traceparent"] = TraceParent,
+            ["tracestate"] = TraceState,
+        };
+        var otherTraceStateEntry = new Dictionary<string, string>(applicationContextEntry)
+        {
+            ["tracestate"] = "other=value",
+        };
+        List<Dictionary<string, string>?> entries = [fullEntry, applicationContextEntry, otherTraceStateEntry];
+        if (includePlainEntry)
+        {
+            entries.Add(null);
+        }
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(isSqs, SemanticConventionVersion.V1_45_0, entries);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(isSqs, SemanticConventionVersion.V1_45_0, entries);
+#endif
+
+        // Only the plain entry can take the span's context, so the span is a producer span only when it is included.
+        // The two application contexts of one span give a single link, to the first.
+        var activity = Assert.Single(sends);
+        Assert.Equal(expectedKind, activity.Kind);
+        Assert.True(ActivityContext.TryParse(TraceParent, TraceState, isRemote: true, out var creationContext));
+        Assert.Equal(creationContext, Assert.Single(activity.Links).Context);
+
+        Assert.Equal(fullEntry, sentEntries[0]);
+        Assert.Equal(applicationContextEntry, sentEntries[1]);
+        Assert.Equal(otherTraceStateEntry, sentEntries[2]);
+
+        if (includePlainEntry)
+        {
+            Assert.Contains(
+                $"-{activity.SpanId.ToHexString()}-",
+                sentEntries[3]["traceparent"],
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchReusedEntryCarriesContextOfLastSend(bool isSqs)
+#else
+    public async Task TestMessageSendBatchReusedEntryCarriesContextOfLastSend(bool isSqs)
+#endif
+    {
+        Dictionary<string, string>?[] entries = [new() { ["Custom"] = "Value" }];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(isSqs, SemanticConventionVersion.V1_45_0, entries, sendCount: 2);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sendCount: 2);
+#endif
+
+        Assert.Equal(2, sends.Count);
+        Assert.All(sends, activity =>
+        {
+            Assert.Equal(ActivityKind.Producer, activity.Kind);
+            Assert.Empty(activity.Links);
+        });
+
+        var traceParent = Assert.Single(sentEntries)["traceparent"];
+        Assert.Contains(sends[1].SpanId.ToHexString(), traceParent, StringComparison.Ordinal);
+        Assert.DoesNotContain(sends[0].SpanId.ToHexString(), traceParent, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchEntryWithoutRoomForTraceStateNotInjected(bool isSqs)
+#else
+    public async Task TestMessageSendBatchEntryWithoutRoomForTraceStateNotInjected(bool isSqs)
+#endif
+    {
+        // Nine attributes leave no room for traceparent and the slot reserved for tracestate, so the entry
+        // takes no context and the span stays a client span.
+        Dictionary<string, string>?[] entries =
+            [Enumerable.Range(0, 9).ToDictionary(i => $"application-{i}", _ => "value")];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(isSqs, SemanticConventionVersion.V1_45_0, entries);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(isSqs, SemanticConventionVersion.V1_45_0, entries);
+#endif
+
+        Assert.Equal(ActivityKind.Client, Assert.Single(sends).Kind);
+        Assert.DoesNotContain("traceparent", Assert.Single(sentEntries).Keys);
+    }
+
+    [Theory]
+    [InlineData("json", false, ActivityKind.Client)]
+    [InlineData("json", true, ActivityKind.Producer)]
+    [InlineData("JSON", false, ActivityKind.Client)]
+#if NETFRAMEWORK
+    public void TestSNSPublishBatchJsonEntryNotInjected(
+        string messageStructure,
+        bool includePlainEntry,
+        ActivityKind expectedKind)
+#else
+    public async Task TestSNSPublishBatchJsonEntryNotInjected(
+        string messageStructure,
+        bool includePlainEntry,
+        ActivityKind expectedKind)
+#endif
+    {
+        // SNS does not deliver the message attributes of JSON messages, so they cannot carry the span's context.
+        var exportedItems = new List<Activity>();
+        var sent = new List<string?>();
+        var entries = new List<Amazon.SimpleNotificationService.Model.PublishBatchRequestEntry>
+        {
+            new() { Id = "0", Message = """{ "default": "Hello" }""", MessageStructure = messageStructure },
+        };
+        if (includePlainEntry)
+        {
+            entries.Add(new() { Id = "1", Message = "Hello" });
+        }
+
+        var request = new Amazon.SimpleNotificationService.Model.PublishBatchRequest
+        {
+            TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+            PublishBatchRequestEntries = entries,
+        };
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build())
+        {
+            using var sns = new AmazonSimpleNotificationServiceClient(
+                new AnonymousAWSCredentials(),
+                RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(sns, httpRequest =>
+            {
+                sent.AddRange(
+                    ((Amazon.SimpleNotificationService.Model.PublishBatchRequest)httpRequest.SentRequest!)
+                        .PublishBatchRequestEntries
+                        .Select(e => e.MessageAttributes?["traceparent"].StringValue));
+                return CustomResponses.Create(
+                    """
+                    <PublishBatchResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                      <PublishBatchResult><Successful /><Failed /></PublishBatchResult>
+                      <ResponseMetadata><RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId></ResponseMetadata>
+                    </PublishBatchResponse>
+                    """,
+                    "fakerequ-esti-dfak-ereq-uestidfakere",
+                    "extended-request-id",
+                    true)(httpRequest);
+            });
+#if NETFRAMEWORK
+            sns.PublishBatch(request);
+#else
+            await sns.PublishBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+        }
+
+        var activity = Assert.Single(exportedItems, a => a.DisplayName == "SNS.PublishBatch");
+        Assert.Equal(expectedKind, activity.Kind);
+        Assert.Null(sent[0]);
+
+        if (includePlainEntry)
+        {
+            Assert.Contains($"-{activity.SpanId.ToHexString()}-", sent[1], StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("json")]
+    [InlineData("JSON")]
+#if NETFRAMEWORK
+    public void TestSNSPublishJsonMessageNotInjected(string messageStructure)
+#else
+    public async Task TestSNSPublishJsonMessageNotInjected(string messageStructure)
+#endif
+    {
+        // SNS does not deliver the message attributes of JSON messages, so they cannot carry the span's context.
+        var exportedItems = new List<Activity>();
+        Dictionary<string, Amazon.SimpleNotificationService.Model.MessageAttributeValue>? sent = null;
+        var request = new Amazon.SimpleNotificationService.Model.PublishRequest
+        {
+            TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+            Message = """{ "default": "Hello" }""",
+            MessageStructure = messageStructure,
+        };
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build())
+        {
+            using var sns = new AmazonSimpleNotificationServiceClient(
+                new AnonymousAWSCredentials(),
+                RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(sns, httpRequest =>
+            {
+                var sentRequest = (Amazon.SimpleNotificationService.Model.PublishRequest)httpRequest.SentRequest!;
+                sent = sentRequest.MessageAttributes;
+                return CustomResponses.Create(
+                    """
+                    <PublishResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                      <PublishResult><MessageId>567910cd-659e-55d4-bc19-f29d9g3b2378</MessageId></PublishResult>
+                      <ResponseMetadata>
+                        <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                      </ResponseMetadata>
+                    </PublishResponse>
+                    """,
+                    "fakerequ-esti-dfak-ereq-uestidfakere",
+                    "extended-request-id",
+                    true)(httpRequest);
+            });
+#if NETFRAMEWORK
+            sns.Publish(request);
+#else
+            await sns.PublishAsync(request, TestContext.Current.CancellationToken);
+#endif
+        }
+
+        Assert.Equal(ActivityKind.Client, Assert.Single(exportedItems, a => a.DisplayName == "SNS.Publish").Kind);
+        Assert.False(sent?.ContainsKey("traceparent") ?? false);
+    }
+
+    // The injected attributes add 88 bytes to a message: traceparent (11 + 6 + 55) and the room kept
+    // for tracestate (10 + 6).
+    [Theory]
+    [InlineData(true, new[] { 131_072, 131_072 }, new[] { false, false })] // Batch at the default limit of 256 KiB
+    [InlineData(false, new[] { 131_072, 131_072 }, new[] { false, false })]
+    [InlineData(true, new[] { 131_000, 131_000 }, new[] { true, false })] // The batch budget lasts for the first entry
+    [InlineData(false, new[] { 131_000, 131_000 }, new[] { true, false })]
+    [InlineData(true, new[] { 262_056 }, new[] { true })] // A message reaches the default limit
+    [InlineData(false, new[] { 262_056 }, new[] { true })]
+    [InlineData(true, new[] { 262_057 }, new[] { false })] // A message would exceed the default limit
+    [InlineData(false, new[] { 262_057 }, new[] { false })]
+    [InlineData(true, new[] { 204_800, 204_800 }, new[] { true, true })] // A batch above 256 KiB needs a 1 MiB limit
+    [InlineData(false, new[] { 204_800, 204_800 }, new[] { true, true })]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchContextInjectedWithinSizeLimits(
+        bool isSqs,
+        int[] bodySizes,
+        bool[] expectedInjected)
+#else
+    public async Task TestMessageSendBatchContextInjectedWithinSizeLimits(
+        bool isSqs,
+        int[] bodySizes,
+        bool[] expectedInjected)
+#endif
+    {
+        // Queues and topics reject a message, or a batch, above their maximum message size, which counts the body
+        // and the name, data type and value of each message attribute.
+        var entries = new Dictionary<string, string>?[bodySizes.Length];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(isSqs, SemanticConventionVersion.V1_45_0, entries, bodySizes: bodySizes);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            bodySizes: bodySizes);
+#endif
+
+        Assert.Equal(expectedInjected, sentEntries.Select(e => e.ContainsKey("traceparent")));
+        Assert.Equal(
+            expectedInjected.Contains(true) ? ActivityKind.Producer : ActivityKind.Client,
+            Assert.Single(sends).Kind);
+    }
+
+    // The sampler adds 7 bytes of trace state value to each entry that takes the context.
+    [Theory]
+    [InlineData(true, new[] { 262_056 }, false)] // The trace state would take the message over the default limit
+    [InlineData(false, new[] { 262_056 }, false)]
+    [InlineData(true, new[] { 5 }, true)]
+    [InlineData(false, new[] { 5 }, true)]
+    [InlineData(true, new[] { 262_056, 100 }, false)] // One message over the limit leaves the trace state out of all
+    [InlineData(false, new[] { 262_056, 100 }, false)]
+    [InlineData(true, new[] { 130_980, 130_980 }, false)] // The trace state would take the batch over the limit
+    [InlineData(false, new[] { 130_980, 130_980 }, false)]
+    [InlineData(true, new[] { 130_970, 130_970 }, true)] // The batch stays within the limit with the trace state
+    [InlineData(false, new[] { 130_970, 130_970 }, true)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchSamplerTraceStateKeptWithinSizeLimits(
+        bool isSqs,
+        int[] bodySizes,
+        bool expectedTraceState)
+#else
+    public async Task TestMessageSendBatchSamplerTraceStateKeptWithinSizeLimits(
+        bool isSqs,
+        int[] bodySizes,
+        bool expectedTraceState)
+#endif
+    {
+        // The size limits are checked before the sampler adds to the trace state of the span.
+        var entries = new Dictionary<string, string>?[bodySizes.Length];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            bodySizes: bodySizes,
+            sampler: new TraceStateSampler());
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            bodySizes: bodySizes,
+            sampler: new TraceStateSampler());
+#endif
+
+        var send = Assert.Single(sends);
+        Assert.Equal(ActivityKind.Producer, send.Kind);
+        Assert.Equal(bodySizes.Length, sentEntries.Count);
+        Assert.All(sentEntries, sent =>
+        {
+            Assert.Contains($"-{send.SpanId.ToHexString()}-", sent["traceparent"], StringComparison.Ordinal);
+            Assert.Equal(expectedTraceState, sent.ContainsKey("tracestate"));
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchBaggageAddedWhenSpanStartsNotInjected(bool isSqs)
+#else
+    public async Task TestMessageSendBatchBaggageAddedWhenSpanStartsNotInjected(bool isSqs)
+#endif
+    {
+        // The entry has room for traceparent and tracestate only. With the processor's baggage it would exceed
+        // the attribute limit and take no context, although the span is a producer span.
+        Dictionary<string, string>?[] entries =
+            [Enumerable.Range(0, 8).ToDictionary(i => $"application-{i}", _ => "value")];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            processor: new BaggageProcessor());
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            processor: new BaggageProcessor());
+#endif
+
+        var send = Assert.Single(sends);
+        var sent = Assert.Single(sentEntries);
+        Assert.Equal(ActivityKind.Producer, send.Kind);
+        Assert.Contains($"-{send.SpanId.ToHexString()}-", sent["traceparent"], StringComparison.Ordinal);
+        Assert.DoesNotContain("baggage", sent.Keys);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+#if NETFRAMEWORK
+    public void TestMessageSendBatchFailureWhileInspectingEntriesSendsThemUnchanged(bool isSqs)
+#else
+    public async Task TestMessageSendBatchFailureWhileInspectingEntriesSendsThemUnchanged(bool isSqs)
+#endif
+    {
+        // Inspecting the entry fails, so it is sent unchanged. The sampler's trace state would trigger the
+        // size recheck if an entry took the context.
+        var comparer = new FailingComparer();
+        Dictionary<string, string>?[] entries = [new() { ["application"] = "value" }];
+
+#if NETFRAMEWORK
+        var (sends, sentEntries) = SendBatch(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            attributeComparer: comparer,
+            beforeSend: () => comparer.Fail = true);
+#else
+        var (sends, sentEntries) = await SendBatchAsync(
+            isSqs,
+            SemanticConventionVersion.V1_45_0,
+            entries,
+            sampler: new TraceStateSampler(),
+            attributeComparer: comparer,
+            beforeSend: () => comparer.Fail = true);
+#endif
+
+        Assert.Equal(ActivityKind.Client, Assert.Single(sends).Kind);
+        Assert.Equal(entries[0], Assert.Single(sentEntries));
+    }
+
+    [Fact]
+    public async Task TestSQSSendMessageBatchOverlappingSendsOfSharedEntryPassValidation()
+    {
+        // The second request is sent while the first waits for its response, which the SDK then validates
+        // against the attributes of the entries of the first request.
+        const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
+        var entry = new SendMessageBatchRequestEntry { Id = "0", MessageBody = "Hello" };
+        SendMessageBatchRequest[] requests =
+        [
+            new() { QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue", Entries = [entry] },
+            new() { QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue", Entries = [entry] },
+        ];
+        using var firstSent = new ManualResetEventSlim();
+        using var secondSent = new ManualResetEventSlim();
+        var calls = 0;
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .Build())
+        {
+            using var sqs = new AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(sqs, httpRequest =>
+            {
+                var call = Interlocked.Increment(ref calls) - 1;
+
+                // The service returns the MD5 of what was sent.
+                var sent = Assert.Single(((SendMessageBatchRequest)httpRequest.SentRequest!).Entries);
+                var bodyMd5 = Amazon.SQS.Internal.ValidationResponseHandler.CalculateMD5(sent.MessageBody);
+                var attributesMd5 = Amazon.SQS.Internal.ValidationResponseHandler.CalculateMD5(sent.MessageAttributes);
+                var content = $$"""
+                    {
+                      "Successful": [{
+                        "Id": "0",
+                        "MessageId": "{{call}}",
+                        "MD5OfMessageBody": "{{bodyMd5}}",
+                        "MD5OfMessageAttributes": "{{attributesMd5}}"
+                      }],
+                      "Failed": []
+                    }
+                    """;
+
+                if (call == 0)
+                {
+                    firstSent.Set();
+                    Assert.True(
+                        secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The second send did not reach the service.");
+                }
+                else
+                {
+                    secondSent.Set();
+                }
+
+                return CustomResponses.Create(content, RequestId, "extended-request-id", true)(httpRequest);
+            });
+
+            var first = Send(requests[0]);
+            Assert.True(
+                firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                "The first send did not reach the service.");
+            await Send(requests[1]);
+            await first;
+
+#if NETFRAMEWORK
+            Task Send(SendMessageBatchRequest request)
+                => Task.Run(() => sqs.SendMessageBatch(request), TestContext.Current.CancellationToken);
+#else
+            Task Send(SendMessageBatchRequest request) => Task.Run(
+                () => sqs.SendMessageBatchAsync(request, TestContext.Current.CancellationToken),
+                TestContext.Current.CancellationToken);
+#endif
+        }
+
+        Assert.Null(entry.MessageAttributes);
+    }
+
+    [Fact]
+    public async Task TestSQSSendMessageBatchOverlappingSendsOfSameRequestPassValidation()
+    {
+        // The same request is sent again while the first send waits for its response, and the first send
+        // completes before the second, so each send must be validated against what it sent.
+        const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
+        var entries = new List<SendMessageBatchRequestEntry> { new() { Id = "0", MessageBody = "Hello" } };
+        var request = new SendMessageBatchRequest
+        {
+            QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue",
+            Entries = entries,
+        };
+        using var firstSent = new ManualResetEventSlim();
+        using var secondSent = new ManualResetEventSlim();
+        using var firstCompleted = new ManualResetEventSlim();
+        var calls = 0;
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .Build())
+        {
+            using var sqs = new AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+            CustomResponses.SetResponse(sqs, httpRequest =>
+            {
+                var call = Interlocked.Increment(ref calls) - 1;
+
+                // The service returns the MD5 of what was sent.
+                var sent = Assert.Single(((SendMessageBatchRequest)httpRequest.SentRequest!).Entries);
+                var bodyMd5 = Amazon.SQS.Internal.ValidationResponseHandler.CalculateMD5(sent.MessageBody);
+                var attributesMd5 = Amazon.SQS.Internal.ValidationResponseHandler.CalculateMD5(sent.MessageAttributes);
+                var content = $$"""
+                    {
+                      "Successful": [{
+                        "Id": "0",
+                        "MessageId": "{{call}}",
+                        "MD5OfMessageBody": "{{bodyMd5}}",
+                        "MD5OfMessageAttributes": "{{attributesMd5}}"
+                      }],
+                      "Failed": []
+                    }
+                    """;
+
+                if (call == 0)
+                {
+                    firstSent.Set();
+                    Assert.True(
+                        secondSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The second send did not reach the service.");
+                }
+                else
+                {
+                    secondSent.Set();
+                    Assert.True(
+                        firstCompleted.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                        "The first send did not complete.");
+                }
+
+                return CustomResponses.Create(content, RequestId, "extended-request-id", true)(httpRequest);
+            });
+
+            var first = Send();
+            Assert.True(
+                firstSent.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
+                "The first send did not reach the service.");
+            var second = Send();
+            Exception? firstError = null;
+            try
+            {
+                await first;
+            }
+            catch (AmazonSQSException e)
+            {
+                firstError = e;
+            }
+            finally
+            {
+                firstCompleted.Set();
+            }
+
+            await second;
+            Assert.Null(firstError);
+
+#if NETFRAMEWORK
+            Task Send() => Task.Run(() => sqs.SendMessageBatch(request), TestContext.Current.CancellationToken);
+#else
+            Task Send() => Task.Run(
+                () => sqs.SendMessageBatchAsync(request, TestContext.Current.CancellationToken),
+                TestContext.Current.CancellationToken);
+#endif
+        }
+
+        // Later refills of the application's list are sent.
+        Assert.Same(entries, request.Entries);
+        Assert.Null(Assert.Single(entries).MessageAttributes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TestMessageSendBatchReusedRequestSendsRefilledApplicationEntries(bool isSqs)
+    {
+        // The application keeps its own list of entries and refills it before sending the same request again.
+        const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
+        var sent = new List<(string Id, string? TraceParent)>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .Build())
+        {
+            if (isSqs)
+            {
+                using var sqs = new AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+                var entries = new List<SendMessageBatchRequestEntry> { new() { Id = "0", MessageBody = "Hello" } };
+                var request = new SendMessageBatchRequest
+                {
+                    QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue",
+                    Entries = entries,
+                };
+                CustomResponses.SetResponse(sqs, httpRequest =>
+                {
+                    sent.AddRange(((SendMessageBatchRequest)httpRequest.SentRequest!).Entries
+                        .Select(e => (e.Id, e.MessageAttributes?["traceparent"].StringValue)));
+                    return CustomResponses.Create(
+                        """{ "Successful": [], "Failed": [] }""",
+                        RequestId,
+                        "extended-request-id",
+                        true)(httpRequest);
+                });
+
+                await Send();
+                entries.Clear();
+                entries.Add(new() { Id = "1", MessageBody = "World" });
+                await Send();
+
+                Assert.Same(entries, request.Entries);
+                Assert.Null(Assert.Single(entries).MessageAttributes);
+
+#if NETFRAMEWORK
+                Task Send() => Task.Run(() => sqs.SendMessageBatch(request), TestContext.Current.CancellationToken);
+#else
+                Task Send() => sqs.SendMessageBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+            }
+            else
+            {
+                using var sns = new AmazonSimpleNotificationServiceClient(
+                    new AnonymousAWSCredentials(),
+                    RegionEndpoint.USEast1);
+                var entries = new List<Amazon.SimpleNotificationService.Model.PublishBatchRequestEntry>
+                {
+                    new() { Id = "0", Message = "Hello" },
+                };
+                var request = new Amazon.SimpleNotificationService.Model.PublishBatchRequest
+                {
+                    TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+                    PublishBatchRequestEntries = entries,
+                };
+                CustomResponses.SetResponse(sns, httpRequest =>
+                {
+                    sent.AddRange(
+                        ((Amazon.SimpleNotificationService.Model.PublishBatchRequest)httpRequest.SentRequest!)
+                            .PublishBatchRequestEntries
+                            .Select(e => (e.Id, e.MessageAttributes?["traceparent"].StringValue)));
+                    return CustomResponses.Create(
+                        """
+                        <PublishBatchResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                          <PublishBatchResult><Successful /><Failed /></PublishBatchResult>
+                          <ResponseMetadata>
+                            <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                          </ResponseMetadata>
+                        </PublishBatchResponse>
+                        """,
+                        RequestId,
+                        "extended-request-id",
+                        true)(httpRequest);
+                });
+
+                await Send();
+                entries.Clear();
+                entries.Add(new() { Id = "1", Message = "World" });
+                await Send();
+
+                Assert.Same(entries, request.PublishBatchRequestEntries);
+                Assert.Null(Assert.Single(entries).MessageAttributes);
+
+#if NETFRAMEWORK
+                Task Send() => Task.Run(() => sns.PublishBatch(request), TestContext.Current.CancellationToken);
+#else
+                Task Send() => sns.PublishBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+            }
+        }
+
+        Assert.Equal(["0", "1"], sent.Select(e => e.Id));
+        Assert.All(sent, e => Assert.NotNull(e.TraceParent));
+    }
+
+    [Fact]
+#if NETFRAMEWORK
+    public void TestSQSSendMessageBatchWithNullEntry()
+#else
+    public async Task TestSQSSendMessageBatchWithNullEntry()
+#endif
+    {
+        // The SQS marshaller skips null entries, so the instrumentation must too.
+        var exportedItems = new List<Activity>();
+        string? sentTraceParent = null;
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .SetSampler(new AlwaysOnSampler())
+                   .AddAWSInstrumentation(o => o.SemanticConventionVersion = SemanticConventionVersion.V1_45_0)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build())
+        {
+            using var sqs = new AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+            var request = new SendMessageBatchRequest
+            {
+                QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue",
+                Entries = [null!, new SendMessageBatchRequestEntry { Id = "0", MessageBody = "Hello" }],
+            };
+
+            CustomResponses.SetResponse(sqs, httpRequest =>
+            {
+                var sentEntries = ((SendMessageBatchRequest)httpRequest.SentRequest!).Entries;
+                Assert.Null(sentEntries[0]);
+                sentTraceParent = sentEntries[1].MessageAttributes["traceparent"].StringValue;
+                return CustomResponses.Create(
+                    """{ "Successful": [], "Failed": [] }""",
+                    "fakerequ-esti-dfak-ereq-uestidfakere",
+                    "extended-request-id",
+                    true)(httpRequest);
+            });
+#if NETFRAMEWORK
+            sqs.SendMessageBatch(request);
+#else
+            await sqs.SendMessageBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+        }
+
+        var activity = Assert.Single(exportedItems, a => a.DisplayName == "SQS.SendMessageBatch");
+        Assert.Equal(ActivityKind.Producer, activity.Kind);
+        Assert.Contains($"-{activity.SpanId.ToHexString()}-", sentTraceParent, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -1203,8 +1994,8 @@ public class TestAWSClientInstrumentation : IDisposable
     [Theory]
     [InlineData(true, 8, null, ActivityKind.Producer, true, false, false)] // Fits: 8 + traceparent + room for tracestate = 10
     [InlineData(false, 8, null, ActivityKind.Producer, true, false, false)]
-    [InlineData(true, 9, null, ActivityKind.Client, true, false, false)] // Room for a tracestate that a sampler might add is kept, so injected but not a producer
-    [InlineData(false, 9, null, ActivityKind.Client, true, false, false)]
+    [InlineData(true, 9, null, ActivityKind.Client, false, false, false)] // Room is kept for a sampler's tracestate
+    [InlineData(false, 9, null, ActivityKind.Client, false, false, false)]
     [InlineData(true, 10, null, ActivityKind.Client, false, false, false)] // Full: the limit would be exceeded
     [InlineData(false, 10, null, ActivityKind.Client, false, false, false)]
     [InlineData(true, 0, "not-a-traceparent", ActivityKind.Client, false, false, false)] // Application supplied, but not a valid context
@@ -1711,6 +2502,155 @@ public class TestAWSClientInstrumentation : IDisposable
     public void Dispose() =>
         RuntimePipelineCustomizerRegistry.Instance.Deregister(AWS.Implementation.AWSTracingPipelineCustomizer.UniqueName);
 
+    // Sends one batch request sendCount times, each entry with the given attributes (none if null), keyed with
+    // the given comparer, and a body of the given size in bytes, if any. beforeSend runs once the request is built.
+    // Returns the send spans and each entry's attributes as sent by the last send.
+#if NETFRAMEWORK
+    private static (List<Activity> Sends, List<Dictionary<string, string>> Entries) SendBatch(
+#else
+    private static async Task<(List<Activity> Sends, List<Dictionary<string, string>> Entries)> SendBatchAsync(
+#endif
+        bool isSqs,
+        SemanticConventionVersion version,
+        IReadOnlyList<Dictionary<string, string>?> entries,
+        int sendCount = 1,
+        int[]? bodySizes = null,
+        Sampler? sampler = null,
+        BaseProcessor<Activity>? processor = null,
+        IEqualityComparer<string>? attributeComparer = null,
+        Action? beforeSend = null)
+    {
+        const string RequestId = "fakerequ-esti-dfak-ereq-uestidfakere";
+        var exportedItems = new List<Activity>();
+        List<Dictionary<string, string>> sentEntries = [];
+
+        var tracerProviderBuilder = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(sampler ?? new AlwaysOnSampler())
+            .AddAWSInstrumentation(o => o.SemanticConventionVersion = version)
+            .AddInMemoryExporter(exportedItems);
+        if (processor != null)
+        {
+            tracerProviderBuilder.AddProcessor(processor);
+        }
+
+        using (tracerProviderBuilder.Build())
+        {
+            if (isSqs)
+            {
+                using var sqs = new AmazonSQSClient(new AnonymousAWSCredentials(), RegionEndpoint.USEast1);
+                var applicationAttributes = entries
+                    .Select(e => e?.ToDictionary(
+                        a => a.Key,
+                        a => new MessageAttributeValue { DataType = "String", StringValue = a.Value },
+                        attributeComparer))
+                    .ToList();
+                var request = new SendMessageBatchRequest
+                {
+                    QueueUrl = "https://sqs.us-east-1.amazonaws.com/123456789/MyTestQueue",
+                    Entries = applicationAttributes
+                        .Select((attributes, i) => new SendMessageBatchRequestEntry
+                        {
+                            Id = $"{i}",
+                            MessageBody = bodySizes is null ? "Hello" : new string('a', bodySizes[i]),
+                            MessageAttributes = attributes,
+                        })
+                        .ToList(),
+                };
+
+                CustomResponses.SetResponse(sqs, httpRequest =>
+                {
+                    sentEntries = ((SendMessageBatchRequest)httpRequest.SentRequest!).Entries
+                        .Select(e => e.MessageAttributes?.ToDictionary(a => a.Key, a => a.Value.StringValue) ?? [])
+                        .ToList();
+                    return CustomResponses.Create(
+                        """{ "Successful": [], "Failed": [] }""",
+                        RequestId,
+                        "extended-request-id",
+                        true)(httpRequest);
+                });
+
+                beforeSend?.Invoke();
+                for (var i = 0; i < sendCount; i++)
+                {
+#if NETFRAMEWORK
+                    sqs.SendMessageBatch(request);
+#else
+                    await sqs.SendMessageBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+                }
+
+                // The application's own dictionaries keep their contents.
+                Assert.Equal(entries.Select(e => e?.Count), applicationAttributes.Select(a => a?.Count));
+            }
+            else
+            {
+                using var sns = new AmazonSimpleNotificationServiceClient(
+                    new AnonymousAWSCredentials(),
+                    RegionEndpoint.USEast1);
+                var applicationAttributes = entries
+                    .Select(e => e?.ToDictionary(
+                        a => a.Key,
+                        a => new Amazon.SimpleNotificationService.Model.MessageAttributeValue
+                        {
+                            DataType = "String",
+                            StringValue = a.Value,
+                        },
+                        attributeComparer))
+                    .ToList();
+                var request = new Amazon.SimpleNotificationService.Model.PublishBatchRequest
+                {
+                    TopicArn = "arn:aws:sns:us-east-1:123456789:MyTestTopic",
+                    PublishBatchRequestEntries = applicationAttributes
+                        .Select((attributes, i) => new Amazon.SimpleNotificationService.Model.PublishBatchRequestEntry
+                        {
+                            Id = $"{i}",
+                            Message = bodySizes is null ? "Hello" : new string('a', bodySizes[i]),
+                            MessageAttributes = attributes,
+                        })
+                        .ToList(),
+                };
+
+                CustomResponses.SetResponse(sns, httpRequest =>
+                {
+                    sentEntries = ((Amazon.SimpleNotificationService.Model.PublishBatchRequest)httpRequest.SentRequest!)
+                        .PublishBatchRequestEntries
+                        .Select(e => e.MessageAttributes?.ToDictionary(a => a.Key, a => a.Value.StringValue) ?? [])
+                        .ToList();
+                    return CustomResponses.Create(
+                        """
+                        <PublishBatchResponse xmlns="https://sns.amazonaws.com/doc/2010-03-31/">
+                          <PublishBatchResult><Successful /><Failed /></PublishBatchResult>
+                          <ResponseMetadata>
+                            <RequestId>fakerequ-esti-dfak-ereq-uestidfakere</RequestId>
+                          </ResponseMetadata>
+                        </PublishBatchResponse>
+                        """,
+                        RequestId,
+                        "extended-request-id",
+                        true)(httpRequest);
+                });
+
+                beforeSend?.Invoke();
+                for (var i = 0; i < sendCount; i++)
+                {
+#if NETFRAMEWORK
+                    sns.PublishBatch(request);
+#else
+                    await sns.PublishBatchAsync(request, TestContext.Current.CancellationToken);
+#endif
+                }
+
+                // The application's own dictionaries keep their contents.
+                Assert.Equal(entries.Select(e => e?.Count), applicationAttributes.Select(a => a?.Count));
+            }
+        }
+
+        var sends = exportedItems
+            .Where(a => a.DisplayName == (isSqs ? "SQS.SendMessageBatch" : "SNS.PublishBatch"))
+            .ToList();
+        return (sends, sentEntries);
+    }
+
     private void ValidateAWSActivity(Activity aws_activity, Activity parent, ActivityKind expectedKind = ActivityKind.Client)
     {
         Assert.Equal(parent.SpanId, aws_activity.ParentSpanId);
@@ -1859,5 +2799,11 @@ public class TestAWSClientInstrumentation : IDisposable
     {
         public override SamplingResult ShouldSample(in SamplingParameters samplingParameters)
             => new(SamplingDecision.RecordAndSample, attributes: null, traceStateString: "ot=th:0");
+    }
+
+    // Adds baggage when a span starts, after the messages have been checked for room for the injected attributes.
+    private sealed class BaggageProcessor : BaseProcessor<Activity>
+    {
+        public override void OnStart(Activity data) => Baggage.SetBaggage("processor", "value");
     }
 }

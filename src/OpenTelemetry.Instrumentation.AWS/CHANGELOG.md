@@ -30,6 +30,24 @@ Released 2026-Dec-18
   omits the same value.
   ([#6113](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6113))
 
+* **Breaking Change**: With semantic conventions v1.45.0 or later,
+  `SQS.SendMessageBatch` and `SNS.PublishBatch` inject the trace context into
+  each message and use `ActivityKind.Producer` if at least one message takes
+  it. Messages with an application-supplied creation context keep it and are
+  linked. JSON SNS messages, messages without room for the propagated
+  attributes and `tracestate`, and any message that would push itself or the
+  batch over 256 KiB (1 MiB if already larger) are skipped, and a sampler's
+  trace state is dropped if it would not fit. A batch that takes the context
+  is sent as a copy of the application's request.
+  ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
+
+* **Breaking Change**: With semantic conventions v1.45.0 or later,
+  `SQS.SendMessage` and `SNS.Publish` inject nothing into a JSON SNS message or
+  a message without room for the propagated attributes and `tracestate`, such
+  as one with nine attributes, and no longer inject baggage added when the span
+  starts.
+  ([#6169](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6169))
+
 ## 1.21.0
 
 Released 2026-Nov-11
