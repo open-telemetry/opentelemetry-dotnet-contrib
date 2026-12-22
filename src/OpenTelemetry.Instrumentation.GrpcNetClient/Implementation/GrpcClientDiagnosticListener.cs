@@ -25,6 +25,7 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
 #endif
 
     private static readonly PropertyFetcher<HttpRequestMessage> StartRequestFetcher = new("Request");
+    private static readonly PropertyFetcher<HttpRequestMessage> StopRequestFetcher = new("Request");
     private static readonly PropertyFetcher<HttpResponseMessage> StopResponseFetcher = new("Response");
 
 #if NET
@@ -123,9 +124,10 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
 
             var requestUri = request.RequestUri;
 
-            if (requestUri != null)
+            // Grpc.Net.Client uses this host for a resolver target until the load balancer picks an address.
+            if (requestUri != null && !string.Equals(requestUri.Host, "loadbalancer.temporary.invalid", StringComparison.OrdinalIgnoreCase))
             {
-                activity.SetTag(SemanticConventions.AttributeServerAddress, requestUri.Host);
+                activity.SetTag(SemanticConventions.AttributeServerAddress, GetHostWithoutBrackets(requestUri));
                 var boxedPort = PortTelemetryHelper.GetBoxedPort(requestUri.Port, cacheValue: true);
                 activity.SetTag(SemanticConventions.AttributeServerPort, boxedPort);
 
@@ -192,6 +194,16 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
         // Remove the grpc.status_code tag added by the gRPC .NET library
         activity.SetTag(GrpcTagHelper.GrpcStatusCodeTagName, null);
 
+        // The DNS resolver or a "host" call metadata entry sets the Host header, and the grpc scheme
+        // has no default port, so an explicit 80 or 443 is kept.
+        if (TryFetchRequest(payload, out var request) &&
+            request.Headers.Host is { } host &&
+            Uri.TryCreate($"grpc://{host}", UriKind.Absolute, out var hostUri))
+        {
+            activity.SetTag(SemanticConventions.AttributeServerAddress, GetHostWithoutBrackets(hostUri));
+            activity.SetTag(SemanticConventions.AttributeServerPort, hostUri.IsDefaultPort ? null : PortTelemetryHelper.GetBoxedPort(hostUri.Port, cacheValue: true));
+        }
+
         if (TryFetchResponse(payload, out var response))
         {
             if (response.RequestMessage?.RequestUri is { } requestUri)
@@ -225,6 +237,14 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
         {
             return StopResponseFetcher.TryFetch(payload, out response) && response != null;
         }
+
+#if NET
+        [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The event source guarantees that top level properties are preserved")]
+#endif
+        static bool TryFetchRequest(object? payload, [NotNullWhen(true)] out HttpRequestMessage? request)
+        {
+            return StopRequestFetcher.TryFetch(payload, out request) && request != null;
+        }
     }
 
     internal static bool IsIPAddress(Uri uri)
@@ -252,6 +272,9 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
         return GrpcTagHelper.RemoveLeadingSlash(grpcMethod);
 #endif
     }
+
+    private static string GetHostWithoutBrackets(Uri uri)
+        => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.Substring(1, uri.Host.Length - 2) : uri.Host;
 
 #if NET
     private static bool TryReserveCachedGrpcMethodSlot()
