@@ -31,26 +31,201 @@ public class GcpResourceDetectorTests
             metadataJson: "json",
             projectId: "projectId",
             clusterName: "clusterName",
-            location: "location",
+            location: "europe-west1-b",
             hostName: "hostName",
             instanceId: "instanceId",
-            zone: "us-central1-a",
+            zone: "projects/12345/zones/europe-west1-b",
             namespaceId: "namespaceId",
             podId: "podId",
             containerName: "containerName",
-            clusterLocation: "clusterLocation");
+            clusterLocation: "us-central1-c");
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(8, attrs.Count);
+        Assert.Equal(9, attrs.Count);
         Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, attrs[ResourceSemanticConventions.AttributeCloudProvider]);
         Assert.Equal("projectId", attrs[ResourceSemanticConventions.AttributeCloudAccount]);
         Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, attrs[ResourceSemanticConventions.AttributeCloudPlatform]);
-        Assert.Equal("us-central1-a", attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal("us-central1-c", attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal("us-central1", attrs[ResourceSemanticConventions.AttributeCloudRegion]);
         Assert.Equal("instanceId", attrs[ResourceSemanticConventions.AttributeHostId]);
         Assert.Equal("clusterName", attrs[ResourceSemanticConventions.AttributeK8sCluster]);
         Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
         Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1-c", "us-central1")]
+    [InlineData("europe-west3-c", "europe-west3")]
+    [InlineData("northamerica-northeast2-b", "northamerica-northeast2")]
+    [InlineData("us-west4-ai2b", "us-west4")]
+    public void TestExtractGkeResourceAttributesZonalCluster(string clusterLocation, string expectedRegion)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(9, attrs.Count);
+        Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal(expectedRegion, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1")]
+    [InlineData("europe-west3")]
+    [InlineData("northamerica-northeast2")]
+    public void TestExtractGkeResourceAttributesRegionalCluster(string clusterLocation)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(8, attrs.Count);
+        Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("us")]
+    [InlineData("uscentral1c")]
+    [InlineData("-")]
+    [InlineData("-central1")]
+    [InlineData("us-")]
+    [InlineData("-central1-c")]
+    [InlineData("us-central1-")]
+    [InlineData("us--c")]
+    [InlineData("us--central1-c")]
+    [InlineData("us-central1-c-extra")]
+    [InlineData("projects/12345/zones/us-central1-a")]
+    [InlineData("us-central1 ")]
+    [InlineData(" us-central1")]
+    [InlineData("us-central1!")]
+    [InlineData("us-central1-?")]
+    [InlineData("US-CENTRAL1")]
+    public void TestExtractGkeResourceAttributesMalformedClusterLocation(string clusterLocation)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(7, attrs.Count);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudRegion, attrs.Keys);
+        Assert.Equal("instanceId", attrs[ResourceSemanticConventions.AttributeHostId]);
+        Assert.Equal("clusterName", attrs[ResourceSemanticConventions.AttributeK8sCluster]);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1", null, "us-central1")]
+    [InlineData("us-central1-c", "us-central1-c", "us-central1")]
+    [InlineData("us-west4-ai2b", "us-west4-ai2b", "us-west4")]
+    public void DetectGkePlatformFromMetadataJsonSetsClusterLocationAttributes(
+        string clusterLocation,
+        string? expectedZone,
+        string expectedRegion)
+    {
+        var metadataJson = $$"""
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "1472385723456792345",
+                    "zone": "projects/1234567890/zones/europe-west1-b",
+                    "attributes": {
+                        "cluster-name": "my-cluster",
+                        "cluster-location": "{{clusterLocation}}"
+                    }
+                }
+            }
+            """;
+        var kubernetesData = new GkePlatformDetails.KubernetesData
+        {
+            PodName = "my-pod",
+            NamespaceName = "my-namespace",
+        };
+        var details = GkePlatformDetails.TryLoad(metadataJson, kubernetesData);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+
+        Assert.NotNull(resource);
+        Assert.NotNull(resource.SchemaUrl);
+
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+        Assert.Equal(expectedZone != null ? 9 : 8, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal(expectedRegion, actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        if (expectedZone != null)
+        {
+            Assert.Equal(expectedZone, actual[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        }
+        else
+        {
+            Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, actual.Keys);
+        }
+
+        Assert.Equal("1472385723456792345", actual[ResourceSemanticConventions.AttributeHostId]);
+        Assert.Equal("my-cluster", actual[ResourceSemanticConventions.AttributeK8sCluster]);
+        Assert.Equal("my-namespace", actual[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("my-pod", actual[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Fact]
+    public void TestExtractGkeResourceAttributesWithoutGkeDetails()
+    {
+        var platform = new Platform(new CloudRunJobPlatformDetails("{}", "projectId", "us-central1-a", "jobName"));
+        Assert.Null(platform.GkeDetails);
+
+        var actual = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(3, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("projectId", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
     }
 
     [Fact]

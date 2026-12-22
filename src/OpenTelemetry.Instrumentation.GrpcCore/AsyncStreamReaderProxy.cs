@@ -36,6 +36,10 @@ internal class AsyncStreamReaderProxy<T> : IAsyncStreamReader<T>
     /// </summary>
     private readonly Action<Exception>? onException;
 
+    private readonly Action? onReadStarted;
+    private readonly Action? onReadFinished;
+    private readonly Action<Exception>? onReadException;
+
     /// <summary>
     /// Initializes a new instance of the <see cref="AsyncStreamReaderProxy{T}"/> class.
     /// </summary>
@@ -43,12 +47,25 @@ internal class AsyncStreamReaderProxy<T> : IAsyncStreamReader<T>
     /// <param name="onMessage">The on message action, if any.</param>
     /// <param name="onStreamEnd">The on stream end action, if any.</param>
     /// <param name="onException">The on exception action, if any.</param>
-    public AsyncStreamReaderProxy(IAsyncStreamReader<T> reader, Action<T>? onMessage = null, Action? onStreamEnd = null, Action<Exception>? onException = null)
+    /// <param name="onReadStarted">The action before reading, if any.</param>
+    /// <param name="onReadFinished">The action after reading, if any.</param>
+    /// <param name="onReadException">The optional separate action for a transport error.</param>
+    public AsyncStreamReaderProxy(
+        IAsyncStreamReader<T> reader,
+        Action<T>? onMessage = null,
+        Action? onStreamEnd = null,
+        Action<Exception>? onException = null,
+        Action? onReadStarted = null,
+        Action? onReadFinished = null,
+        Action<Exception>? onReadException = null)
     {
         this.reader = reader;
         this.onMessage = onMessage;
         this.onStreamEnd = onStreamEnd;
         this.onException = onException;
+        this.onReadStarted = onReadStarted;
+        this.onReadFinished = onReadFinished;
+        this.onReadException = onReadException;
     }
 
     /// <inheritdoc/>
@@ -57,24 +74,42 @@ internal class AsyncStreamReaderProxy<T> : IAsyncStreamReader<T>
     /// <inheritdoc/>
     public async Task<bool> MoveNext(CancellationToken cancellationToken)
     {
+        this.onReadStarted?.Invoke();
         try
         {
-            var hasNext = await this.reader.MoveNext(cancellationToken).ConfigureAwait(false);
-            if (hasNext)
+            bool hasNext;
+            try
             {
-                this.onMessage?.Invoke(this.Current);
+                hasNext = await this.reader.MoveNext(cancellationToken).ConfigureAwait(false);
             }
-            else
+            catch (Exception ex)
             {
-                this.onStreamEnd?.Invoke();
+                (this.onReadException ?? this.onException)?.Invoke(ex);
+                throw;
             }
 
-            return hasNext;
+            try
+            {
+                if (hasNext)
+                {
+                    this.onMessage?.Invoke(this.Current);
+                }
+                else
+                {
+                    this.onStreamEnd?.Invoke();
+                }
+
+                return hasNext;
+            }
+            catch (Exception ex)
+            {
+                this.onException?.Invoke(ex);
+                throw;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            this.onException?.Invoke(ex);
-            throw;
+            this.onReadFinished?.Invoke();
         }
     }
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * **Breaking Change** Exception messages are no longer exported as the span
   status description, and `exception` events are no longer recorded by default,
   as they can contain data from the function input. Set the new
@@ -25,6 +29,10 @@
 * Raised the minimum `System.Text.Json` version to `10.0.16` to address
   [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
   ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
+* Add the `aws.log.group.names` resource attribute, populated from the
+  `AWS_LAMBDA_LOG_GROUP_NAME` environment variable.
+  ([#6088](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6088))
 
 ## 1.21.0
 

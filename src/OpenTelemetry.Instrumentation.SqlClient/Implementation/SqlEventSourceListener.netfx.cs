@@ -266,23 +266,7 @@ internal sealed class SqlEventSourceListener : EventListener
             }
         }
 
-        var callerActivity = Activity.Current;
-
-        var activity = SqlTelemetryHelper.ActivitySource.StartActivity(
-            activityName,
-            ActivityKind.Client,
-            default(ActivityContext),
-            startTags);
-
-        // The event which ends an asynchronous command may be written on a copy of the execution context
-        // of the caller, so stopping the activity there cannot restore the caller's current activity.
-        // Restore it here instead, otherwise the caller is left with the activity of the command as its
-        // current activity and every command it goes on to execute becomes a child of the previous one.
-        // The activity is found again through the pending command.
-        if (activity != null)
-        {
-            Activity.Current = callerActivity;
-        }
+        var activity = SqlTelemetryHelper.StartActivity(activityName, startTags);
 
         // If there is no activity because there is no listener or it decided not to sample the current
         // request, or the activity was only started for another listener while only metrics are being
