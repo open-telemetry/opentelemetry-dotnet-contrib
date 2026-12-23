@@ -56,6 +56,27 @@ public class FrameProcessorTests
     }
 
     [Fact]
+    public void FrameProcessor_DispatchesInOrderAndUnsubscribesAllOccurrences()
+    {
+        var callbacks = new List<string>();
+        var first = new RecordingListener<ServerToAgentMessage>("first", callbacks);
+        var second = new RecordingListener<ServerToAgentMessage>("second", callbacks);
+        var processor = new FrameProcessor();
+        var frame = new ArraySegment<byte>(new ServerToAgent().ToByteArray()).ToSequence();
+
+        processor.Subscribe(first);
+        processor.Subscribe(second);
+        processor.Subscribe(first);
+        processor.OnServerFrame(frame);
+        Assert.Equal(["first", "second", "first"], callbacks);
+
+        callbacks.Clear();
+        processor.Unsubscribe(first);
+        processor.OnServerFrame(frame);
+        Assert.Equal(["second"], callbacks);
+    }
+
+    [Fact]
     public void FrameProcessor_DispatchesCapabilitiesBeforeFlags_FromSameFrame()
     {
         var callbacks = new List<string>();

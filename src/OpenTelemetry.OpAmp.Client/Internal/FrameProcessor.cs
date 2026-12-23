@@ -14,24 +14,18 @@ namespace OpenTelemetry.OpAmp.Client.Internal;
 
 internal sealed class FrameProcessor
 {
-    private readonly ConcurrentDictionary<Type, IReadOnlyList<object>> listeners = [];
+    // Publish a new snapshot on each change so dispatch can iterate without locking.
+    private readonly ConcurrentDictionary<Type, object[]> listeners = [];
 
     public void Subscribe<T>(IOpAmpListener<T> listener)
         where T : OpAmpMessage
     {
         Guard.ThrowIfNull(listener, nameof(listener));
 
-        // It is expected to be much more read-heavy than write-heavy, so we use ImmutableList for thread safety
         this.listeners.AddOrUpdate(
             typeof(T),
             _ => [listener],
-            (_, list) =>
-            {
-                var newList = new List<object>(list.Count + 1);
-                newList.AddRange(list);
-                newList.Add(listener);
-                return newList;
-            });
+            (_, current) => [.. current, listener]);
     }
 
     public void Unsubscribe<T>(IOpAmpListener<T> listener)
@@ -42,12 +36,9 @@ internal sealed class FrameProcessor
         this.listeners.AddOrUpdate(
             typeof(T),
             _ => [],
-            (_, list) =>
-            {
-                return list.Count == 1 && list[0] is IOpAmpListener<T> typedListener && ReferenceEquals(typedListener, listener)
-                    ? []
-                    : [.. list.Where(x => !ReferenceEquals(x, listener))];
-            });
+            (_, current) => current.Length == 1 && ReferenceEquals(current[0], listener)
+                ? []
+                : [.. current.Where(item => !ReferenceEquals(item, listener))]);
     }
 
     public void OnServerFrame(ReadOnlySequence<byte> sequence)
@@ -71,7 +62,7 @@ internal sealed class FrameProcessor
         this.Deserialize(sequence, count, headerSize);
     }
 
-    private static void Dispatch<T>(T message, IReadOnlyList<object> listeners)
+    private static void Dispatch<T>(T message, object[] listeners)
         where T : OpAmpMessage
     {
         foreach (var listener in listeners)
@@ -166,11 +157,11 @@ internal sealed class FrameProcessor
         }
     }
 
-    private bool TryGetListeners<T>(out IReadOnlyList<object> result)
+    private bool TryGetListeners<T>(out object[] result)
         where T : OpAmpMessage
     {
         if (this.listeners.TryGetValue(typeof(T), out var listeners) &&
-            listeners.Count != 0)
+            listeners.Length != 0)
         {
             result = listeners;
             return true;
