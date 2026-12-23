@@ -5,8 +5,10 @@ using System.ServiceModel;
 using System.ServiceModel.Channels;
 using System.ServiceModel.Description;
 using System.ServiceModel.Dispatcher;
+#if NETFRAMEWORK
 using OpenTelemetry.Instrumentation.Wcf.Implementation;
 using OpenTelemetry.Tests;
+#endif
 
 namespace OpenTelemetry.Instrumentation.Wcf.Tests;
 
@@ -60,7 +62,10 @@ public class TelemetryEndpointBehaviorTests
             Assert.Single(channelDispatcher.ErrorHandlers.OfType<TracingErrorHandler>());
             Assert.Equal(2, channelDispatcher.ErrorHandlers.Count);
         }
-        finally { host.Abort(); }
+        finally
+        {
+            host.Abort();
+        }
     }
 
     [Fact]
@@ -90,7 +95,10 @@ public class TelemetryEndpointBehaviorTests
     private sealed class UserErrorHandler : IErrorHandler
     {
         public bool HandleError(Exception error) => false;
-        public void ProvideFault(Exception error, MessageVersion version, ref Message fault) { }
+
+        public void ProvideFault(Exception error, MessageVersion version, ref Message fault)
+        {
+        }
     }
 #endif
 
