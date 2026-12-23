@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Prevented duplicate WCF exception events when multiple telemetry behaviors are
+  registered on the same channel dispatcher.
+  ([#6348](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6348))
+
 ## 1.22.0-beta.1
 
 Released 2026-Dec-18

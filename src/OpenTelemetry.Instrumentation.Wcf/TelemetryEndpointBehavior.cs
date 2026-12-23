@@ -41,7 +41,7 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
     {
 #if NETFRAMEWORK
         Guard.ThrowIfNull(endpointDispatcher);
-        endpointDispatcher.ChannelDispatcher.ErrorHandlers.Add(new TracingErrorHandler());
+        AddTracingErrorHandler(endpointDispatcher.ChannelDispatcher);
         ApplyDispatchBehaviorToEndpoint(endpointDispatcher);
 #endif
     }
@@ -96,6 +96,14 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
     }
 
 #if NETFRAMEWORK
+    internal static void AddTracingErrorHandler(ChannelDispatcher channelDispatcher)
+    {
+        if (!channelDispatcher.ErrorHandlers.Any(errorHandler => errorHandler is TracingErrorHandler))
+        {
+            channelDispatcher.ErrorHandlers.Add(new TracingErrorHandler());
+        }
+    }
+
     internal static void ApplyDispatchBehaviorToEndpoint(EndpointDispatcher endpointDispatcher)
     {
         var runtime = endpointDispatcher.DispatchRuntime;
