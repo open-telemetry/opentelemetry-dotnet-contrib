@@ -14,7 +14,7 @@ namespace OpenTelemetry.OpAmp.Client.Internal;
 
 internal sealed class OpAmpPipe : IDisposable
 {
-    internal const int MaxConsecutiveSynchronousSends = 64;
+    internal const int MaxSendsPerDrainBatch = 64;
 
     private static readonly byte[] EmptyInstanceUid = new byte[16];
 
@@ -345,23 +345,20 @@ internal sealed class OpAmpPipe : IDisposable
     private async Task DrainMessagesAsync(AgentToServer firstMessage, CancellationToken token)
     {
         var message = firstMessage;
-        var consecutiveSyncSends = 0;
+        var sendsInBatch = 0;
 
         try
         {
             while (true)
             {
-                var completedSynchronously = true;
-
                 try
                 {
                     OpAmpClientEventSource.Log.SendingMessage();
 
                     // HTTP sends include synchronous response dispatch. Keep the slot busy until
                     // every listener has returned so later responses cannot overtake this one.
-                    var sendTask = this.transport.SendAsync(message, token, this.applyAssignedInstanceUid);
-                    completedSynchronously = sendTask.IsCompleted;
-                    await sendTask.ConfigureAwait(false);
+                    await this.transport.SendAsync(message, token, this.applyAssignedInstanceUid)
+                        .ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -375,7 +372,7 @@ internal sealed class OpAmpPipe : IDisposable
                     }
                 }
 
-                consecutiveSyncSends = completedSynchronously ? consecutiveSyncSends + 1 : 0;
+                sendsInBatch++;
 
                 lock (this.frameLock)
                 {
@@ -388,10 +385,10 @@ internal sealed class OpAmpPipe : IDisposable
                         return;
                     }
 
-                    if (consecutiveSyncSends >= MaxConsecutiveSynchronousSends)
+                    if (sendsInBatch >= MaxSendsPerDrainBatch)
                     {
-                        // Yield the thread-pool worker after a bounded synchronous batch while
-                        // keeping isBusy reserved so ordering is preserved and other work is not starved.
+                        // Yield the thread-pool worker after a bounded batch while keeping
+                        // isBusy reserved so ordering is preserved and other work is not starved.
                         this.drainTask = Task.Run(
                             () => this.DrainMessagesAsync(nextMessage, token),
                             CancellationToken.None);

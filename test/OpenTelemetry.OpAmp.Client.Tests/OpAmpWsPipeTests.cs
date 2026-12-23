@@ -49,7 +49,7 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     [Fact]
     public async Task OpAmpPipe_DrainsSynchronouslyCompletedBurstOnSingleThreadInFifoOrder()
     {
-        const int customMessageCount = OpAmpPipe.MaxConsecutiveSynchronousSends - 2;
+        const int customMessageCount = OpAmpPipe.MaxSendsPerDrainBatch - 2;
 
         using var transport = new InlineCompletionTransport();
         var settings = new OpAmpClientSettings();
@@ -68,11 +68,13 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
 
         AppendHeartbeat(pipe);
 
+        var initialDrainTask = pipe.DrainTask;
         transport.CompleteFirstSend();
 
         using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await pipe.FlushAsync(flushCancellation.Token);
 
+        Assert.Same(initialDrainTask, pipe.DrainTask);
         Assert.Equal(customMessageCount + 2, transport.SendCount);
         Assert.Single(transport.InlineSendThreadIds);
         Assert.Equal(
@@ -83,7 +85,7 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     [Fact]
     public async Task OpAmpPipe_ReschedulesAndPreservesFifoOrder_WhenSynchronousBurstExceedsBatchLimit()
     {
-        const int customMessageCount = (OpAmpPipe.MaxConsecutiveSynchronousSends * 2) + 5;
+        const int customMessageCount = (OpAmpPipe.MaxSendsPerDrainBatch * 2) + 5;
 
         using var transport = new InlineCompletionTransport();
         var settings = new OpAmpClientSettings
@@ -105,11 +107,13 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
 
         AppendHeartbeat(pipe);
 
+        var initialDrainTask = pipe.DrainTask;
         transport.CompleteFirstSend();
 
         using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         await pipe.FlushAsync(flushCancellation.Token);
 
+        Assert.NotSame(initialDrainTask, pipe.DrainTask);
         Assert.Equal(customMessageCount + 2, transport.SendCount);
         Assert.Equal(
             Enumerable.Range(1, customMessageCount + 2).Select(i => (ulong)i),
