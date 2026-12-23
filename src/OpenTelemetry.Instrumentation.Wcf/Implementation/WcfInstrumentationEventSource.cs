@@ -92,6 +92,21 @@ internal sealed class WcfInstrumentationEventSource : EventSource
         this.WriteEvent(EventIds.TelemetryTimeoutException, exception);
     }
 
+    [NonEvent]
+    public void PropagationException(Exception exception)
+    {
+        if (this.IsEnabled(EventLevel.Error, (EventKeywords)(-1)))
+        {
+            this.PropagationException(exception.ToInvariantString());
+        }
+    }
+
+    [Event(EventIds.PropagationException, Message = "Context propagation threw exception. Exception {0}.", Level = EventLevel.Error)]
+    public void PropagationException(string exception)
+    {
+        this.WriteEvent(EventIds.PropagationException, exception);
+    }
+
     private class EventIds
     {
         public const int RequestIsFilteredOut = 1;
@@ -100,5 +115,6 @@ internal sealed class WcfInstrumentationEventSource : EventSource
         public const int HttpServiceModelReflectionFailedToBind = 4;
         public const int AspNetReflectionFailedToBind = 5;
         public const int TelemetryTimeoutException = 6;
+        public const int PropagationException = 7;
     }
 }

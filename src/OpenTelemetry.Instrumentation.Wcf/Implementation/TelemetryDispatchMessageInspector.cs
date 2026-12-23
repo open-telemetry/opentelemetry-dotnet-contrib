@@ -53,8 +53,21 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
             return null;
         }
 
+        using var scope = new WcfOperationContext.Scope(Activity.Current, WcfOperationContext.CurrentBaggageSlot);
+        var dispatcherActivity = Activity.Current;
+        var dispatcherBaggage = Baggage.Current;
         var textMapPropagator = Propagators.DefaultTextMapPropagator;
-        var ctx = textMapPropagator.Extract(default, request, WcfInstrumentationActivitySource.MessageHeaderValuesGetter);
+        PropagationContext ctx = default;
+        try
+        {
+            ctx = textMapPropagator.Extract(default, request, WcfInstrumentationActivitySource.MessageHeaderValuesGetter);
+        }
+        catch (Exception ex)
+        {
+            WcfInstrumentationEventSource.Log.PropagationException(ex);
+            Activity.Current = dispatcherActivity;
+            Baggage.Current = dispatcherBaggage;
+        }
 
         var action = request.Headers.Action ?? string.Empty;
         if (!this.actionMappings.TryGetValue(action, out var actionMetadata))
@@ -66,8 +79,6 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, IC
 
         // WCF can resume the receive pump or switch execution contexts before invoking the operation.
         // Carry request telemetry in the operation context and restore the dispatcher's ambient state.
-        using var scope = new WcfOperationContext.Scope(Activity.Current, WcfOperationContext.CurrentBaggageSlot);
-
         if (!ctx.ActivityContext.IsValid())
         {
             // The request has no trace context. Clear Activity.Current so that StartActivity does not use it as the parent.
