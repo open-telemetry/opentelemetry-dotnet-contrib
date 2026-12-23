@@ -3,6 +3,7 @@
 
 using System.Buffers;
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using Google.Protobuf;
 using OpAmp.Proto.V1;
 using OpenTelemetry.OpAmp.Client.Internal;
@@ -46,6 +47,180 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     }
 
     [Fact]
+    public async Task OpAmpPipe_DrainsSynchronouslyCompletedBurstOnSingleThreadInFifoOrder()
+    {
+        const int customMessageCount = OpAmpPipe.MaxSendsPerDrainBatch - 2;
+
+        using var transport = new InlineCompletionTransport();
+        var settings = new OpAmpClientSettings();
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        AppendHeartbeat(pipe);
+
+        var initialDrainTask = pipe.DrainTask;
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.Same(initialDrainTask, pipe.DrainTask);
+        Assert.Equal(customMessageCount + 2, transport.SendCount);
+        Assert.Single(transport.InlineSendThreadIds);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 2).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
+    public async Task OpAmpPipe_ReschedulesAndPreservesFifoOrder_WhenSynchronousBurstExceedsBatchLimit()
+    {
+        const int customMessageCount = (OpAmpPipe.MaxSendsPerDrainBatch * 2) + 5;
+
+        using var transport = new InlineCompletionTransport();
+        var settings = new OpAmpClientSettings
+        {
+            MaxPendingCustomMessages = customMessageCount + 10,
+        };
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        AppendHeartbeat(pipe);
+
+        var initialDrainTask = pipe.DrainTask;
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.NotSame(initialDrainTask, pipe.DrainTask);
+        Assert.Equal(customMessageCount + 2, transport.SendCount);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 2).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
+    public async Task OpAmpPipe_ContinuesDrainingBurst_WhenSynchronousSendFails()
+    {
+        const int customMessageCount = 8;
+
+        using var transport = new InlineCompletionTransport(
+            syncThrowOnSendNumber: 3,
+            faultedTaskOnSendNumber: 6);
+        var settings = new OpAmpClientSettings();
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.Equal(customMessageCount + 1, transport.SendCount);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 1).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
+    public async Task OpAmpPipe_ContinuesDrainingBurst_WhenSendExceptionToStringThrows()
+    {
+        const int customMessageCount = 4;
+
+        using var eventListener = new OpAmpErrorEventListener();
+        using var transport = new InlineCompletionTransport(
+            throwingToStringExceptionOnSendNumber: 2);
+        var settings = new OpAmpClientSettings();
+        var processor = new FrameProcessor();
+        using var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < customMessageCount; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        transport.CompleteFirstSend();
+
+        using var flushCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await pipe.FlushAsync(flushCancellation.Token);
+
+        Assert.Equal(customMessageCount + 1, transport.SendCount);
+        Assert.Equal(
+            Enumerable.Range(1, customMessageCount + 1).Select(i => (ulong)i),
+            transport.SequenceNumbers);
+    }
+
+    [Fact]
+    public async Task OpAmpPipe_StopsDrainingBurst_WhenDisposedDuringInFlightSend()
+    {
+        using var transport = new InlineCompletionTransport();
+        var settings = new OpAmpClientSettings();
+        var processor = new FrameProcessor();
+        var pipe = new OpAmpPipe(settings, processor, transport);
+
+        AppendIdentification(pipe);
+        Assert.True(
+            transport.WaitForFirstSend(TimeSpan.FromSeconds(5)),
+            "The first send did not start within 5 seconds.");
+
+        for (var i = 0; i < 8; i++)
+        {
+            AppendCustomMessage(pipe, i);
+        }
+
+        // Leave accumulated data intact (Dispose clears pendingFrames, not hasAccumulatedData)
+        // so this test exercises the drain loop's disposal guard.
+        AppendHeartbeat(pipe);
+
+        var flushTask = pipe.FlushAsync(TestContext.Current.CancellationToken);
+        var drainTask = pipe.DrainTask;
+
+        pipe.Dispose();
+        await flushTask;
+
+        transport.CompleteFirstSend();
+        await drainTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(1, transport.SendCount);
+    }
+
+    [Fact]
     public void OpAmpPipe_UsesServerAssignedInstanceUid_AssignedWhileWaitingForTheSocket()
     {
         using var transport = new WaitingForSocketTransport();
@@ -77,20 +252,57 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
     private sealed class InlineCompletionTransport : IOpAmpTransport, IDisposable
     {
         // Hold the first send while the queue fills; every later send completes synchronously.
-        private readonly TaskCompletionSource<bool> firstSendCompletion = new();
+        private readonly TaskCompletionSource<bool> firstSendCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly ManualResetEventSlim firstSendStarted = new();
-        private readonly Lock stackDepthLock = new();
+        private readonly Lock stateLock = new();
+        private readonly HashSet<int> inlineSendThreadIds = [];
+        private readonly List<ulong> sequenceNumbers = [];
+        private readonly int? syncThrowOnSendNumber;
+        private readonly int? faultedTaskOnSendNumber;
+        private readonly int? throwingToStringExceptionOnSendNumber;
         private int maximumStackDepth;
         private int minimumStackDepth = int.MaxValue;
         private int sendCount;
 
+        public InlineCompletionTransport(
+            int? syncThrowOnSendNumber = null,
+            int? faultedTaskOnSendNumber = null,
+            int? throwingToStringExceptionOnSendNumber = null)
+        {
+            this.syncThrowOnSendNumber = syncThrowOnSendNumber;
+            this.faultedTaskOnSendNumber = faultedTaskOnSendNumber;
+            this.throwingToStringExceptionOnSendNumber = throwingToStringExceptionOnSendNumber;
+        }
+
         public int SendCount => Volatile.Read(ref this.sendCount);
+
+        public IReadOnlyCollection<int> InlineSendThreadIds
+        {
+            get
+            {
+                lock (this.stateLock)
+                {
+                    return [.. this.inlineSendThreadIds];
+                }
+            }
+        }
+
+        public IReadOnlyList<ulong> SequenceNumbers
+        {
+            get
+            {
+                lock (this.stateLock)
+                {
+                    return [.. this.sequenceNumbers];
+                }
+            }
+        }
 
         public int StackDepthGrowth
         {
             get
             {
-                lock (this.stackDepthLock)
+                lock (this.stateLock)
                 {
                     return this.maximumStackDepth - this.minimumStackDepth;
                 }
@@ -100,17 +312,43 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
         public Task SendAsync<T>(T message, CancellationToken token, Action<T>? beforeSerialize = null)
             where T : IMessage<T>
         {
-            if (Interlocked.Increment(ref this.sendCount) == 1)
+            var currentSend = Interlocked.Increment(ref this.sendCount);
+            if (message is AgentToServer agentMessage)
+            {
+                lock (this.stateLock)
+                {
+                    this.sequenceNumbers.Add(agentMessage.SequenceNum);
+                }
+            }
+
+            if (currentSend == 1)
             {
                 this.firstSendStarted.Set();
                 return this.firstSendCompletion.Task;
             }
 
             var stackDepth = new StackTrace().FrameCount;
-            lock (this.stackDepthLock)
+            var threadId = Environment.CurrentManagedThreadId;
+            lock (this.stateLock)
             {
                 this.minimumStackDepth = Math.Min(this.minimumStackDepth, stackDepth);
                 this.maximumStackDepth = Math.Max(this.maximumStackDepth, stackDepth);
+                this.inlineSendThreadIds.Add(threadId);
+            }
+
+            if (currentSend == this.syncThrowOnSendNumber)
+            {
+                throw new InvalidOperationException($"Simulated synchronous send failure on send #{currentSend}.");
+            }
+
+            if (currentSend == this.faultedTaskOnSendNumber)
+            {
+                return Task.FromException(new InvalidOperationException($"Simulated faulted task on send #{currentSend}."));
+            }
+
+            if (currentSend == this.throwingToStringExceptionOnSendNumber)
+            {
+                throw new ThrowingToStringException();
             }
 
             return Task.CompletedTask;
@@ -153,6 +391,22 @@ public class OpAmpWsPipeTests : OpAmpPipeTests
         {
             this.sendStarted.Dispose();
             this.sent.Dispose();
+        }
+    }
+
+    private sealed class ThrowingToStringException : Exception
+    {
+        public override string ToString() => throw new InvalidOperationException("Simulated ToString failure.");
+    }
+
+    private sealed class OpAmpErrorEventListener : EventListener
+    {
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "OpenTelemetry-OpAmp-Client")
+            {
+                this.EnableEvents(eventSource, EventLevel.Error);
+            }
         }
     }
 }
