@@ -5,6 +5,8 @@ using System.ServiceModel;
 using System.ServiceModel.Channels;
 using System.ServiceModel.Description;
 using System.ServiceModel.Dispatcher;
+using OpenTelemetry.Instrumentation.Wcf.Implementation;
+using OpenTelemetry.Tests;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Tests;
 
@@ -35,6 +37,33 @@ public class TelemetryEndpointBehaviorTests
 
 #if NETFRAMEWORK
     [Fact]
+    public void ApplyDispatchBehavior_OverlappingBehaviorsAddSingleTracingErrorHandler()
+    {
+        var address = new Uri($"net.tcp://localhost:{TcpPortProvider.GetOpenPort()}/");
+        using var host = new ServiceHost(new Service(), address);
+        var endpoint = host.AddServiceEndpoint(typeof(IServiceContract), new NetTcpBinding(), "/Service");
+        host.Description.Behaviors.Add(new TelemetryServiceBehavior());
+        endpoint.Behaviors.Add(new TelemetryEndpointBehavior());
+        endpoint.Contract.Behaviors.Add(new TelemetryContractBehaviorAttribute());
+
+        try
+        {
+            host.Open();
+
+            var channelDispatcher = Assert.IsType<ChannelDispatcher>(Assert.Single(host.ChannelDispatchers));
+            var endpointDispatcher = Assert.Single(channelDispatcher.Endpoints);
+            var userErrorHandler = new UserErrorHandler();
+            channelDispatcher.ErrorHandlers.Add(userErrorHandler);
+            new TelemetryEndpointBehavior().ApplyDispatchBehavior(endpoint, endpointDispatcher);
+            new TelemetryContractBehaviorAttribute().ApplyDispatchBehavior(endpoint.Contract, endpoint, endpointDispatcher.DispatchRuntime);
+            Assert.Same(userErrorHandler, channelDispatcher.ErrorHandlers[1]);
+            Assert.Single(channelDispatcher.ErrorHandlers.OfType<TracingErrorHandler>());
+            Assert.Equal(2, channelDispatcher.ErrorHandlers.Count);
+        }
+        finally { host.Abort(); }
+    }
+
+    [Fact]
     public void ApplyDispatchBehaviorToEndpoint_WithNullActionOperation_DoesNotThrow()
     {
         // Arrange
@@ -56,6 +85,12 @@ public class TelemetryEndpointBehaviorTests
         var inspector = Assert.Single(runtime.MessageInspectors);
         Assert.Same(inspector, Assert.Single(operation.CallContextInitializers));
         Assert.Same(inspector, Assert.Single(runtime.UnhandledDispatchOperation.CallContextInitializers));
+    }
+
+    private sealed class UserErrorHandler : IErrorHandler
+    {
+        public bool HandleError(Exception error) => false;
+        public void ProvideFault(Exception error, MessageVersion version, ref Message fault) { }
     }
 #endif
 
