@@ -232,10 +232,34 @@ public class AWSLambdaRuntimeApiFilterTests
 
         listener.OnEventWritten("System.Net.Http.HttpRequestOut.Stop", payload: null);
         listener.OnEventWritten(AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName, payload: null);
+        Assert.False(AWSLambdaRuntimeApiDiagnosticListener.IsEnabled("System.Net.Http.HttpRequestOut.Stop", null, null));
+        Assert.False(AWSLambdaRuntimeApiDiagnosticListener.IsEnabled(
+            AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName,
+            null,
+            null));
+
+        using (var unrelatedActivity = new Activity("CustomOperation").Start())
+        {
+            unrelatedActivity.IsAllDataRequested = true;
+            Assert.False(AWSLambdaRuntimeApiDiagnosticListener.IsEnabled(
+                AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName,
+                null,
+                null));
+        }
 
         using (var activity = new Activity(AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutActivityName).Start())
         {
+            activity.IsAllDataRequested = false;
+            Assert.False(AWSLambdaRuntimeApiDiagnosticListener.IsEnabled(
+                AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName,
+                null,
+                null));
+
             activity.IsAllDataRequested = true;
+            Assert.True(AWSLambdaRuntimeApiDiagnosticListener.IsEnabled(
+                AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName,
+                null,
+                null));
             listener.OnEventWritten(AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName, payload: new object());
             using var requestWithoutUri = new HttpRequestMessage();
             listener.OnEventWritten(AWSLambdaRuntimeApiDiagnosticListener.HttpRequestOutStartEventName, payload: new { Request = requestWithoutUri });

@@ -13,7 +13,7 @@ internal sealed class AWSLambdaRuntimeApiInstrumentation : IDisposable
         this.diagnosticSourceSubscriber = new DiagnosticSourceSubscriber(
             handler,
             AWSLambdaRuntimeApiDiagnosticListener.IsEnabled,
-            logUnknownException: static (_, _, _) => { });
+            logUnknownException: null!);
         this.diagnosticSourceSubscriber.Subscribe();
     }
 
