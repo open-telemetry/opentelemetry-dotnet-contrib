@@ -19,6 +19,8 @@ internal sealed class OpAmpClientEventSource : EventSource
     private const int EventIdFrameProcessingFailure = 5;
     private const int EventIdEffectiveConfigSizeLimitViolation = 6;
     private const int EventIdInvalidInstanceUid = 7;
+    private const int EventIdWebSocketReconnectFailure = 8;
+    private const int EventIdWebSocketReconnected = 9;
 
     // Service events 500-999
     private const int EventIdHeartbeatServiceStart = 500;
@@ -51,6 +53,33 @@ internal sealed class OpAmpClientEventSource : EventSource
     public void InvalidInstanceUid(string reason)
     {
         this.WriteEvent(EventIdInvalidInstanceUid, reason);
+    }
+
+    [NonEvent]
+    public void WebSocketReconnectAttemptException(int attempt, Exception ex)
+    {
+        if (this.IsEnabled(EventLevel.Warning, EventKeywords.All))
+        {
+            this.WebSocketReconnectFailure(attempt, ex.ToInvariantString());
+        }
+    }
+
+    [Event(
+        EventIdWebSocketReconnectFailure,
+        Message = "OpAMP WebSocket reconnect attempt {0} failed: {1}",
+        Level = EventLevel.Warning)]
+    public void WebSocketReconnectFailure(int attempt, string exception)
+    {
+        this.WriteEvent(EventIdWebSocketReconnectFailure, attempt, exception);
+    }
+
+    [Event(
+        EventIdWebSocketReconnected,
+        Message = "OpAMP WebSocket connection restored.",
+        Level = EventLevel.Informational)]
+    public void WebSocketReconnected()
+    {
+        this.WriteEvent(EventIdWebSocketReconnected);
     }
 
     [NonEvent]
