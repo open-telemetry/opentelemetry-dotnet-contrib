@@ -87,6 +87,14 @@ public class InstrumentedChannelAsyncCallbackTests
             using var request = duplex
                 ? Message.CreateMessage(MessageVersion.Soap11, "urn:test")
                 : CreateTwoWayRequest();
+            HttpRequestMessageProperty? originalHttpProperty = null;
+            if (HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
+            {
+                originalHttpProperty = new HttpRequestMessageProperty { Method = "PUT", QueryString = "a=b" };
+                originalHttpProperty.Headers["X-Api-Key"] = "secret";
+                request.Properties[HttpRequestMessageProperty.Name] = originalHttpProperty;
+            }
+
             request.Headers.Add(MessageHeader.CreateHeader("baggage", "https://www.w3.org/TR/trace-context/", "application=kept"));
             using var caller = new Activity("Caller").Start();
             using var suppression = SuppressInstrumentationScope.Begin(false);
@@ -95,6 +103,11 @@ public class InstrumentedChannelAsyncCallbackTests
             {
                 transportInvoked = true;
                 Assert.Equal("application=kept", TelemetryMessageHeader.FindHeader("baggage", request.Headers)?.Value);
+                if (originalHttpProperty != null)
+                {
+                    Assert.Same(originalHttpProperty, request.Properties[HttpRequestMessageProperty.Name]);
+                    Assert.Equal("secret", originalHttpProperty.Headers["X-Api-Key"]);
+                }
             }
 
             Action invoke;
