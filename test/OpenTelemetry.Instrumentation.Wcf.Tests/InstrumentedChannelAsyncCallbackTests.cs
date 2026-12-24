@@ -61,7 +61,12 @@ public class InstrumentedChannelAsyncCallbackTests
     [InlineData(true, false, true)]
     [InlineData(true, true)]
     [InlineData(true, true, true)]
-    public void PropagationFailureContinuesTransportAndPreservesCallerContext(bool duplex, bool asynchronous, bool transportFails = false)
+    [InlineData(false, false, false, false)]
+    public void PropagationFailureContinuesTransportAndPreservesCallerContext(
+        bool duplex,
+        bool asynchronous,
+        bool transportFails = false,
+        bool includeHttpProperty = true)
     {
         var originalOptions = WcfInstrumentationActivitySource.Options;
         var originalPropagator = Propagators.DefaultTextMapPropagator;
@@ -88,7 +93,7 @@ public class InstrumentedChannelAsyncCallbackTests
                 ? Message.CreateMessage(MessageVersion.Soap11, "urn:test")
                 : CreateTwoWayRequest();
             HttpRequestMessageProperty? originalHttpProperty = null;
-            if (HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
+            if (includeHttpProperty && HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
             {
                 originalHttpProperty = new HttpRequestMessageProperty { Method = "PUT", QueryString = "a=b" };
                 originalHttpProperty.Headers["X-Api-Key"] = "secret";
@@ -107,6 +112,10 @@ public class InstrumentedChannelAsyncCallbackTests
                 {
                     Assert.Same(originalHttpProperty, request.Properties[HttpRequestMessageProperty.Name]);
                     Assert.Equal("secret", originalHttpProperty.Headers["X-Api-Key"]);
+                }
+                else if (HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
+                {
+                    Assert.False(request.Properties.ContainsKey(HttpRequestMessageProperty.Name));
                 }
             }
 
