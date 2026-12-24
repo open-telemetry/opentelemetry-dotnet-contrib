@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #if NET
+using System.Runtime.InteropServices;
 using System.Text;
 using OpenTelemetry.AWS;
 using OpenTelemetry.Resources.AWS.Models;
@@ -13,9 +14,8 @@ namespace OpenTelemetry.Resources.AWS;
 /// </summary>
 internal sealed class AWSEKSDetector : IResourceDetector
 {
-    private const string AWSEKSCertificatePath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
-    private const string AWSEKSCredentialPath = "/var/run/secrets/kubernetes.io/serviceaccount/token";
     private const string AWSEKSMetadataFilePath = "/proc/self/cgroup";
+    private const string ContainerSandboxMountPointKey = "CONTAINER_SANDBOX_MOUNT_POINT";
     private const string AWSClusterInfoUrl = "https://kubernetes.default.svc/api/v1/namespaces/amazon-cloudwatch/configmaps/cluster-info";
     private const string AWSAuthUrl = "https://kubernetes.default.svc/api/v1/namespaces/kube-system/configmaps/aws-auth";
 
@@ -34,16 +34,43 @@ internal sealed class AWSEKSDetector : IResourceDetector
     /// <returns>Resource with key-value pairs of resource attributes.</returns>
     public Resource Detect()
     {
-        var credentials = GetEKSCredentials(AWSEKSCredentialPath);
-        using var httpClientHandler = ServerCertificateValidationHandler.Create(AWSEKSCertificatePath, AWSResourcesEventSource.Log);
+        var isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        var serviceAccountDirectory = GetServiceAccountDirectory(
+            isWindows,
+            Environment.GetEnvironmentVariable(ContainerSandboxMountPointKey));
+        var separator = isWindows ? '\\' : '/';
+
+        var credentials = GetEKSCredentials($"{serviceAccountDirectory}{separator}token");
+        using var httpClientHandler = ServerCertificateValidationHandler.Create(
+            $"{serviceAccountDirectory}{separator}ca.crt",
+            AWSResourcesEventSource.Log);
+
+        // Windows containers have no cgroup file to read the container id from.
+        var containerId = isWindows ? null : GetEKSContainerId(AWSEKSMetadataFilePath);
 
         return credentials == null || !IsEKSProcess(credentials, httpClientHandler)
             ? Resource.Empty
             : new Resource(
                 this.ExtractResourceAttributes(
                     GetEKSClusterName(credentials, httpClientHandler),
-                    GetEKSContainerId(AWSEKSMetadataFilePath)),
+                    containerId),
                 Internal.SchemaUrls.Get(this.semanticConventionBuilder.Version));
+    }
+
+    internal static string GetServiceAccountDirectory(bool isWindows, string? containerSandboxMountPoint)
+    {
+        if (!isWindows)
+        {
+            return "/var/run/secrets/kubernetes.io/serviceaccount";
+        }
+
+        // On Windows nodes the service account volume is mounted at the equivalent
+        // path under C:\. HostProcess containers instead expose it under the
+        // container sandbox mount point. See
+        // https://kubernetes.io/docs/tasks/configure-pod-container/create-hostprocess-pod/.
+        return string.IsNullOrEmpty(containerSandboxMountPoint)
+            ? @"C:\var\run\secrets\kubernetes.io\serviceaccount"
+            : $@"{containerSandboxMountPoint.TrimEnd('\\')}\var\run\secrets\kubernetes.io\serviceaccount";
     }
 
     internal static string? GetEKSCredentials(string path)

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* `AWSEKSDetector` now looks for the Kubernetes service account token and CA
+  certificate at the Windows mount path (`C:\var\run\secrets\kubernetes.io\serviceaccount`,
+  or under `CONTAINER_SANDBOX_MOUNT_POINT` for HostProcess containers), and
+  `AWSECSDetector` falls back to the ECS task metadata v3 endpoint when v4 is
+  not available, so `container.id` is detected on Windows tasks that have no
+  cgroup file.
+  ([#6347](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6347),
+  [#200](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/200))
+
 ## 1.22.0
 
 Released 2026-Dec-18
