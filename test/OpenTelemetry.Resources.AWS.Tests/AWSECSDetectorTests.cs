@@ -114,6 +114,37 @@ public class AWSECSDetectorTests
         }
     }
 
+    [Fact]
+    public async Task TestEcsMetadataV3SkipsContainerRequestWhenContainerIdKnown()
+    {
+        await using var metadataEndpoint = new MockEcsMetadataEndpoint(
+            "ecs_metadata/metadatav4-response-container-ec2.json",
+            "ecs_metadata/metadatav4-response-task-ec2.json");
+
+        // The container response would fail to parse, so the task attributes
+        // below can only be present if it was never requested.
+        metadataEndpoint.SetContainerJson("{");
+        metadataEndpoint.SetTaskJson(
+            """{"Cluster":"default","TaskARN":"arn:aws:ecs:us-east-2:012345678910:task/9781c248-0edd-4cdb-9a93-f63cb662a5d3","Family":"app","Revision":"5"}""");
+        using var cgroupFile = new TempFile("13:name=systemd:/docker/a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856");
+
+        using (EnvironmentVariableScope.Create(
+            (AWSECSMetadataURLKey, metadataEndpoint.Address.ToString()),
+            (AWSECSMetadataURLV4Key, null)))
+        {
+            var ecsResourceDetector = new AWSECSDetector(
+                new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest),
+                cgroupFile.FilePath);
+
+            var resourceAttributes = ecsResourceDetector.Detect().Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+            Assert.Equal(
+                "a4d00c9dd675d67f866c786181419e1b44832d4696780152e61afd44a3e02856",
+                resourceAttributes[ExpectedSemanticConventions.AttributeContainerId]);
+            Assert.Equal("app", resourceAttributes[ExpectedSemanticConventions.AttributeEcsTaskFamily]);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(SemanticConventionVersions))]
     public async Task TestEcsMetadataV4Ec2(SemanticConventionVersion semanticConventionVersion)

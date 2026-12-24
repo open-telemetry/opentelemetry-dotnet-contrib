@@ -115,12 +115,15 @@ internal sealed partial class AWSECSDetector : IResourceDetector
         using var scope = SuppressInstrumentationScope.Begin();
         using var httpClientHandler = new HttpClientHandler();
 
-        var containerResponseJson = ResourceDetectorUtils.SendOutRequest(metadataUrl, HttpMethod.Get, null, RequestTimeout, httpClientHandler);
-        using var containerResponse = JsonDocument.Parse(containerResponseJson);
-
-        if (!containerIdAlreadySet && TryGetString(containerResponse.RootElement, "DockerId", out var dockerId))
+        if (!containerIdAlreadySet)
         {
-            resourceAttributes.AddAttributeContainerId(dockerId);
+            var containerResponseJson = ResourceDetectorUtils.SendOutRequest(metadataUrl, HttpMethod.Get, null, RequestTimeout, httpClientHandler);
+            using var containerResponse = JsonDocument.Parse(containerResponseJson);
+
+            if (TryGetString(containerResponse.RootElement, "DockerId", out var dockerId))
+            {
+                resourceAttributes.AddAttributeContainerId(dockerId);
+            }
         }
 
         var taskResponseJson = ResourceDetectorUtils.SendOutRequest($"{metadataUrl.TrimEnd('/')}/task", HttpMethod.Get, null, RequestTimeout, httpClientHandler);

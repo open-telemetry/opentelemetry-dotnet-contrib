@@ -8,7 +8,8 @@
   `AWSECSDetector` falls back to the ECS task metadata v3 endpoint when v4 is
   not available, so `container.id` is detected on Windows tasks that have no
   cgroup file.
-  ([#200](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/200))
+  ([#6347](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6347),
+  [#200](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/issues/200))
 
 ## 1.22.0
 
