@@ -254,11 +254,10 @@ internal class InstrumentedDuplexChannel : InstrumentedChannel<IDuplexChannel>, 
             {
                 telemetryState.Owner = this;
                 telemetryState.ReplyCorrelationScope = this.ReplyCorrelationScope;
-                RequestTelemetryStateTracker.PushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
 
-                // WCF assigns an ID before it sends a request expecting a reply. For a raw
-                // send without an ID, only the send completion is observable for telemetry.
-                telemetryState.IsOneWay = telemetryState.MessageId == null;
+                // Without a usable ID, only send completion is observable for telemetry.
+                // Leave the send itself and any duplicate ID error to WCF.
+                telemetryState.IsOneWay = !RequestTelemetryStateTracker.TryPushTelemetryState(message, telemetryState, timeout, OnTelemetryStateTimedOut);
             }
 
             using (telemetryState.BeginDownstreamSuppression())

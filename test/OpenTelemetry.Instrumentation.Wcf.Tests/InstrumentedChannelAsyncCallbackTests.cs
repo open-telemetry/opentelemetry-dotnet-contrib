@@ -1796,6 +1796,103 @@ public class InstrumentedChannelAsyncCallbackTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public void DuplexSendWithDuplicateMessageIdPreservesFirstRequest(bool asynchronous, bool firstFiltered, bool sendFails)
+    {
+        var originalOptions = WcfInstrumentationActivitySource.Options;
+        var stoppedActivities = new List<Activity>();
+        using var listener = ListenToRecordedWcfStops(stoppedActivities);
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddWcfInstrumentation()
+            .Build();
+
+        using var firstRequest = CreateTwoWayRequest();
+        using var duplicate = CreateTwoWayRequest();
+        duplicate.Headers.MessageId = firstRequest.Headers.MessageId;
+
+        var transportFailure = sendFails ? new TimeoutException("Duplicate send failed.") : null;
+        var duplicateSends = 0;
+        var sharedScope = new object();
+        var firstTransport = new RecordingDuplexChannel();
+        var secondTransport = new RecordingDuplexChannel
+        {
+            OnSend = () => duplicateSends++,
+            OnEndSend = _ => duplicateSends++,
+            SendException = transportFailure,
+            EndSendException = transportFailure,
+        };
+        var firstChannel = new InstrumentedDuplexChannel(firstTransport, TimeSpan.FromSeconds(30), sharedScope);
+        var secondChannel = new InstrumentedDuplexChannel(secondTransport, TimeSpan.FromSeconds(30), sharedScope);
+
+        try
+        {
+            WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions
+            {
+                OutgoingRequestFilter = request => !firstFiltered || !ReferenceEquals(request, firstRequest),
+                SuppressDownstreamInstrumentation = false,
+            };
+
+            firstChannel.Send(firstRequest);
+            Assert.Empty(stoppedActivities);
+
+            void SendDuplicate()
+            {
+                if (asynchronous)
+                {
+                    var result = secondChannel.BeginSend(duplicate, callback: null, state: null);
+                    Assert.Empty(stoppedActivities);
+                    Assert.Same(duplicate, secondTransport.LastBeginSendArgs?[0]);
+                    secondChannel.EndSend(result);
+                }
+                else
+                {
+                    secondChannel.Send(duplicate);
+                }
+            }
+
+            if (transportFailure != null)
+            {
+                Assert.Same(transportFailure, Assert.Throws<TimeoutException>(SendDuplicate));
+            }
+            else
+            {
+                SendDuplicate();
+            }
+
+            Assert.Equal(1, duplicateSends);
+            var duplicateActivity = Assert.Single(stoppedActivities);
+            Assert.Equal(sendFails ? ActivityStatusCode.Error : ActivityStatusCode.Unset, duplicateActivity.Status);
+
+            secondTransport.ReceiveMessage = CreateReply(firstRequest.Headers.MessageId!);
+            using var reply = secondChannel.Receive();
+            Assert.Null(duplicateActivity.GetTagItem(WcfInstrumentationConstants.AttributeSoapReplyAction));
+            if (firstFiltered)
+            {
+                Assert.Single(stoppedActivities);
+            }
+            else
+            {
+                Assert.Equal(2, stoppedActivities.Count);
+                Assert.Equal(reply.Headers.Action, stoppedActivities[1].GetTagItem(WcfInstrumentationConstants.AttributeSoapReplyAction));
+            }
+        }
+        finally
+        {
+            firstTransport.RaiseClosed();
+            secondTransport.RaiseClosed();
+            WcfInstrumentationActivitySource.Options = originalOptions;
+        }
+    }
+
     [Fact]
     public void Send_TwoWayFailureWithoutMessageIdMarksActivityAsError()
     {
@@ -2245,8 +2342,8 @@ public class InstrumentedChannelAsyncCallbackTests
         using var request1 = CreateTwoWayRequest();
         using var request2 = CreateTwoWayRequest();
 
-        RequestTelemetryStateTracker.PushTelemetryState(request1, new RequestTelemetryState(), TimeSpan.FromMilliseconds(50), OnTimedOut);
-        RequestTelemetryStateTracker.PushTelemetryState(request2, new RequestTelemetryState(), TimeSpan.FromMilliseconds(50), OnTimedOut);
+        Assert.True(RequestTelemetryStateTracker.TryPushTelemetryState(request1, new RequestTelemetryState(), TimeSpan.FromMilliseconds(50), OnTimedOut));
+        Assert.True(RequestTelemetryStateTracker.TryPushTelemetryState(request2, new RequestTelemetryState(), TimeSpan.FromMilliseconds(50), OnTimedOut));
 
         var completed = await Task.WhenAny(allInvoked.Task, Task.Delay(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
         Assert.Same(allInvoked.Task, completed);
