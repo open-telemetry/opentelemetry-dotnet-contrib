@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+* Fixed the `X-Amzn-Trace-Id` header of AWS SDK requests losing fields other
+  than `Root`, `Parent` and `Sampled`, such as the `Lineage` field that AWS
+  Lambda uses to detect recursive loops. These fields of the header written by
+  the AWS SDK, or of the trace header of the current Lambda invocation, are now
+  kept.
+  ([#NNNN](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/NNNN))
+
 ## 1.22.0
 
 Released 2026-Dec-18
