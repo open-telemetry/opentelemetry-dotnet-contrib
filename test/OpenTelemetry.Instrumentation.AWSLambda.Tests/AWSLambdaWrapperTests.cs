@@ -99,6 +99,34 @@ public class AWSLambdaWrapperTests : IDisposable
     }
 
     [Theory]
+    [InlineData(SemanticConventionVersion.V1_28_0)]
+    [InlineData(SemanticConventionVersion.V1_29_0)]
+    [InlineData(SemanticConventionVersion.V1_40_0)]
+    [InlineData(SemanticConventionVersion.V1_45_0)]
+    [InlineData(SemanticConventionVersion.Latest)]
+    public void TraceSetsInvokedArnIncludingAliasForSemanticConventionVersion(SemanticConventionVersion version)
+    {
+        const string functionArn = "arn:aws:lambda:us-east-1:111111111111:function:testfunction";
+        const string invokedArn = functionArn + ":prod";
+
+        var exportedItems = new List<Activity>();
+        var context = new SampleLambdaContext { InvokedFunctionArn = invokedArn };
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations(opt => opt.SemanticConventionVersion = version)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build()!)
+        {
+            AWSLambdaWrapper.Trace(tracerProvider, this.sampleHandlers.SampleHandlerSyncInputAndReturn, "TestStream", context, default);
+        }
+
+        var activity = Assert.Single(exportedItems);
+
+        Assert.Equal(invokedArn, activity.GetTagValue("aws.lambda.invoked_arn"));
+        Assert.Equal(functionArn, activity.GetTagValue("cloud.resource_id"));
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     public void ResourceOmitsLogGroupNamesWhenEnvironmentVariableIsUnsetOrEmpty(string? value)
@@ -1111,6 +1139,7 @@ public class AWSLambdaWrapperTests : IDisposable
     {
         Assert.Equal(this.sampleLambdaContext.AwsRequestId, activity.GetTagValue(ExpectedSemanticConventions.AttributeFaasExecution));
         Assert.Equal(this.sampleLambdaContext.InvokedFunctionArn, activity.GetTagValue(ExpectedSemanticConventions.AttributeFaasID));
+        Assert.Equal(this.sampleLambdaContext.InvokedFunctionArn, activity.GetTagValue(ExpectedSemanticConventions.AttributeAWSLambdaInvokedArn));
         Assert.Equal(this.sampleLambdaContext.FunctionName, activity.GetTagValue(ExpectedSemanticConventions.AttributeFaasName));
         Assert.Equal("other", activity.GetTagValue(ExpectedSemanticConventions.AttributeFaasTrigger));
         Assert.Equal("111111111111", activity.GetTagValue(ExpectedSemanticConventions.AttributeCloudAccountID));
@@ -1138,6 +1167,7 @@ public class AWSLambdaWrapperTests : IDisposable
 
     private static class ExpectedSemanticConventions
     {
+        public const string AttributeAWSLambdaInvokedArn = "aws.lambda.invoked_arn";
         public const string AttributeCloudProvider = "cloud.provider";
         public const string AttributeCloudAccountID = "cloud.account.id";
         public const string AttributeCloudRegion = "cloud.region";

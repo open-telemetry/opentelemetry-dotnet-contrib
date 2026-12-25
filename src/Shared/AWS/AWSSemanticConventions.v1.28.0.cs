@@ -40,6 +40,7 @@ internal partial class AWSSemanticConventions
         public override string AttributeAWSDynamoSelect => "aws.dynamodb.select";
         public override string AttributeAWSDynamoTableCount => "aws.dynamodb.table_count";
         public override string AttributeAWSDynamoTotalSegments => "aws.dynamodb.total_segments";
+        public override string AttributeAWSLambdaInvokedArn => "aws.lambda.invoked_arn";
 
         // aws.dynamodb.table_names is specified as string[] in the OTel semantic conventions
         public override IReadOnlyCollection<string> ArrayValueAttributeNames { get; } =
