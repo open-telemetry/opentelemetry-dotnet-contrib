@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.0-alpha.9
+
+Released 2026-Dec-18
+
 * Updated Semantic Conventions version to `1.45.0`.
   ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
 

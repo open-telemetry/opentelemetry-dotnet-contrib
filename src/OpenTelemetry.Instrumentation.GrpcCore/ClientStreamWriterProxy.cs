@@ -24,31 +24,35 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
     /// <summary>
     /// The on write action.
     /// </summary>
-    private readonly Action<T>? onWrite;
+    private readonly Action<T> onWrite;
 
     /// <summary>
-    /// The on complete action.
+    /// Reports errors from recording a message.
     /// </summary>
-    private readonly Action? onComplete;
+    private readonly Action<Exception> onRecordingException;
 
     /// <summary>
-    /// The on exception action.
+    /// Reports errors from the request stream, if its caller needs them to track completion.
     /// </summary>
-    private readonly Action<Exception>? onException;
+    private readonly Action<Exception>? onTransportException;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ClientStreamWriterProxy{T}"/> class.
     /// </summary>
     /// <param name="writer">The writer.</param>
-    /// <param name="onWrite">The on write action if any.</param>
-    /// <param name="onComplete">The on complete action, if any.</param>
-    /// <param name="onException">The on exception action, if any.</param>
-    public ClientStreamWriterProxy(IClientStreamWriter<T> writer, Action<T>? onWrite = null, Action? onComplete = null, Action<Exception>? onException = null)
+    /// <param name="onWrite">The message recording action.</param>
+    /// <param name="onRecordingException">The message recording error action.</param>
+    /// <param name="onTransportException">The optional request stream error action.</param>
+    public ClientStreamWriterProxy(
+        IClientStreamWriter<T> writer,
+        Action<T> onWrite,
+        Action<Exception> onRecordingException,
+        Action<Exception>? onTransportException = null)
     {
         this.writer = writer;
         this.onWrite = onWrite;
-        this.onComplete = onComplete;
-        this.onException = onException;
+        this.onRecordingException = onRecordingException;
+        this.onTransportException = onTransportException;
     }
 
     /// <inheritdoc/>
@@ -58,34 +62,60 @@ internal class ClientStreamWriterProxy<T> : IClientStreamWriter<T>
         set => this.writer.WriteOptions = value;
     }
 
+#if NETSTANDARD2_1_OR_GREATER
     /// <inheritdoc/>
-    public async Task WriteAsync(T message)
-    {
-        this.onWrite?.Invoke(message);
+    public Task WriteAsync(T message) => this.WriteCoreAsync(message, cancellationToken: null);
 
-        try
-        {
-            await this.writer.WriteAsync(message).ConfigureAwait(false);
-        }
-        catch (Exception e)
-        {
-            this.onException?.Invoke(e);
-            throw;
-        }
-    }
+    /// <inheritdoc/>
+    public Task WriteAsync(T message, CancellationToken cancellationToken) => this.WriteCoreAsync(message, cancellationToken);
+
+#endif
 
     /// <inheritdoc/>
     public async Task CompleteAsync()
     {
-        this.onComplete?.Invoke();
-
         try
         {
             await this.writer.CompleteAsync().ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            this.onException?.Invoke(e);
+            this.onTransportException?.Invoke(e);
+            throw;
+        }
+    }
+
+#if NETSTANDARD2_1_OR_GREATER
+    private async Task WriteCoreAsync(T message, CancellationToken? cancellationToken)
+#else
+    /// <inheritdoc/>
+    public async Task WriteAsync(T message)
+#endif
+    {
+        try
+        {
+            this.onWrite(message);
+        }
+        catch (Exception e)
+        {
+            this.onRecordingException(e);
+            throw;
+        }
+
+        try
+        {
+#if NETSTANDARD2_1_OR_GREATER
+            var write = cancellationToken is { } token
+                ? this.writer.WriteAsync(message, token)
+                : this.writer.WriteAsync(message);
+            await write.ConfigureAwait(false);
+#else
+            await this.writer.WriteAsync(message).ConfigureAwait(false);
+#endif
+        }
+        catch (Exception e)
+        {
+            this.onTransportException?.Invoke(e);
             throw;
         }
     }

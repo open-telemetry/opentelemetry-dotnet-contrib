@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Updated OpenTelemetry core component version(s) to `1.22.0`.
   ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
@@ -11,6 +15,11 @@
 * Prevent recursive trace context propagation. Keep tracing application
   queries that match the internal propagation query.
   ([#6233](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6233))
+
+* **Breaking Change** Redact double-quoted identifiers in query text and keep
+  bracketed aliases of redacted table names out of query summaries.
+  Improve SQL credential redaction.
+  ([#6254](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6254))
 
 ## 1.21.0
 

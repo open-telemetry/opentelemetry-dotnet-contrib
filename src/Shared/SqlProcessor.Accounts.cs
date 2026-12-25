@@ -68,7 +68,35 @@ internal static partial class SqlProcessor
         Modify,
         Default,
         Role,
+        In,
         Uescape,
+        Keys,
+        Secret,
+        Migrate,
+        Administer,
+        Management,
+        Authorization,
+        Pluggable,
+        Database,
+        Encrypt,
+        Decrypt,
+        Server,
+        Pragma,
+        Attach,
+        Explain,
+        Query,
+        Plan,
+        Key,
+        Rekey,
+        Hexkey,
+        Hexrekey,
+        Textkey,
+        Textrekey,
+        Mapping,
+        Group,
+        Privileges,
+        Admin,
+        As,
 
         // Not words, but what a token was: the CREATE OR REPLACE, the name of a login or user which was redacted, a
         // password which was redacted, and the semicolon which ends a statement (as does the start of the text).
@@ -95,13 +123,19 @@ internal static partial class SqlProcessor
 
         // A password which is not a literal, which is redacted.
         Password,
+
+        // The value of a SQLite key pragma, whose argument must be a single value.
+        SqlitePragmaPassword,
+
+        // The value of a SQLite ATTACH KEY clause.
+        SqliteAttachPassword,
     }
 
     /// <summary>
     /// The kinds of statement which the parser is in, until it ends with a semicolon or another statement starts.
     /// </summary>
     [Flags]
-    private enum StatementContext : byte
+    private enum StatementContext : ushort
     {
         None = 0,
 
@@ -119,6 +153,29 @@ internal static partial class SqlProcessor
 
         // RENAME USER uses TO between each old and new account name.
         RenameUser = 16,
+
+        // A GRANT can contain several passwords after IDENTIFIED BY.
+        Grant = 32,
+        PasswordList = 64,
+
+        // SQLite PRAGMA and ATTACH have distinct positions for a database key.
+        SqlitePragmaStatement = 128,
+        SqliteAttachStatement = 8192,
+
+        // Oracle pluggable databases and Db2 servers have additional credential clauses.
+        PluggableDatabase = 256,
+        CreateServer = 512,
+
+        // Account lists in user definitions and PostgreSQL user mappings.
+        LeadingAccountList = 1024,
+        UserMapping = 2048,
+        AlterGroup = 4096,
+
+        // PostgreSQL ALTER DEFAULT PRIVILEGES can name several target roles before IN SCHEMA or GRANT/REVOKE.
+        DefaultPrivilegeTargets = 16384,
+
+        // Oracle ADMINISTER KEY MANAGEMENT can contain passwords and export secrets.
+        OracleKeyManagement = 32768,
     }
 
     // Finds which of the words which are looked for a word is, by its length and first letter as most words are none of them.
@@ -131,11 +188,13 @@ internal static partial class SqlProcessor
 
         return (word.Length, word[0] | 0x20) switch
         {
+            (2, 'a') => Match(word, "as", SqlWord.As),
             (2, 'b') => Match(word, "by", SqlWord.By),
-            (2, 'i') => Match(word, "if", SqlWord.If),
+            (2, 'i') => Match(word, "if", SqlWord.If, "in", SqlWord.In),
             (2, 'o') => Match(word, "or", SqlWord.Or),
             (2, 't') => Match(word, "to", SqlWord.To),
             (3, 'a') => Match(word, "add", SqlWord.Add),
+            (3, 'k') => Match(word, "key", SqlWord.Key),
             (3, 'f') => Match(word, "for", SqlWord.For),
             (3, 'n') => Match(word, "not", SqlWord.Not),
             (3, 's') => Match(word, "set", SqlWord.Set),
@@ -143,37 +202,53 @@ internal static partial class SqlProcessor
             (4, 'd') => Match(word, "drop", SqlWord.Drop, "deny", SqlWord.Deny),
             (4, 'e') => Match(word, "exec", SqlWord.Exec),
             (4, 'f') => Match(word, "from", SqlWord.From),
+            (4, 'k') => Match(word, "keys", SqlWord.Keys),
             (4, 'n') => Match(word, "name", SqlWord.Name),
+            (4, 'p') => Match(word, "plan", SqlWord.Plan),
             (4, 'r') => Match(word, "role", SqlWord.Role),
             (4, 't') => Match(word, "type", SqlWord.Type),
             (4, 'u') => Match(word, "user", SqlWord.User),
             (4, 'w') => Match(word, "with", SqlWord.With),
-            (5, 'a') => Match(word, "alter", SqlWord.Alter),
-            (5, 'g') => Match(word, "grant", SqlWord.Grant),
+            (5, 'a') => Match(word, "alter", SqlWord.Alter, "admin", SqlWord.Admin),
+            (5, 'g') => Match(word, "grant", SqlWord.Grant, "group", SqlWord.Group),
             (5, 'l') => Match(word, "login", SqlWord.Login),
             (5, 'm') => Match(word, "merge", SqlWord.Merge),
-            (5, 'r') => Match(word, "reset", SqlWord.Reset),
+            (5, 'q') => Match(word, "query", SqlWord.Query),
+            (5, 'r') => Match(word, "reset", SqlWord.Reset, "rekey", SqlWord.Rekey),
             (5, 't') => Match(word, "table", SqlWord.Table),
             (5, 'u') => Match(word, "using", SqlWord.Using),
             (6, 'b') => Match(word, "backup", SqlWord.Backup),
             (6, 'c') => Match(word, "create", SqlWord.Create),
             (6, 'd') => Match(word, "delete", SqlWord.Delete),
+            (6, 'a') => Match(word, "attach", SqlWord.Attach),
+            (6, 'h') => Match(word, "hexkey", SqlWord.Hexkey),
             (6, 'm') => Match(word, "modify", SqlWord.Modify),
+            (6, 'p') => Match(word, "pragma", SqlWord.Pragma),
             (6, 'e') => Match(word, "exists", SqlWord.Exists),
             (6, 'i') => Match(word, "insert", SqlWord.Insert),
             (6, 'r') => Match(word, "rename", SqlWord.Rename, "revoke", SqlWord.Revoke),
-            (6, 's') => Match(word, "select", SqlWord.Select),
+            (6, 's') => Match(word, "select", SqlWord.Select, "secret", SqlWord.Secret, "server", SqlWord.Server),
             (6, 'u') => Match(word, "update", SqlWord.Update),
             (6, 'v') => Match(word, "values", SqlWord.Values),
             (7, 'c') => Match(word, "collate", SqlWord.Collate, "cascade", SqlWord.Cascade),
-            (7, 'd') => Match(word, "default", SqlWord.Default),
-            (7, 'e') => Match(word, "execute", SqlWord.Execute),
+            (7, 'd') => Match(word, "default", SqlWord.Default, "decrypt", SqlWord.Decrypt),
+            (7, 'e') => Match(word, "execute", SqlWord.Execute, "encrypt", SqlWord.Encrypt, "explain", SqlWord.Explain),
+            (7, 'm') => Match(word, "migrate", SqlWord.Migrate, "mapping", SqlWord.Mapping),
             (7, 'r') => Match(word, "replace", SqlWord.Replace, "restore", SqlWord.Restore),
             (7, 'u') => Match(word, "uescape", SqlWord.Uescape),
+            (7, 't') => Match(word, "textkey", SqlWord.Textkey),
+            (8, 'd') => Match(word, "database", SqlWord.Database),
             (8, 'p') => Match(word, "password", SqlWord.PasswordKeyword),
+            (8, 'h') => Match(word, "hexrekey", SqlWord.Hexrekey),
             (8, 'r') => Match(word, "restrict", SqlWord.Restrict),
             (8, 't') => Match(word, "truncate", SqlWord.Truncate),
+            (9, 'p') => Match(word, "pluggable", SqlWord.Pluggable),
+            (9, 't') => Match(word, "textrekey", SqlWord.Textrekey),
+            (10, 'a') => Match(word, "administer", SqlWord.Administer),
             (10, 'i') => Match(word, "identified", SqlWord.Identified),
+            (10, 'm') => Match(word, "management", SqlWord.Management),
+            (10, 'p') => Match(word, "privileges", SqlWord.Privileges),
+            (13, 'a') => Match(word, "authorization", SqlWord.Authorization),
             _ => SqlWord.Other,
         };
     }
@@ -183,6 +258,21 @@ internal static partial class SqlProcessor
 
     private static SqlWord Match(ReadOnlySpan<char> word, string text, SqlWord result, string otherText, SqlWord otherResult) =>
         word.Equals(text.AsSpan(), StringComparison.OrdinalIgnoreCase) ? result : Match(word, otherText, otherResult);
+
+    private static SqlWord Match(
+        ReadOnlySpan<char> word,
+        string text,
+        SqlWord result,
+        string otherText,
+        SqlWord otherResult,
+        string thirdText,
+        SqlWord thirdResult) =>
+        word.Equals(text.AsSpan(), StringComparison.OrdinalIgnoreCase)
+            ? result
+            : Match(word, otherText, otherResult, thirdText, thirdResult);
+
+    private static bool IsSqliteKeyWord(SqlWord word) =>
+        word is SqlWord.Key or SqlWord.Rekey or SqlWord.Hexkey or SqlWord.Hexrekey or SqlWord.Textkey or SqlWord.Textrekey;
 
     // Whether the word can come between LOGIN or USER and its name (e.g. DROP USER IF EXISTS name).
     private static bool IsIfNotOrExists(SqlWord word) => word is SqlWord.If or SqlWord.Not or SqlWord.Exists;
@@ -209,6 +299,25 @@ internal static partial class SqlProcessor
 
             case SqlWord.Exists:
                 return state.PreviousWord is SqlWord.If or SqlWord.Not;
+
+            case SqlWord.Mapping:
+                if (state.Dialect is not (SqlDialect.PostgreSql or SqlDialect.Db2) || state.PreviousWord != SqlWord.User)
+                {
+                    return false;
+                }
+
+                var mappingNext = SkipWhitespaceAndComments(sql, end, state.Dialect);
+                var mappingEnd = mappingNext;
+                while (mappingEnd < sql.Length && IsWordChar(sql[mappingEnd], state.Dialect))
+                {
+                    mappingEnd++;
+                }
+
+                var nextWord = ClassifyWord(sql.Slice(mappingNext, mappingEnd - mappingNext));
+                return nextWord == SqlWord.For || (state.Dialect == SqlDialect.PostgreSql && nextWord == SqlWord.If);
+
+            case SqlWord.For:
+                return (state.Statement & StatementContext.UserMapping) != 0;
 
             default:
                 return false;
@@ -246,6 +355,17 @@ internal static partial class SqlProcessor
         position = SkipWhitespaceAndComments(sql, position, dialect);
 
         return position < sql.Length && sql[position] == EqualsChar;
+    }
+
+    private static bool IsFollowedByAssignment(ReadOnlySpan<char> sql, int position, SqlDialect dialect)
+    {
+        position = SkipWhitespaceAndComments(sql, position, dialect);
+        while (position < sql.Length && IsWordChar(sql[position], dialect))
+        {
+            position++;
+        }
+
+        return IsFollowedByEquals(sql, position, dialect);
     }
 
     // Whether the LOGIN or USER which ends at the position, after ALTER or DROP, is the name of a column
@@ -313,7 +433,7 @@ internal static partial class SqlProcessor
 
         if (state.NextIsPassword)
         {
-            return PendingToken.Password;
+            return state.Pending;
         }
 
         return capturesSummaryName ? PendingToken.SummaryName : PendingToken.None;
@@ -336,6 +456,15 @@ internal static partial class SqlProcessor
         if (!state.TracksAccounts)
         {
             return PendingToken.None;
+        }
+
+        // Only a prefix at the start of a SQLite statement can introduce a PRAGMA or ATTACH.
+        if (word is SqlWord.Explain or SqlWord.Query or SqlWord.Plan &&
+            (state.Dialect != SqlDialect.Sqlite ||
+             (state.PreviousWord, word) is not ((SqlWord.StatementEnd, SqlWord.Explain) or
+                  (SqlWord.Explain, SqlWord.Query) or (SqlWord.Query, SqlWord.Plan))))
+        {
+            word = SqlWord.Other;
         }
 
         if (word == SqlWord.Other)
@@ -368,19 +497,96 @@ internal static partial class SqlProcessor
         // The name of a login or user which has been redacted does not start anything.
         if (word == SqlWord.AccountName)
         {
+            state.Statement &= ~StatementContext.UserMapping;
             return PendingToken.None;
         }
 
         // IF [NOT] EXISTS can come between LOGIN or USER and its name (e.g. DROP USER IF EXISTS name).
-        if (pendingName && IsIfNotOrExists(word))
+        if (pendingName && (IsIfNotOrExists(word) ||
+            (word == SqlWord.Mapping && state.Dialect is SqlDialect.PostgreSql or SqlDialect.Db2) ||
+            (word == SqlWord.For && (state.Statement & StatementContext.UserMapping) != 0)))
         {
+            if (word == SqlWord.Mapping)
+            {
+                state.Statement |= StatementContext.UserMapping;
+            }
+
             return PendingToken.AccountName;
         }
 
-        // Another statement starts, which does not have the names of the statement which precedes it.
-        if (state.Statement != StatementContext.None && !pendingName && IsStatementStart(word))
+        state.Statement &= ~StatementContext.LeadingAccountList;
+
+        // SQLite directive identifiers can match statement keywords from other dialects.
+        // Keep the directive context until its own terminator is parsed.
+        if (state.Statement != StatementContext.None && !pendingName &&
+            (state.Dialect != SqlDialect.Teradata || !state.InLoginOrUserStatement) && IsStatementStart(word) &&
+            (state.Statement & (StatementContext.SqliteAttachStatement | StatementContext.SqlitePragmaStatement)) == 0)
         {
             EndStatementContext(word, ref state);
+        }
+
+        if (word == SqlWord.Grant)
+        {
+            state.Statement |= StatementContext.Grant;
+        }
+
+        if (state.Dialect == SqlDialect.PostgreSql)
+        {
+            if (word == SqlWord.Privileges && previous == SqlWord.Default && previousPrevious == SqlWord.Alter)
+            {
+                state.Statement |= StatementContext.DefaultPrivilegeTargets;
+            }
+            else if (word == SqlWord.In)
+            {
+                state.Statement &= ~StatementContext.DefaultPrivilegeTargets;
+            }
+        }
+
+        if (state.Dialect == SqlDialect.Sqlite && previous is SqlWord.StatementEnd or SqlWord.Explain or SqlWord.Plan)
+        {
+            if (word == SqlWord.Pragma)
+            {
+                state.Statement |= StatementContext.SqlitePragmaStatement;
+                state.SqlitePragmaNameEnd = FindSqlitePragmaNameEnd(sql, end);
+            }
+            else if (word == SqlWord.Attach)
+            {
+                state.Statement |= StatementContext.SqliteAttachStatement;
+                state.SqliteAttachAsSeen = false;
+                state.SqliteAttachParenthesisDepth = 0;
+                state.SqliteAttachNumericFilenameDepth = 0;
+                state.SqliteAttachFilenameStart = FindSqliteAttachFilenameStart(sql, end);
+            }
+        }
+
+        if (state.Dialect == SqlDialect.Sqlite && word == SqlWord.As &&
+            (state.Statement & StatementContext.SqliteAttachStatement) != 0 &&
+            state.SqliteAttachParenthesisDepth == 0)
+        {
+            state.SqliteAttachAsSeen = true;
+        }
+
+        // A server can reject the command while its credentials still need redaction.
+        // Look for the full clause even after an unsupported prefix such as EXPLAIN PLAN FOR.
+        if (word == SqlWord.Management && previous == SqlWord.Key && previousPrevious == SqlWord.Administer &&
+            state.Dialect is SqlDialect.Oracle or SqlDialect.Default)
+        {
+            state.Statement |= StatementContext.OracleKeyManagement;
+        }
+
+        if (state.Dialect == SqlDialect.Oracle && word == SqlWord.Database && previous == SqlWord.Pluggable)
+        {
+            state.Statement |= StatementContext.PluggableDatabase;
+        }
+
+        if (word == SqlWord.Server && previous is SqlWord.Create or SqlWord.Alter)
+        {
+            state.Statement |= StatementContext.CreateServer;
+        }
+
+        if (word == SqlWord.Group && previous == SqlWord.Alter)
+        {
+            state.Statement |= StatementContext.AlterGroup;
         }
 
         if (word == SqlWord.Table)
@@ -393,15 +599,78 @@ internal static partial class SqlProcessor
             return PendingToken.None;
         }
 
+        // Only a top-level KEY can introduce the ATTACH credential clause.
+        if (state.Dialect == SqlDialect.Sqlite && word == SqlWord.Key &&
+            (state.Statement & StatementContext.SqliteAttachStatement) != 0 &&
+            state.SqliteAttachParenthesisDepth == 0)
+        {
+            // AS key can name the attached schema. A KEY after a simple alias is unambiguous;
+            // with an expression alias, a KEY token may belong to either expression, so omit the query.
+            if (state.SqliteAttachAsSeen)
+            {
+                if (previous == SqlWord.As)
+                {
+                    return PendingToken.None;
+                }
+
+                if (previousPrevious == SqlWord.As)
+                {
+                    return PendingToken.SqliteAttachPassword;
+                }
+            }
+
+            // The query will be omitted. Do not copy the unresolved credential into the buffer.
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return PendingToken.None;
+        }
+
+        if (state.Dialect == SqlDialect.Sqlite && IsSqliteKeyWord(word) &&
+            (state.Statement & StatementContext.SqlitePragmaStatement) != 0 &&
+            IsFollowedBySqlitePragmaValue(sql, end, state.SqlitePragmaNameEnd))
+        {
+            return PendingToken.SqlitePragmaPassword;
+        }
+
         if (!Has(state.Dialect, SqlDialect.NoBareWordPasswords))
         {
             // The password of IDENTIFIED BY password, of REPLACE old_password after it, and of PASSWORD = password (Teradata).
-            if ((word == SqlWord.By && previous == SqlWord.Identified) ||
-                (word == SqlWord.Replace && previous == SqlWord.Password) ||
+            if (word == SqlWord.By && previous == SqlWord.Identified)
+            {
+                if ((state.Statement & StatementContext.Grant) != 0)
+                {
+                    state.Statement |= StatementContext.PasswordList;
+                }
+
+                return PendingToken.Password;
+            }
+
+            if ((state.Statement & StatementContext.OracleKeyManagement) != 0 &&
+                ((word == SqlWord.Set && previous == SqlWord.Password && previousPrevious == SqlWord.By &&
+                  !IsFollowedByAssignment(sql, end, state.Dialect)) ||
+                 (word == SqlWord.Secret && previous == SqlWord.With && previousPrevious == SqlWord.Keys) ||
+                 (word == SqlWord.Using && previous == SqlWord.Migrate)))
+            {
+                return PendingToken.Password;
+            }
+
+            if ((word == SqlWord.Replace && previous == SqlWord.Password) ||
+                (word == SqlWord.Using && previous is SqlWord.Encrypt or SqlWord.Decrypt &&
+                 (state.Statement & StatementContext.PluggableDatabase) != 0) ||
+                (word == SqlWord.PasswordKeyword && previousPrevious == SqlWord.Authorization &&
+                 (state.Statement & StatementContext.CreateServer) != 0) ||
                 (word == SqlWord.PasswordKeyword && state.InLoginOrUserStatement && IsFollowedByEquals(sql, end, state.Dialect)))
             {
                 return PendingToken.Password;
             }
+        }
+
+        if (state.Dialect == SqlDialect.PostgreSql &&
+            (state.Statement & StatementContext.DefaultPrivilegeTargets) != 0 &&
+            previous == SqlWord.For &&
+            word is (SqlWord.User or SqlWord.Role))
+        {
+            return PendingToken.AccountName;
         }
 
         switch (word)
@@ -431,9 +700,21 @@ internal static partial class SqlProcessor
                 if (previous is SqlWord.Create or SqlWord.CreateOrReplace ||
                     (previous == SqlWord.Modify && previousPrevious == SqlWord.StatementEnd) ||
                     ((isDrop || previous == SqlWord.Alter) && !(state.InAlterTable && IsColumnOperation(sql, end, state.Dialect, isDrop))) ||
+                    (word == SqlWord.User && previous == SqlWord.Add && (state.Statement & StatementContext.AlterGroup) != 0) ||
+                    (word == SqlWord.User && previous == SqlWord.Admin && (state.Statement & StatementContext.PluggableDatabase) != 0) ||
                     (word == SqlWord.User && previous == SqlWord.Rename && state.Dialect == SqlDialect.MySql))
                 {
                     state.Statement |= StatementContext.LoginOrUser;
+
+                    if (previous is SqlWord.Create or SqlWord.CreateOrReplace or SqlWord.Alter)
+                    {
+                        state.Statement |= StatementContext.LeadingAccountList;
+                    }
+
+                    if ((state.Statement & StatementContext.AlterGroup) != 0)
+                    {
+                        state.Statement |= StatementContext.AccountList;
+                    }
 
                     if (state.Dialect == SqlDialect.MySql)
                     {
@@ -470,10 +751,20 @@ internal static partial class SqlProcessor
     // The statement ends when another statement starts, which is not always marked with a semicolon.
     private static void EndStatementContext(SqlWord word, ref ParseState state)
     {
+        // ALTER and MERGE can be the first operation of ADMINISTER KEY MANAGEMENT.
+        if (state.PreviousPreviousWord == SqlWord.Management &&
+            (state.Statement & StatementContext.OracleKeyManagement) != 0)
+        {
+            return;
+        }
+
         // ALTER and DROP are also clauses of ALTER TABLE.
-        state.Statement = word is SqlWord.Alter or SqlWord.Drop
-            ? state.Statement & StatementContext.AlterTable
-            : StatementContext.None;
+        state.Statement &= word is SqlWord.Alter or SqlWord.Drop
+            ? StatementContext.AlterTable | StatementContext.Grant |
+              (word == SqlWord.Drop && state.Dialect == SqlDialect.MySql && state.InLoginOrUserStatement
+                  ? StatementContext.LoginOrUser | StatementContext.AccountList
+                  : StatementContext.None)
+            : StatementContext.Grant;
     }
 
     // Updates the statement which creates, alters or drops a login or user for a character which is a token on its own.
@@ -503,6 +794,9 @@ internal static partial class SqlProcessor
                 // MySQL account definitions can have authentication/options before the next account.
                 // In other dialects only DROP USER lists accounts directly after a name.
                 if ((state.Statement & StatementContext.AccountList) != 0 ||
+                    ((state.Statement & StatementContext.DefaultPrivilegeTargets) != 0 &&
+                     state.PreviousWord is SqlWord.AccountName or SqlWord.Uescape) ||
+                    ((state.Statement & StatementContext.LeadingAccountList) != 0 && state.PreviousWord == SqlWord.AccountName) ||
                     (state.InDropLoginOrUserStatement && state.PreviousWord is SqlWord.AccountName or SqlWord.Uescape))
                 {
                     state.Pending = PendingToken.AccountName;
@@ -523,6 +817,100 @@ internal static partial class SqlProcessor
         }
     }
 
+    private static bool ParseSqliteNamedParameter(ReadOnlySpan<char> sql, Span<char> buffer, ref ParseState state)
+    {
+        var start = state.ParsePosition;
+        if (!TryFindSqliteNamedParameterEnd(sql, start, state.PreviousTokenEndPosition != start, out var end))
+        {
+            return false;
+        }
+
+        if (end < 0)
+        {
+            // The query will be omitted. Stop before another token can rescan the same suffix.
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
+        }
+
+        if ((state.Statement & StatementContext.SqliteAttachStatement) != 0 || state.NextIsPassword)
+        {
+            buffer[state.SanitizedPosition++] = SanitizationPlaceholder;
+        }
+        else
+        {
+            sql.Slice(start, end - start).CopyTo(buffer.Slice(state.SanitizedPosition));
+            state.SanitizedPosition += end - start;
+        }
+
+        state.ParsePosition = end;
+        return true;
+    }
+
+    private static bool TryFindSqliteNamedParameterEnd(ReadOnlySpan<char> sql, int start, bool followsWhitespace, out int end)
+    {
+        end = start + 1;
+
+        // A BOM skipped as whitespace is outside the previous identifier, even though a BOM
+        // inside an identifier also qualifies as a parameter name character.
+        if (sql[start] == DollarChar && start > 0 && IsSqliteIdentifierCharacter(sql[start - 1]) &&
+            (sql[start - 1] != ByteOrderMarkChar || !followsWhitespace))
+        {
+            // A dollar sign in an unquoted SQLite identifier does not start a parameter.
+            return false;
+        }
+
+        var hasName = false;
+        while (end < sql.Length)
+        {
+            if (IsSqliteIdentifierCharacter(sql[end]))
+            {
+                hasName = true;
+                end++;
+            }
+            else if (sql[end] == ':' && end + 1 < sql.Length && sql[end + 1] == ':')
+            {
+                end += 2;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (!hasName)
+        {
+            if (end == start + 1)
+            {
+                return false;
+            }
+
+            // A sequence of namespace separators without a name is an invalid parameter.
+            end = -1;
+            return true;
+        }
+
+        // SQLite's Tcl-style parameter names can end with a parenthesized suffix without SQL whitespace.
+        if (end < sql.Length && sql[end] == OpenParenChar)
+        {
+            do
+            {
+                end++;
+            }
+            while (end < sql.Length && sql[end] is not (CloseParenChar or '\0' or SpaceChar or (>= '\t' and <= '\r')));
+
+            if (end == sql.Length || sql[end] != CloseParenChar)
+            {
+                end = -1;
+                return true;
+            }
+
+            end++;
+        }
+
+        return true;
+    }
+
     // Redacts the word which is a password (e.g. the Tr0ub4dor of IDENTIFIED BY Tr0ub4dor), which can contain
     // the characters of an unquoted Oracle password ($ and #) as well as letters, digits and underscores.
     // Returns false if the token is not a word, in which case it is parsed as usual (e.g. as a quoted identifier).
@@ -530,24 +918,33 @@ internal static partial class SqlProcessor
     {
         var start = state.ParsePosition;
 
+        var sqlitePassword = state.NextIsSqlitePassword;
+
         // A variable is not a password, nor is a string in dollar quotes (e.g. $$password$$), which is a literal.
-        if (!IsWordChar(sql[start]) ||
-            sql[start] == AtChar ||
+        if (!IsPasswordWordChar(sql[start], sqlitePassword) ||
             TryFindDollarQuotedLiteralEnd(sql, start, state.Dialect, out _))
         {
             return false;
         }
 
         var end = start + 1;
-        while (end < sql.Length && IsWordChar(sql[end]) && sql[end] != AtChar)
+        while (end < sql.Length && IsPasswordWordChar(sql[end], sqlitePassword))
         {
             end++;
         }
 
-        // A word directly followed by a quote is the prefix of a literal (e.g. N'password'), which is sanitized as one.
-        if (end < sql.Length && sql[end] == SingleQuoteChar)
+        // A word directly followed by a quote can be a literal prefix. SQLite supports X'...'.
+        if (end < sql.Length && sql[end] == SingleQuoteChar &&
+            (!sqlitePassword || (end == start + 1 && sql[start] is 'x' or 'X')))
         {
             return false;
+        }
+
+        if (sqlitePassword && !IsAtSqlitePasswordEnd(sql, end, in state))
+        {
+            state.SuppressQuery = true;
+            state.ParsePosition = sql.Length;
+            return true;
         }
 
         // IDENTIFIED BY VALUES 'hash' is followed by the hash of a password, which is a literal.
@@ -574,5 +971,8 @@ internal static partial class SqlProcessor
         state.PreviousTokenEndPosition = end;
 
         return true;
+
+        static bool IsPasswordWordChar(char value, bool sqlite) =>
+            sqlite ? IsSqliteIdentifierCharacter(value) : IsWordChar(value) && value != AtChar;
     }
 }
