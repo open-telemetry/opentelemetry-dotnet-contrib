@@ -7,7 +7,7 @@
   Lambda uses to detect recursive loops. These fields of the header written by
   the AWS SDK, or of the trace header of the current Lambda invocation, are now
   kept.
-  ([#NNNN](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/NNNN))
+  ([#6351](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6351))
 
 ## 1.22.0
 
