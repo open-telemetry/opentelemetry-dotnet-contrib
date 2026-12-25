@@ -352,8 +352,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
             && string.Equals(segments[2], "regions", StringComparison.Ordinal)
             && !string.IsNullOrWhiteSpace(segments[3]))
         {
-            var region = segments[3].Trim();
-            return region.Length > 0 ? region : null;
+            return segments[3].Trim();
         }
 
         return null;
