@@ -50,4 +50,13 @@ internal class ServerStreamWriterProxy<T> : IServerStreamWriter<T>
         this.onWrite?.Invoke(message);
         return this.writer.WriteAsync(message);
     }
+
+#if NETSTANDARD2_1_OR_GREATER
+    /// <inheritdoc/>
+    public Task WriteAsync(T message, CancellationToken cancellationToken)
+    {
+        this.onWrite?.Invoke(message);
+        return this.writer.WriteAsync(message, cancellationToken);
+    }
+#endif
 }

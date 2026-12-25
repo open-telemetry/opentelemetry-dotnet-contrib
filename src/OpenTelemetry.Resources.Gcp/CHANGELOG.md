@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Fix Google Cloud Run service and job detection to prefer `instance.region`
+  metadata (falling back to the zone-derived region) for `cloud.region` and
+  `cloud.resource_id`, and populate `faas.instance.id` from `instance.id`
+  metadata on Cloud Run jobs.
+  ([#6253](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6253))
+
+## 1.0.0-alpha.11
+
+Released 2026-Dec-18
+
 * Add the `cloud.resource_id` resource attribute when running on Google Cloud
   Run services and jobs.
   ([#6103](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6103))
@@ -19,10 +29,17 @@
   `cloud.availability_zone` and derived `cloud.region`.
   ([#6235](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6235))
 
-* Fix Google Cloud Run service and job detection to populate `faas.instance`
-  from `instance.id` metadata and prefer `instance.region` metadata (falling
-  back to the zone-derived region) for `cloud.region` and `cloud.resource_id`.
-  ([#6253](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6253))
+* Fix the `faas.instance.id` resource attribute (named `faas.instance` before
+  Semantic Conventions `1.46.0`) never being emitted when running on Google
+  Cloud Run services. The instance ID is now read from the Cloud Run metadata.
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
+
+* Updated Semantic Conventions version to `1.46.0`.
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
+
+* Add the `cloud.resource_id` resource attribute when running on Google App
+  Engine (the service version) and Google Compute Engine (the instance).
+  ([#6251](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6251))
 
 ## 1.0.0-alpha.10
 

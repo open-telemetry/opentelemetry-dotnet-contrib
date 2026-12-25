@@ -17,7 +17,6 @@ internal sealed class AzureVMResourceDetector : IResourceDetector
         ResourceSemanticConventions.AttributeCloudPlatform,
         ResourceSemanticConventions.AttributeCloudProvider,
         ResourceSemanticConventions.AttributeCloudRegion,
-        ResourceSemanticConventions.AttributeCloudResourceId,
         ResourceSemanticConventions.AttributeHostId,
         ResourceSemanticConventions.AttributeHostName,
         ResourceSemanticConventions.AttributeHostType,
@@ -28,6 +27,7 @@ internal sealed class AzureVMResourceDetector : IResourceDetector
 
     private static readonly IReadOnlyCollection<string> OmitWhenEmptyAzureAmsFields =
     [
+        ResourceSemanticConventions.AttributeCloudResourceId,
         ResourceSemanticConventions.AttributeHostImageId,
         ResourceSemanticConventions.AttributeHostImageName,
         ResourceSemanticConventions.AttributeHostImageVersion,

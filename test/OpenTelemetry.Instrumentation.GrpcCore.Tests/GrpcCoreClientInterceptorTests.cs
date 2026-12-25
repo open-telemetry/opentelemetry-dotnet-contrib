@@ -360,6 +360,194 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates that an async call does not leave its Activity as the current Activity of a caller
+    /// whose own current Activity has already stopped, and so cannot be restored.
+    /// </summary>
+    [Fact]
+    public void AsyncCallsDoNotLeaveActivityCurrentWhenParentActivityIsStopped()
+    {
+        using var server = FoobarService.Start();
+        var testTags = new TestActivityTags();
+        var interceptorOptions = new ClientTracingInterceptorOptions { AdditionalTags = testTags.Tags };
+        var client = FoobarService.ConstructRpcClient(server.Target, new ClientTracingInterceptor(interceptorOptions));
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        Func<IDisposable>[] asyncCalls =
+        [
+            () => client.UnaryAsync(FoobarService.DefaultRequestMessage, cancellationToken: cancellationToken),
+            () => client.ClientStreaming(cancellationToken: cancellationToken),
+            () => client.ServerStreaming(FoobarService.DefaultRequestMessage, cancellationToken: cancellationToken),
+            () => client.DuplexStreaming(cancellationToken: cancellationToken),
+        ];
+
+        foreach (var asyncCall in asyncCalls)
+        {
+            Activity.Current = null;
+
+            using var parentActivity = new Activity("foo");
+            parentActivity.SetIdFormat(ActivityIdFormat.W3C);
+            parentActivity.Start();
+
+            // Stop the Activity on a copy of the execution context so that it stays current here,
+            // like in a long-running flow which outlives the operation that started it.
+            ExecutionContext.Run(ExecutionContext.Capture()!, _ => parentActivity.Stop(), null);
+
+            Assert.True(parentActivity.IsStopped);
+            Assert.Equal(parentActivity, Activity.Current);
+
+            using var activityListener = new InterceptorActivityListener(testTags);
+            using var call = asyncCall();
+
+            var activity = activityListener.Activity;
+
+            Assert.NotNull(activity);
+            Assert.Equal(parentActivity.SpanId, activity.ParentSpanId);
+
+            // A stopped Activity cannot be made current again, but the Activity of the call must not stay
+            // current, otherwise each later call of the caller becomes a child of the one before it.
+            Assert.Null(Activity.Current);
+        }
+    }
+
+    [Fact]
+    public void StartedClientSpanReplacesExistingPropagationFieldsOnACopy()
+    {
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var previousBaggage = Baggage.Current;
+        Baggage.Current = default;
+        Baggage.SetBaggage("scope", "outgoing");
+        try
+        {
+            var propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]);
+            var testTags = new TestActivityTags();
+            using var listener = new InterceptorActivityListener(testTags);
+            var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+            {
+                AdditionalTags = testTags.Tags,
+                Propagator = propagator,
+            });
+            const string PreviousTraceParent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+            var headers = new Metadata
+            {
+                { "custom", "first" },
+                { "traceparent", PreviousTraceParent },
+                { "tracestate", "stale=state" },
+                { "baggage", "scope=original" },
+                { "custom", "second" },
+                { "custom-bin", new byte[] { 1, 2 } },
+            };
+            var context = new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+                NonProtobufGrpcTestHelpers.UnaryMethod,
+                "localhost",
+                new CallOptions(headers));
+
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                interceptor.BlockingUnaryCall(
+                    new NonProtobufPayload(),
+                    context,
+                    (message, call) =>
+                    {
+                        var outgoing = call.Options.Headers;
+                        Assert.NotNull(outgoing);
+                        Assert.NotSame(headers, outgoing);
+                        Assert.Single(outgoing.GetAll("traceparent"));
+                        Assert.Null(outgoing.Get("tracestate"));
+                        Assert.Single(outgoing.GetAll("baggage"));
+                        Assert.Equal(["first", "second"], outgoing.GetAll("custom").Select(entry => entry.Value));
+                        Assert.Equal(new byte[] { 1, 2 }, outgoing.Get("custom-bin")?.ValueBytes);
+
+                        var extracted = propagator.Extract(
+                            default,
+                            outgoing,
+                            static (metadata, key) => metadata.GetAll(key).Select(entry => entry.Value));
+                        Assert.NotNull(listener.Activity);
+                        Assert.Equal(listener.Activity.TraceId, extracted.ActivityContext.TraceId);
+                        Assert.Equal(listener.Activity.SpanId, extracted.ActivityContext.SpanId);
+                        Assert.Equal("outgoing", extracted.Baggage.GetBaggage("scope"));
+                        return message;
+                    });
+            }
+
+            Assert.Equal(PreviousTraceParent, Assert.Single(headers.GetAll("traceparent")).Value);
+            Assert.Equal("stale=state", headers.GetValue("tracestate"));
+            Assert.Equal("scope=original", headers.GetValue("baggage"));
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public void ClientSetterReplacesAllValuesOfAKeyEmittedByACustomPropagator()
+    {
+        var testTags = new TestActivityTags();
+        using var listener = new InterceptorActivityListener(testTags);
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            Propagator = new MetadataTestPropagator
+            {
+                OnInject = (_, carrier, setter) =>
+                {
+                    setter(carrier, "X-Hop", "first");
+                    setter(carrier, "x-hop", "last");
+                },
+            },
+        });
+        var headers = new Metadata { { "x-hop", "old" }, { "x-hop", "older" }, { "bar", "stale" } };
+
+        interceptor.BlockingUnaryCall(
+            new NonProtobufPayload(),
+            new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+                NonProtobufGrpcTestHelpers.UnaryMethod,
+                "localhost",
+                new CallOptions(headers)),
+            static (message, context) =>
+            {
+                var outgoing = context.Options.Headers;
+                Assert.NotNull(outgoing);
+                Assert.Equal("last", Assert.Single(outgoing.GetAll("x-hop")).Value);
+                Assert.Null(outgoing.Get("bar"));
+                return message;
+            });
+
+        Assert.Equal(2, headers.GetAll("x-hop").Count());
+        Assert.Equal("stale", headers.GetValue("bar"));
+    }
+
+    [Fact]
+    public void AsyncUnaryCallStopsActivityWhenPropagationFails()
+    {
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var failure = new InvalidOperationException("Could not inject trace context.");
+        var testTags = new TestActivityTags();
+        var interceptor = new ClientTracingInterceptor(new ClientTracingInterceptorOptions
+        {
+            AdditionalTags = testTags.Tags,
+            Propagator = new TestTextMapPropagator { OnInject = (_, _, _) => throw failure },
+        });
+        var context = new ClientInterceptorContext<NonProtobufPayload, NonProtobufPayload>(
+            NonProtobufGrpcTestHelpers.UnaryMethod,
+            "localhost",
+            default);
+
+        using var listener = new InterceptorActivityListener(testTags);
+        var exception = Assert.Throws<InvalidOperationException>(() => interceptor.AsyncUnaryCall(
+            new NonProtobufPayload(),
+            context,
+            static (_, _) => throw new InvalidOperationException("The call continuation was invoked.")));
+
+        Assert.Same(failure, exception);
+        var activity = listener.Activity;
+        Assert.NotNull(activity);
+        Assert.True(activity.IsStopped);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Same(parent, Activity.Current);
+    }
+
+    /// <summary>
     /// Validates that non protobuf payloads do not cause interceptor failures
     /// when message event recording is enabled.
     /// </summary>
@@ -794,8 +982,13 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
             await Assert.ThrowsAsync<RpcException>(() => clientRequestFunc(client, null));
         }
 
-        var activity = activityListener.Activity;
-
+        // Native gRPC can run the request stream continuation inline before completing
+        // the response task. Yield while waiting so it can notify the response observer.
+        using var timeout = new CancellationTokenSource();
+        var stopped = activityListener.Stopped;
+        Assert.Same(stopped, await Task.WhenAny(stopped, Task.Delay(TimeSpan.FromSeconds(5), timeout.Token)).ConfigureAwait(false));
+        timeout.Cancel();
+        var activity = await stopped.ConfigureAwait(false);
         ValidateCommonActivityTags(
             activity,
             expectedMethodName,
@@ -865,7 +1058,7 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
         string expectedMethodName,
         Metadata additionalMetadata)
     {
-        var propagator = new TestTextMapPropagator();
+        var propagator = new MetadataTestPropagator();
         PropagationContext capturedPropagationContext = default;
         Metadata? capturedCarrier = null;
         var propagatorCalled = 0;
@@ -990,5 +1183,10 @@ public class GrpcCoreClientInterceptorTests(WeaverFixture weaver, ITestOutputHel
                     [new("missing_attribute", "Attribute 'activityidentifier' does not exist in the registry.")]);
             }
         }
+    }
+
+    private sealed class MetadataTestPropagator : TestTextMapPropagator
+    {
+        public override ISet<string> Fields { get; } = new HashSet<string>(StringComparer.Ordinal) { "bar" };
     }
 }

@@ -77,6 +77,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.provider          | gcp            |
 | cloud.platform          | gcp_app_engine |
 | cloud.account.id        | auto           |
+| cloud.resource_id       | auto           |
 
 ### Google Cloud Run
 
@@ -88,7 +89,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.availability_zone | auto          |
 | cloud.region            | auto          |
 | cloud.resource_id       | auto          |
-| faas.instance           | auto          |
+| faas.instance.id        | auto          |
 | faas.name               | auto          |
 | faas.version            | auto          |
 
@@ -102,7 +103,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.availability_zone      | auto          |
 | cloud.region                 | auto          |
 | cloud.resource_id            | auto          |
-| faas.instance                | auto          |
+| faas.instance.id             | auto          |
 | faas.name                    | auto          |
 | gcp.cloud_run.job.execution  | auto          |
 | gcp.cloud_run.job.task_index | auto          |
@@ -115,6 +116,7 @@ which Google Cloud Platform environment an application is running in.
 | cloud.platform          | gcp_compute_engine |
 | cloud.account.id        | auto               |
 | cloud.availability_zone | auto               |
+| cloud.resource_id       | auto               |
 | gcp.gce.instance.name   | auto               |
 | host.id                 | auto               |
 | host.image.name         | auto               |

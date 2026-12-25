@@ -236,6 +236,7 @@ public class AzureResourceDetectorTests
             }
 
             Assert.Contains(new KeyValuePair<string, object>(ResourceAttributeConstants.AzureResourceGroupName, ResourceAttributeConstants.AzureResourceGroupName), resource.Attributes);
+            Assert.Contains(new KeyValuePair<string, object>(ResourceSemanticConventions.AttributeCloudResourceId, ResourceSemanticConventions.AttributeCloudResourceId), resource.Attributes);
             Assert.Contains(new KeyValuePair<string, object>(ResourceSemanticConventions.AttributeCloudAccount, ResourceSemanticConventions.AttributeCloudAccount), resource.Attributes);
         }
         finally
@@ -363,6 +364,26 @@ public class AzureResourceDetectorTests
         });
 
         Assert.DoesNotContain(resource.Attributes, attribute => attribute.Key == ResourceSemanticConventions.AttributeHostImageName);
+    }
+
+    [Fact]
+    public void AzureVmResourceDetectorEmitsCloudResourceId()
+    {
+        const string resourceId = "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-demo/providers/Microsoft.Compute/virtualMachines/vm-demo";
+
+        var resource = DetectAzureVmResource(new AzureVmMetadataResponse() { ResourceId = resourceId });
+
+        Assert.Contains(new KeyValuePair<string, object>(ResourceSemanticConventions.AttributeCloudResourceId, resourceId), resource.Attributes);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void AzureVmResourceDetectorOmitsEmptyCloudResourceId(string? resourceId)
+    {
+        var resource = DetectAzureVmResource(new AzureVmMetadataResponse() { ResourceId = resourceId });
+
+        Assert.DoesNotContain(resource.Attributes, attribute => attribute.Key == ResourceSemanticConventions.AttributeCloudResourceId);
     }
 
     [Fact]
