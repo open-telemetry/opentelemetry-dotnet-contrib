@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Added the `aws.dynamodb.*` span attributes that the semantic conventions
   defined for DynamoDB operations, such as `aws.dynamodb.limit`.
   `BatchGetItem` and `BatchWriteItem` spans now also set

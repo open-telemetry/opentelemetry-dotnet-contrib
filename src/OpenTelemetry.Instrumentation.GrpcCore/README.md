@@ -43,7 +43,15 @@ services.AddOpenTelemetry().WithTracing(x =>
 ```
 
 Once configured, the OpenTelemetry SDK will listen for the activities created
-by the client and server interceptors.
+by the client and server interceptors. The propagator also carries trace
+context and baggage when the GrpcCore activity source has no listeners.
+
+When the client interceptor creates a span, it copies the call metadata and
+replaces the fields declared by the configured propagator (`traceparent`,
+`tracestate`, and `baggage` for the W3C trace context and baggage propagators).
+Fields missing from the new context are omitted. When no client span is
+created, existing propagation metadata takes precedence over fallback trace
+context and baggage.
 
 Create a client interceptor. To get `server.address` for calls that have no
 host, set `ChannelTarget` to the target of the channel:
@@ -62,3 +70,9 @@ var serverInterceptor = new ServerTracingInterceptor(new ServerTracingIntercepto
 ```
 
 Then simply add them as you would any other gRPC Core interceptor.
+
+Each new inbound RPC is isolated from ambient activity and baggage. It uses
+valid incoming trace context when available. With no valid incoming trace
+context, a span created at the inbound boundary starts a new trace. Request
+baggage flows across awaits, including with a ThreadLocal baggage carrier
+when execution context flows.

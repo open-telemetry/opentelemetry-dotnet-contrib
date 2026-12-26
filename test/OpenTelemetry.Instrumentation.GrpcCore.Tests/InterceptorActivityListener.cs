@@ -14,6 +14,7 @@ internal sealed class InterceptorActivityListener : IDisposable
     /// The activity listener.
     /// </summary>
     private readonly ActivityListener activityListener;
+    private readonly TaskCompletionSource<Activity> stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// Initializes a new instance of the <see cref="InterceptorActivityListener" /> class.
@@ -32,6 +33,13 @@ internal sealed class InterceptorActivityListener : IDisposable
                     this.Activity = activity;
                 }
             },
+            ActivityStopped = activity =>
+            {
+                if (testTags.HasTestTags(activity))
+                {
+                    this.stopped.TrySetResult(activity);
+                }
+            },
         };
 
         ActivitySource.AddActivityListener(this.activityListener);
@@ -41,6 +49,11 @@ internal sealed class InterceptorActivityListener : IDisposable
     /// Gets the started Activity.
     /// </summary>
     public Activity? Activity { get; private set; }
+
+    /// <summary>
+    /// Gets the task that completes when the observed activity stops.
+    /// </summary>
+    public Task<Activity> Stopped => this.stopped.Task;
 
     /// <inheritdoc/>
     public void Dispose()

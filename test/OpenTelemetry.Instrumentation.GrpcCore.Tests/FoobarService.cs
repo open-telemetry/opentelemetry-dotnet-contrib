@@ -31,6 +31,11 @@ internal class FoobarService : Foobar.FoobarBase
     internal const string RequestHeaderFailWithStatusCode = "failurestatuscode";
 
     /// <summary>
+    /// Requests that the handler return normally with the assigned failure status.
+    /// </summary>
+    internal const string RequestHeaderReturnWithStatusCode = "returnwithstatuscode";
+
+    /// <summary>
     /// The request header error description.
     /// </summary>
     internal const string RequestHeaderErrorDescription = "failuredescription";
@@ -258,7 +263,14 @@ internal class FoobarService : Foobar.FoobarBase
 #else
             var statusCode = (StatusCode)Enum.Parse(typeof(StatusCode), failureStatusCodeString);
 #endif
-            throw new RpcException(new Status(statusCode, failureDescription ?? string.Empty));
+            var status = new Status(statusCode, failureDescription ?? string.Empty);
+            if (context.RequestHeaders.GetValue(RequestHeaderReturnWithStatusCode) != null)
+            {
+                context.Status = status;
+                return;
+            }
+
+            throw new RpcException(status);
         }
     }
 

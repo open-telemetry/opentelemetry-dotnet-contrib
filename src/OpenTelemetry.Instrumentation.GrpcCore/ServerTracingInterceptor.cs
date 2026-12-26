@@ -5,7 +5,6 @@ using System.Diagnostics;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
 using OpenTelemetry.Context;
-using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Instrumentation.GrpcCore;
@@ -16,6 +15,8 @@ namespace OpenTelemetry.Instrumentation.GrpcCore;
 /// <seealso cref="Interceptor" />
 public class ServerTracingInterceptor : Interceptor
 {
+    private static readonly AsyncLocal<ServerCall?> CurrentServerCall = new();
+
     /// <summary>
     /// The options.
     /// </summary>
@@ -33,115 +34,168 @@ public class ServerTracingInterceptor : Interceptor
     }
 
     /// <inheritdoc/>
-    public override async Task<TResponse> UnaryServerHandler<TRequest, TResponse>(
+    public override Task<TResponse> UnaryServerHandler<TRequest, TResponse>(
         TRequest request,
         ServerCallContext context,
         UnaryServerMethod<TRequest, TResponse> continuation)
     {
-        Guard.ThrowIfNull(context);
-        Guard.ThrowIfNull(continuation);
+        using var baggageHandoff = new BaggageHandoff();
+        return HandleAsync();
 
-        using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
+        async Task<TResponse> HandleAsync()
+        {
+            Guard.ThrowIfNull(context);
+            Guard.ThrowIfNull(continuation);
 
-        try
-        {
-            rpcScope.RecordRequest(request);
-            var response = await continuation(request, context).ConfigureAwait(false);
-            rpcScope.RecordResponse(response);
-            rpcScope.Complete();
-            return response;
-        }
-        catch (Exception e)
-        {
-            rpcScope.CompleteWithException(e);
-            throw;
+            using var baggageScope = BeginBaggageContext(context);
+            using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
+
+            try
+            {
+                rpcScope.RecordRequest(request);
+                var response = await continuation(request, context).ConfigureAwait(false);
+                rpcScope.RecordResponse(response);
+                rpcScope.Complete(context.Status.StatusCode);
+                return response;
+            }
+            catch (Exception e)
+            {
+                rpcScope.CompleteWithException(e);
+                throw;
+            }
         }
     }
 
     /// <inheritdoc/>
-    public override async Task<TResponse> ClientStreamingServerHandler<TRequest, TResponse>(
+    public override Task<TResponse> ClientStreamingServerHandler<TRequest, TResponse>(
         IAsyncStreamReader<TRequest> requestStream,
         ServerCallContext context,
         ClientStreamingServerMethod<TRequest, TResponse> continuation)
     {
-        Guard.ThrowIfNull(context);
-        Guard.ThrowIfNull(continuation);
+        using var baggageHandoff = new BaggageHandoff();
+        return HandleAsync();
 
-        using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
-
-        try
+        async Task<TResponse> HandleAsync()
         {
-            var requestStreamReaderProxy = new AsyncStreamReaderProxy<TRequest>(
-                requestStream,
-                rpcScope.RecordRequest);
+            Guard.ThrowIfNull(context);
+            Guard.ThrowIfNull(continuation);
 
-            var response = await continuation(requestStreamReaderProxy, context).ConfigureAwait(false);
-            rpcScope.RecordResponse(response);
-            rpcScope.Complete();
-            return response;
-        }
-        catch (Exception e)
-        {
-            rpcScope.CompleteWithException(e);
-            throw;
+            using var baggageScope = BeginBaggageContext(context);
+            using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
+
+            try
+            {
+                var requestStreamReaderProxy = new AsyncStreamReaderProxy<TRequest>(
+                    requestStream,
+                    rpcScope.RecordRequest);
+
+                var response = await continuation(requestStreamReaderProxy, context).ConfigureAwait(false);
+                rpcScope.RecordResponse(response);
+                rpcScope.Complete(context.Status.StatusCode);
+                return response;
+            }
+            catch (Exception e)
+            {
+                rpcScope.CompleteWithException(e);
+                throw;
+            }
         }
     }
 
     /// <inheritdoc/>
-    public override async Task ServerStreamingServerHandler<TRequest, TResponse>(
+    public override Task ServerStreamingServerHandler<TRequest, TResponse>(
         TRequest request,
         IServerStreamWriter<TResponse> responseStream,
         ServerCallContext context,
         ServerStreamingServerMethod<TRequest, TResponse> continuation)
     {
-        Guard.ThrowIfNull(context);
-        Guard.ThrowIfNull(continuation);
+        using var baggageHandoff = new BaggageHandoff();
+        return HandleAsync();
 
-        using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
-
-        try
+        async Task HandleAsync()
         {
-            rpcScope.RecordRequest(request);
+            Guard.ThrowIfNull(context);
+            Guard.ThrowIfNull(continuation);
 
-            var responseStreamProxy = new ServerStreamWriterProxy<TResponse>(
-                responseStream,
-                rpcScope.RecordResponse);
+            using var baggageScope = BeginBaggageContext(context);
+            using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
-            await continuation(request, responseStreamProxy, context).ConfigureAwait(false);
-            rpcScope.Complete();
-        }
-        catch (Exception e)
-        {
-            rpcScope.CompleteWithException(e);
-            throw;
+            try
+            {
+                rpcScope.RecordRequest(request);
+
+                var responseStreamProxy = new ServerStreamWriterProxy<TResponse>(
+                    responseStream,
+                    rpcScope.RecordResponse);
+
+                await continuation(request, responseStreamProxy, context).ConfigureAwait(false);
+                rpcScope.Complete(context.Status.StatusCode);
+            }
+            catch (Exception e)
+            {
+                rpcScope.CompleteWithException(e);
+                throw;
+            }
         }
     }
 
     /// <inheritdoc/>
-    public override async Task DuplexStreamingServerHandler<TRequest, TResponse>(IAsyncStreamReader<TRequest> requestStream, IServerStreamWriter<TResponse> responseStream, ServerCallContext context, DuplexStreamingServerMethod<TRequest, TResponse> continuation)
+    public override Task DuplexStreamingServerHandler<TRequest, TResponse>(IAsyncStreamReader<TRequest> requestStream, IServerStreamWriter<TResponse> responseStream, ServerCallContext context, DuplexStreamingServerMethod<TRequest, TResponse> continuation)
     {
-        Guard.ThrowIfNull(context);
-        Guard.ThrowIfNull(continuation);
+        using var baggageHandoff = new BaggageHandoff();
+        return HandleAsync();
 
-        using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
-
-        try
+        async Task HandleAsync()
         {
-            var requestStreamReaderProxy = new AsyncStreamReaderProxy<TRequest>(
-                requestStream,
-                rpcScope.RecordRequest);
+            Guard.ThrowIfNull(context);
+            Guard.ThrowIfNull(continuation);
 
-            var responseStreamProxy = new ServerStreamWriterProxy<TResponse>(
-                responseStream,
-                rpcScope.RecordResponse);
+            using var baggageScope = BeginBaggageContext(context);
+            using var rpcScope = new ServerRpcScope<TRequest, TResponse>(context, this.options);
 
-            await continuation(requestStreamReaderProxy, responseStreamProxy, context).ConfigureAwait(false);
-            rpcScope.Complete();
+            try
+            {
+                var requestStreamReaderProxy = new AsyncStreamReaderProxy<TRequest>(
+                    requestStream,
+                    rpcScope.RecordRequest);
+
+                var responseStreamProxy = new ServerStreamWriterProxy<TResponse>(
+                    responseStream,
+                    rpcScope.RecordResponse);
+
+                await continuation(requestStreamReaderProxy, responseStreamProxy, context).ConfigureAwait(false);
+                rpcScope.Complete(context.Status.StatusCode);
+            }
+            catch (Exception e)
+            {
+                rpcScope.CompleteWithException(e);
+                throw;
+            }
         }
-        catch (Exception e)
+    }
+
+    private static ServerBaggageContext.Scope BeginBaggageContext(ServerCallContext context)
+        => CurrentServerCall.Value?.Matches(context) == true ? default : ServerBaggageContext.Enter();
+
+    private readonly struct BaggageHandoff : IDisposable
+    {
+        private readonly object? callerHolder;
+
+        public BaggageHandoff()
         {
-            rpcScope.CompleteWithException(e);
-            throw;
+            ServerBaggageContext.SynchronizeCurrent();
+            _ = Baggage.Current; // Ensure the SDK has registered the baggage slot.
+            this.callerHolder = RuntimeContext.GetValue(ServerBaggageContext.SlotName);
+        }
+
+        public void Dispose()
+        {
+            // The async handler restores flowing slots on return. Restore a thread-local slot
+            // on the initiating thread before the caller can continue or another RPC runs there.
+            if (!ReferenceEquals(this.callerHolder, RuntimeContext.GetValue(ServerBaggageContext.SlotName)))
+            {
+                RuntimeContext.SetValue(ServerBaggageContext.SlotName, this.callerHolder);
+            }
         }
     }
 
@@ -155,26 +209,10 @@ public class ServerTracingInterceptor : Interceptor
         where TResponse : class
     {
         /// <summary>
-        /// The name of the runtime context slot in which the baggage holder is kept.
+        /// Gets the text values for a propagation key in their original order.
         /// </summary>
-        private const string BaggageSlotName = "otel.baggage";
-
-        /// <summary>
-        /// The metadata setter action.
-        /// </summary>
-        private static readonly Func<Metadata, string, IEnumerable<string>> MetadataGetter = (metadata, key) =>
-        {
-            for (var i = 0; i < metadata.Count; i++)
-            {
-                var entry = metadata[i];
-                if (string.Equals(entry.Key, key, StringComparison.OrdinalIgnoreCase))
-                {
-                    return [entry.Value];
-                }
-            }
-
-            return [];
-        };
+        private static readonly Func<Metadata, string, IEnumerable<string>> MetadataGetter = static (metadata, key) =>
+            metadata.GetAll(key).Where(static entry => !entry.IsBinary).Select(static entry => entry.Value);
 
         /// <summary>
         /// Initializes a new instance of the <see cref="ServerRpcScope{TRequest, TResponse}"/> class.
@@ -184,42 +222,108 @@ public class ServerTracingInterceptor : Interceptor
         public ServerRpcScope(ServerCallContext context, ServerTracingInterceptorOptions options)
             : base(context.Host, context.Method, options.RecordMessageEvents, options.RecordException)
         {
-            if (!GrpcCoreInstrumentation.ActivitySource.HasListeners())
-            {
-                return;
-            }
+            var hasListeners = GrpcCoreInstrumentation.ActivitySource.HasListeners();
+            var activeCall = CurrentServerCall.Value;
+            var nested = activeCall?.Matches(context) == true;
+            var ambient = Activity.Current;
+            var parentContext = ambient?.Context ?? default;
 
-            var currentContext = Activity.Current?.Context;
-
-            // Extract the SpanContext, if any from the headers
-            var metadata = context.RequestHeaders;
-            if (metadata != null)
+            if (!nested)
             {
-                var propagationContext = options.Propagator.Extract(new PropagationContext(currentContext ?? default, Baggage.Current), metadata, MetadataGetter);
-                if (propagationContext.ActivityContext.IsValid())
+                // Install an empty request holder before Activity.CurrentChanged can run
+                // application code. A new RPC must not propagate the worker's baggage.
+                RuntimeContext.SetValue(ServerBaggageContext.SlotName, null);
+                Baggage.Current = default;
+
+                // Native gRPC can dispatch under the execution context that initialized its
+                // completion threads. Only an incoming header can provide a parent for a new RPC.
+                if (ambient is not null)
                 {
-                    currentContext = propagationContext.ActivityContext;
+                    Activity.Current = null;
                 }
 
-                if (propagationContext.Baggage != default)
+                parentContext = default;
+
+                if (context.RequestHeaders is { } metadata)
                 {
-                    // Setting Baggage.Current updates the baggage holder of the current execution
-                    // context in place. Every RPC starts in the execution context the gRPC environment
-                    // was created in, so a holder that already exists there is shared by all RPCs.
-                    // Remove it so that the assignment creates a holder for this RPC only. The slot is
-                    // registered by now because Baggage.Current was read above.
-                    RuntimeContext.SetValue(BaggageSlotName, null);
-                    Baggage.Current = propagationContext.Baggage;
+                    // Start extraction with an empty context so ambient values do not hide the headers.
+                    var propagationContext = options.Propagator.Extract(default, metadata, MetadataGetter);
+                    if (propagationContext.ActivityContext.IsValid())
+                    {
+                        parentContext = propagationContext.ActivityContext;
+                    }
+
+                    if (propagationContext.Baggage != default)
+                    {
+                        Baggage.Current = propagationContext.Baggage;
+                    }
                 }
+
+                // Flowed work can enter the request context before this handler yields.
+                ServerBaggageContext.Publish();
+            }
+            else if (activeCall!.TryGetParentWithoutActivity(ambient, out var savedParent))
+            {
+                parentContext = savedParent;
             }
 
-            var activity = GrpcCoreInstrumentation.ActivitySource.StartActivity(
-                GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
-                ActivityKind.Server,
-                currentContext ?? default,
-                tags: this.CreateActivityTags(options.AdditionalTags));
+            Activity? activity = null;
+            if (hasListeners)
+            {
+                activity = GrpcCoreInstrumentation.ActivitySource.CreateActivity(
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcSystemGrpc,
+                    ActivityKind.Server,
+                    parentContext,
+                    tags: this.CreateActivityTags(options.AdditionalTags));
+            }
+            else if (!nested && parentContext.IsValid())
+            {
+                activity = ServerPropagationActivity.Create(parentContext);
+            }
 
             this.SetActivity(activity);
+
+            if (!nested)
+            {
+                CurrentServerCall.Value = new ServerCall(
+                    context,
+                    Activity.Current,
+                    hasListeners && activity is null ? parentContext : default);
+            }
+
+            try
+            {
+                activity?.Start();
+            }
+            catch (Exception e)
+            {
+                this.CompleteWithException(e);
+                throw;
+            }
+        }
+    }
+
+    // Track same-call nesting in the async flow without retaining the request context or previous activity.
+    private sealed class ServerCall(
+        ServerCallContext context,
+        Activity? ambient,
+        ActivityContext parentWithoutActivity)
+    {
+        private readonly WeakReference<ServerCallContext> context = new(context);
+        private readonly WeakReference<Activity>? originalActivity =
+            parentWithoutActivity.IsValid() && ambient != null ? new(ambient) : null;
+
+        public bool Matches(ServerCallContext other)
+            => this.context.TryGetTarget(out var active) && ReferenceEquals(active, other);
+
+        public bool TryGetParentWithoutActivity(Activity? current, out ActivityContext parent)
+        {
+            parent = parentWithoutActivity;
+
+            // Prefer a local span that started after the outer scope declined to create one.
+            return parent.IsValid() && (this.originalActivity is null
+                ? current is null
+                : this.originalActivity.TryGetTarget(out var original) && ReferenceEquals(current, original));
         }
     }
 }

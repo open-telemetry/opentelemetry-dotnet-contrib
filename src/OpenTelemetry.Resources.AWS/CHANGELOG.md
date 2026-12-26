@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Raised the minimum `System.Text.Json` version to `10.0.16` to address
   [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
   ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
