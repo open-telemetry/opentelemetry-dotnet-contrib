@@ -28,14 +28,14 @@ public sealed class AWSPropagatorPipelineHandlerTests : IDisposable
     private const string PlatformHeader = "Root=1-11111111-111111111111111111111111;Parent=2222222222222222;Sampled=0";
     private const string Lineage = "Lineage=2:a87bd80c:1";
 
-    private readonly string? originalFunctionName = Environment.GetEnvironmentVariable(FunctionNameEnvVar);
-    private readonly string? originalTraceId = Environment.GetEnvironmentVariable(TraceIdEnvVar);
+    private readonly IDisposable environmentScope;
     private readonly Activity activity;
 
     public AWSPropagatorPipelineHandlerTests()
     {
-        Environment.SetEnvironmentVariable(FunctionNameEnvVar, null);
-        Environment.SetEnvironmentVariable(TraceIdEnvVar, null);
+        this.environmentScope = EnvironmentVariableScope.Create(
+            (FunctionNameEnvVar, null),
+            (TraceIdEnvVar, null));
 
         this.activity = new Activity("aws-sdk-call")
         {
@@ -48,8 +48,7 @@ public sealed class AWSPropagatorPipelineHandlerTests : IDisposable
     public void Dispose()
     {
         this.activity.Stop();
-        Environment.SetEnvironmentVariable(FunctionNameEnvVar, this.originalFunctionName);
-        Environment.SetEnvironmentVariable(TraceIdEnvVar, this.originalTraceId);
+        this.environmentScope.Dispose();
 #if !NETFRAMEWORK
         RuntimePipelineCustomizerRegistry.Instance.Deregister(AWSTracingPipelineCustomizer.UniqueName);
 #endif
@@ -123,8 +122,9 @@ public sealed class AWSPropagatorPipelineHandlerTests : IDisposable
     [Fact]
     public void InjectTraceHeader_InLambdaWithoutHeader_UsesTraceIdEnvironmentVariable()
     {
-        Environment.SetEnvironmentVariable(FunctionNameEnvVar, "test-function");
-        Environment.SetEnvironmentVariable(TraceIdEnvVar, $"{PlatformHeader};{Lineage}");
+        using var lambdaScope = EnvironmentVariableScope.Create(
+            (FunctionNameEnvVar, "test-function"),
+            (TraceIdEnvVar, $"{PlatformHeader};{Lineage}"));
         var headers = CreateHeaders(null);
 
         this.Inject(headers);
@@ -135,7 +135,7 @@ public sealed class AWSPropagatorPipelineHandlerTests : IDisposable
     [Fact]
     public void InjectTraceHeader_OutsideLambda_IgnoresTraceIdEnvironmentVariable()
     {
-        Environment.SetEnvironmentVariable(TraceIdEnvVar, $"{PlatformHeader};{Lineage}");
+        using var traceIdScope = EnvironmentVariableScope.Create(TraceIdEnvVar, $"{PlatformHeader};{Lineage}");
         var headers = CreateHeaders(null);
 
         this.Inject(headers);
@@ -173,8 +173,9 @@ public sealed class AWSPropagatorPipelineHandlerTests : IDisposable
     public async Task AWSClient_InLambda_SendsLineageFromInvocationTraceHeader()
     {
         this.activity.Stop();
-        Environment.SetEnvironmentVariable(FunctionNameEnvVar, "test-function");
-        Environment.SetEnvironmentVariable(TraceIdEnvVar, $"{PlatformHeader};{Lineage}");
+        using var lambdaScope = EnvironmentVariableScope.Create(
+            (FunctionNameEnvVar, "test-function"),
+            (TraceIdEnvVar, $"{PlatformHeader};{Lineage}"));
 
         var exportedItems = new List<Activity>();
         IDictionary<string, string>? sentHeaders = null;

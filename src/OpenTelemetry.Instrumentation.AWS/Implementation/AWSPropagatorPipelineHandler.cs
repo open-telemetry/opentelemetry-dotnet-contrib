@@ -34,9 +34,22 @@ internal sealed class AWSPropagatorPipelineHandler : PipelineHandler
 
     private static readonly AWSXRayPropagator AwsPropagator = new();
 
-    private static readonly Action<IDictionary<string, string>, string, string> Setter = static (carrier, name, value) =>
+    private static readonly Action<IDictionary<string, string>, string, string> Setter = static (headers, name, value) =>
     {
-        carrier[name] = value;
+        if (!string.Equals(name, TraceHeaderName, StringComparison.OrdinalIgnoreCase))
+        {
+            headers[name] = value;
+            return;
+        }
+
+        var headerKey = FindTraceHeaderKey(headers) ?? TraceHeaderName;
+        headers.TryGetValue(headerKey, out var existing);
+        if (string.IsNullOrEmpty(existing))
+        {
+            existing = GetLambdaTraceHeader();
+        }
+
+        headers[headerKey] = MergeTraceHeader(value, existing);
     };
 
     // Amazon.Lambda.Core is not a dependency of this package. When the function references a version
@@ -73,27 +86,7 @@ internal sealed class AWSPropagatorPipelineHandler : PipelineHandler
             return;
         }
 
-        var carrier = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        AwsPropagator.Inject(new PropagationContext(activity.Context, baggage), carrier, Setter);
-
-        foreach (var entry in carrier)
-        {
-            if (string.Equals(entry.Key, TraceHeaderName, StringComparison.OrdinalIgnoreCase))
-            {
-                var headerKey = FindTraceHeaderKey(headers) ?? TraceHeaderName;
-                headers.TryGetValue(headerKey, out var existing);
-                if (string.IsNullOrEmpty(existing))
-                {
-                    existing = GetLambdaTraceHeader();
-                }
-
-                headers[headerKey] = MergeTraceHeader(entry.Value, existing);
-            }
-            else
-            {
-                headers[entry.Key] = entry.Value;
-            }
-        }
+        AwsPropagator.Inject(new PropagationContext(activity.Context, baggage), headers, Setter);
     }
 
     /// <summary>
