@@ -11,12 +11,41 @@ internal sealed class RequestTelemetryState
     private const int SendCompleted = 1;
     private const int ChannelClosedDuringSend = 2;
 
+    // Flow only an identity so a copied execution context cannot retain the request state or channel.
+    private static readonly AsyncLocal<object?> CurrentRequest = new();
+
     private int completed;
     private int sendState;
+    private object? requestToken;
+    private object? previousRequestToken;
 
-    public IDisposable? SuppressionScope { get; set; }
+    public RequestTelemetryState(bool suppressDownstreamInstrumentation = false)
+    {
+        this.SuppressDownstreamInstrumentation = suppressDownstreamInstrumentation;
+    }
+
+    public bool CanCompleteInCurrentContext => this.Activity is { } activity
+        ? ReferenceEquals(Activity.Current, activity)
+            || (this.HasCurrentRequestToken
+                && activity.IsStopped
+                && Activity.Current is { IsStopped: true } parent
+                && ReferenceEquals(parent, activity.Parent))
+        : this.HasCurrentRequestToken;
+
+    public bool IsCurrentRequestContext => this.HasCurrentRequestToken
+        || (this.Activity is { } activity && ReferenceEquals(Activity.Current, activity));
+
+    public bool IsCompleted => Volatile.Read(ref this.completed) != 0;
+
+    public object? RequestToken => this.requestToken;
+
+    public bool SuppressDownstreamInstrumentation { get; }
+
+    public bool WasSuppressedAtStart { get; set; }
 
     public Activity? Activity { get; set; }
+
+    public Baggage RequestBaggage { get; set; }
 
     public bool IsOneWay { get; set; }
 
@@ -26,6 +55,59 @@ internal sealed class RequestTelemetryState
     /// Gets or sets the object (the channel) that sent the request, used to release its outstanding requests when it closes.
     /// </summary>
     public object? Owner { get; set; }
+
+    public object? ReplyCorrelationScope { get; set; }
+
+    private bool HasCurrentRequestToken => this.requestToken != null && ReferenceEquals(CurrentRequest.Value, this.requestToken);
+
+    public IDisposable? BeginDownstreamSuppression()
+        => this.SuppressDownstreamInstrumentation && !Sdk.SuppressInstrumentation
+            ? SuppressInstrumentationScope.Begin()
+            : null;
+
+    public void EnterContext()
+    {
+        this.previousRequestToken = CurrentRequest.Value;
+        CurrentRequest.Value = this.requestToken ??= new();
+    }
+
+    public void LeaveContext()
+    {
+        if (this.HasCurrentRequestToken)
+        {
+            CurrentRequest.Value = this.previousRequestToken;
+        }
+    }
+
+    public void RestoreOwningContextIfCompleted()
+    {
+        if (!this.IsCompleted)
+        {
+            return;
+        }
+
+        var ownsRequestContext = this.HasCurrentRequestToken;
+        this.LeaveContext();
+        this.RestoreActivityAfterCompletion(restoreStoppedParent: ownsRequestContext);
+    }
+
+    public void RestoreActivityAfterCompletion(bool restoreStoppedParent)
+    {
+        if (this.Activity is not { } activity)
+        {
+            return;
+        }
+
+        var current = Activity.Current;
+        var parent = activity.Parent;
+
+        // Stop can restore a parent that already stopped in another context.
+        if (ReferenceEquals(current, activity)
+            || (restoreStoppedParent && current is { IsStopped: true } && ReferenceEquals(current, parent)))
+        {
+            ClientChannelExecutionContext.RestoreActivity(parent);
+        }
+    }
 
     /// <summary>
     /// Called when the channel that sent the request has closed or faulted. If the send has not finished yet,

@@ -33,7 +33,8 @@ public class AWSLambdaWrapperTests : IDisposable
             ("AWS_LAMBDA_FUNCTION_NAME", "testfunction"),
             ("AWS_LAMBDA_FUNCTION_VERSION", "latest"),
             ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "128"),
-            ("AWS_LAMBDA_LOG_STREAM_NAME", "2025/07/21/[$LATEST]7b176c212e954e62adfb9b5451cb5374"));
+            ("AWS_LAMBDA_LOG_STREAM_NAME", "2025/07/21/[$LATEST]7b176c212e954e62adfb9b5451cb5374"),
+            ("AWS_LAMBDA_LOG_GROUP_NAME", "/aws/lambda/testfunction"));
     }
 
     public void Dispose()
@@ -95,6 +96,22 @@ public class AWSLambdaWrapperTests : IDisposable
 
         var unexpectedName = expectedName == "faas.invocation.id" ? "faas.invocation_id" : "faas.invocation.id";
         Assert.Null(activity.GetTagValue(unexpectedName));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void ResourceOmitsLogGroupNamesWhenEnvironmentVariableIsUnsetOrEmpty(string? value)
+    {
+        using var envScope = EnvironmentVariableScope.Create("AWS_LAMBDA_LOG_GROUP_NAME", value);
+
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddAWSLambdaConfigurations()
+            .Build();
+
+        var resource = tracerProvider.GetResource();
+
+        Assert.DoesNotContain(resource.Attributes, x => x.Key == ExpectedSemanticConventions.AttributeLogGroupNames);
     }
 
     [Theory]
@@ -176,9 +193,11 @@ public class AWSLambdaWrapperTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TestLambdaHandlerException(bool setCustomParent)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void TestLambdaHandlerException(bool setCustomParent, bool recordException)
     {
         var exportedItems = new List<Activity>();
 
@@ -186,6 +205,7 @@ public class AWSLambdaWrapperTests : IDisposable
                    .AddAWSLambdaConfigurations(opt =>
                    {
                        opt.SemanticConventionVersion = SemanticConventionVersion.Latest;
+                       opt.RecordException = recordException;
                    })
                    .AddInMemoryExporter(exportedItems)
                    .Build()!)
@@ -205,7 +225,49 @@ public class AWSLambdaWrapperTests : IDisposable
         var activity = Assert.Single(exportedItems);
         this.AssertSpanProperties(activity, setCustomParent ? CustomParentId : XRayParentId);
         this.AssertSpanAttributes(activity);
-        this.AssertSpanException(activity);
+        this.AssertSpanException(activity, recordException);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TestLambdaHandlerAsyncException(bool recordException)
+    {
+        var exportedItems = new List<Activity>();
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations(opt =>
+                   {
+                       opt.SemanticConventionVersion = SemanticConventionVersion.Latest;
+                       opt.RecordException = recordException;
+                   })
+                   .AddInMemoryExporter(exportedItems)
+                   .Build()!)
+        {
+            await Assert.ThrowsAsync<Exception>(() =>
+                AWSLambdaWrapper.TraceAsync(tracerProvider, this.sampleHandlers.SampleHandlerAsyncNoReturnException, "TestException", this.sampleLambdaContext));
+        }
+
+        var activity = Assert.Single(exportedItems);
+        this.AssertSpanException(activity, recordException);
+    }
+
+    [Fact]
+    public void TestLambdaHandlerExceptionIsNotRecordedByDefault()
+    {
+        var exportedItems = new List<Activity>();
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations()
+                   .AddInMemoryExporter(exportedItems)
+                   .Build()!)
+        {
+            Assert.Throws<Exception>(() =>
+                AWSLambdaWrapper.Trace(tracerProvider, this.sampleHandlers.SampleHandlerSyncNoReturnException, "TestException", this.sampleLambdaContext));
+        }
+
+        var activity = Assert.Single(exportedItems);
+        this.AssertSpanException(activity, recordException: false);
     }
 
     [Fact]
@@ -708,6 +770,29 @@ public class AWSLambdaWrapperTests : IDisposable
     }
 
     [Fact]
+    public void TraceSyncSqsEventDoesNotApplyBaggageNotCarriedByAllMessages()
+    {
+        var sqsEvent = new SQSEvent
+        {
+            Records = [CreateSqsMessageWithBaggage("key1=value1"), CreateSqsMessageWithBaggage("key1=value2")],
+        };
+        var baggageCount = -1;
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations(opt => opt.SetParentFromBatch = true)
+                   .Build()!)
+        {
+            AWSLambdaWrapper.Trace(
+                tracerProvider,
+                (_, _) => baggageCount = Baggage.Current.Count,
+                sqsEvent,
+                this.sampleLambdaContext);
+        }
+
+        Assert.Equal(0, baggageCount);
+    }
+
+    [Fact]
     public void TraceSyncApiGatewayRequestAppliesBaggageToCurrentContext()
     {
         var request = new APIGatewayProxyRequest
@@ -805,24 +890,166 @@ public class AWSLambdaWrapperTests : IDisposable
         Assert.Null(Baggage.GetBaggage("key1"));
     }
 
-    [Fact]
-    public void TraceSyncRestoresBaggageWhenActivityStopThrows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TraceRestoresBaggageWhenActivityStopThrows(bool asyncHandler)
     {
         var message = CreateSqsMessageWithBaggage("key1=value1");
+        var previousBaggage = Baggage.Current;
+        var ambientBaggage = previousBaggage.SetBaggage("ambient", "value");
+        Baggage.Current = ambientBaggage;
 
-        using var listener = new ActivityListener
+        try
         {
-            ShouldListenTo = source => source.Name == "OpenTelemetry.Instrumentation.AWSLambda",
-            Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
-            ActivityStopped = _ => throw new InvalidOperationException(),
-        };
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = source => source.Name == AWSLambdaWrapper.ActivitySourceName,
+                Sample = (ref _) => ActivitySamplingResult.AllDataAndRecorded,
+                ActivityStopped = _ =>
+                {
+                    Baggage.SetBaggage("stop", "value");
+                    throw new InvalidOperationException();
+                },
+            };
 
-        ActivitySource.AddActivityListener(listener);
+            ActivitySource.AddActivityListener(listener);
 
-        Assert.Throws<InvalidOperationException>(
-            () => AWSLambdaWrapper.Trace(null, this.sampleHandlers.SampleHandlerSyncSqsMessage, message, this.sampleLambdaContext));
+            if (asyncHandler)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => AWSLambdaWrapper.TraceAsync(
+                    null,
+                    async (_, _) => await Task.Yield(),
+                    message,
+                    this.sampleLambdaContext));
+            }
+            else
+            {
+                Assert.Throws<InvalidOperationException>(() => AWSLambdaWrapper.Trace(
+                    null,
+                    this.sampleHandlers.SampleHandlerSyncSqsMessage,
+                    message,
+                    this.sampleLambdaContext));
+            }
 
-        Assert.Null(Baggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public async Task TraceAsyncIsolatesBaggageBetweenConcurrentInvocations()
+    {
+        var ambientBaggage = Baggage.Create(new Dictionary<string, string> { ["ambient"] = "value" });
+        Baggage.Current = ambientBaggage;
+
+        try
+        {
+            using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                .AddAWSLambdaConfigurations()
+                .Build()!;
+
+            var secondStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishSecond = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Baggage firstBaggage = default;
+            Baggage secondBaggage = default;
+            Baggage secondBaggageAfterFirstEnded = default;
+
+            // Both invocations start from the execution context of the test, as concurrent invocations
+            // start from the one of the Lambda runtime. The first carries baggage. The second has none,
+            // starts while the first is running and ends after it.
+#pragma warning disable CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
+            var first = AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                async (_, _) =>
+                {
+                    await secondStarted.Task;
+                    firstBaggage = Baggage.Current;
+                    await finishFirst.Task;
+                },
+                CreateSqsMessageWithBaggage("key1=value1"),
+                this.sampleLambdaContext);
+
+            var second = AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                async (_, _) =>
+                {
+                    secondBaggage = Baggage.Current;
+                    secondStarted.SetResult(true);
+                    await finishSecond.Task;
+                    secondBaggageAfterFirstEnded = Baggage.Current;
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+#pragma warning restore CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
+
+            finishFirst.SetResult(true);
+            await first;
+            finishSecond.SetResult(true);
+            await second;
+
+            Assert.Equal("value1", firstBaggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, secondBaggage);
+            Assert.Equal(ambientBaggage, secondBaggageAfterFirstEnded);
+            Assert.Equal(ambientBaggage, Baggage.Current);
+
+            // An invocation that starts after both ended.
+            Baggage laterBaggage = default;
+            await AWSLambdaWrapper.TraceAsync(
+                tracerProvider,
+                (_, _) =>
+                {
+                    laterBaggage = Baggage.Current;
+                    return Task.CompletedTask;
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+
+            Assert.Equal(ambientBaggage, laterBaggage);
+        }
+        finally
+        {
+            Baggage.Current = default;
+        }
+    }
+
+    [Fact]
+    public void TraceSyncIsolatesBaggageSetByHandler()
+    {
+        var ambientBaggage = Baggage.Create(new Dictionary<string, string> { ["ambient"] = "value" });
+        Baggage.Current = ambientBaggage;
+
+        try
+        {
+            // What another invocation that starts from the same execution context sees.
+            var ambientContext = ExecutionContext.Capture()!;
+            Baggage handlerBaggage = default;
+            Baggage ambientBaggageDuringInvocation = default;
+
+            AWSLambdaWrapper.Trace(
+                null,
+                (_, _) =>
+                {
+                    Baggage.SetBaggage("key1", "value1");
+                    handlerBaggage = Baggage.Current;
+                    ExecutionContext.Run(ambientContext, _ => ambientBaggageDuringInvocation = Baggage.Current, null);
+                },
+                "TestStream",
+                this.sampleLambdaContext);
+
+            Assert.Equal("value", handlerBaggage.GetBaggage("ambient"));
+            Assert.Equal("value1", handlerBaggage.GetBaggage("key1"));
+            Assert.Equal(ambientBaggage, ambientBaggageDuringInvocation);
+            Assert.Equal(ambientBaggage, Baggage.Current);
+        }
+        finally
+        {
+            Baggage.Current = default;
+        }
     }
 
     private static SQSEvent.SQSMessage CreateSqsMessageWithBaggage(string baggage)
@@ -875,6 +1102,9 @@ public class AWSLambdaWrapperTests : IDisposable
         Assert.Equal("latest", resourceAttributes[ExpectedSemanticConventions.AttributeFaasVersion]);
         Assert.Equal("2025/07/21/[$LATEST]7b176c212e954e62adfb9b5451cb5374", resourceAttributes[ExpectedSemanticConventions.AttributeFaasInstance]);
         Assert.Equal(134217728L, resourceAttributes[ExpectedSemanticConventions.AttributeFaasMaxMemory]);
+        Assert.Equal(
+            ["/aws/lambda/testfunction"],
+            Assert.IsType<string[]>(resourceAttributes[ExpectedSemanticConventions.AttributeLogGroupNames]));
     }
 
     private void AssertSpanAttributes(Activity activity)
@@ -888,13 +1118,22 @@ public class AWSLambdaWrapperTests : IDisposable
         Assert.Equal(this.sampleLambdaContext.MemoryLimitInMB * 1024L * 1024L, activity.GetTagValue(ExpectedSemanticConventions.AttributeFaasMaxMemory));
     }
 
-    private void AssertSpanException(Activity activity)
+    private void AssertSpanException(Activity activity, bool recordException)
     {
         Assert.Equal(ActivityStatusCode.Error, activity.Status);
-        Assert.Equal("TestException", activity.StatusDescription);
-        var exception = Assert.Single(activity.Events);
-        Assert.Equal("exception", exception.Name);
-        Assert.Equal("TestException", exception.Tags.SingleOrDefault(t => t.Key.Equals("exception.message")).Value);
+        Assert.Null(activity.StatusDescription);
+        Assert.Equal(typeof(Exception).FullName, activity.GetTagValue("error.type"));
+
+        if (recordException)
+        {
+            var exception = Assert.Single(activity.Events);
+            Assert.Equal("exception", exception.Name);
+            Assert.Equal("TestException", exception.Tags.SingleOrDefault(t => t.Key.Equals("exception.message")).Value);
+        }
+        else
+        {
+            Assert.Empty(activity.Events);
+        }
     }
 
     private static class ExpectedSemanticConventions
@@ -910,5 +1149,6 @@ public class AWSLambdaWrapperTests : IDisposable
         public const string AttributeFaasVersion = "faas.version";
         public const string AttributeFaasInstance = "faas.instance";
         public const string AttributeFaasMaxMemory = "faas.max_memory";
+        public const string AttributeLogGroupNames = "aws.log.group.names";
     }
 }

@@ -37,7 +37,7 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
     public void Dispose() => this.connection.Dispose();
 
     [Fact]
-    public void ApostropheInMappedColumnName_InlinedConstantIsRedactedFromExportedQueryText()
+    public void ApostropheInMappedColumnName_DoesNotDisruptConservativeQueryTextRedaction()
     {
         var exported = new List<Activity>();
 
@@ -58,16 +58,15 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         var queryText = this.GetQueryText(exported[0]);
         var control = this.GetQueryText(exported[1]);
 
-        // The query executed against SQLite contains the column "Nom de l'enterprise"...
-        Assert.Contains("\"a\".\"Nom de l'enterprise\"", queryText, StringComparison.Ordinal);
-
-        // ...and the API key literal is replaced by the placeholder.
+        // SQLite can interpret a double-quoted token as a literal. The mapped column with an
+        // apostrophe must not change parsing of the later API key literal.
+        Assert.DoesNotContain("Nom de l'enterprise", queryText, StringComparison.Ordinal);
         Assert.DoesNotContain(ApiKey, queryText, StringComparison.Ordinal);
-        Assert.Contains("\"a\".\"ApiKey\" = ?", queryText, StringComparison.Ordinal);
+        Assert.Contains("WHERE ?.? = ?", queryText, StringComparison.Ordinal);
 
-        // Control: the same query shape without the apostrophe.
+        // Control: the same query shape without the apostrophe is sanitized identically.
         Assert.DoesNotContain(ApiKey, control, StringComparison.Ordinal);
-        Assert.Contains("\"p\".\"ApiKey\" = ?", control, StringComparison.Ordinal);
+        Assert.Equal(control, queryText);
     }
 
     [Theory]
@@ -116,6 +115,24 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         Assert.DoesNotContain("@example.com", exported[1].DisplayName, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void PostgresProvider_UnprefixedArrayRows_RedactAllLiterals()
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = new AccountsContext(OfflineOptions(b => b.UseNpgsql("Host=pg.internal;Database=crm")));
+            context.Database.ExecuteSqlRaw("SELECT * FROM unnest(ARRAY[['a','1'],['b','opaquevalue'],['c','3']])");
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.DoesNotContain("opaquevalue", this.GetQueryText(activity), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("ALTER USER app_reader IDENTIFIED BY Tr0ub4dor3xQ9", "ALTER USER ? IDENTIFIED BY ?")]
     [InlineData("CREATE USER app_writer IDENTIFIED BY \"P@ss#w0rd!Zk7\" DEFAULT TABLESPACE users", "CREATE USER ? IDENTIFIED BY \"?\" DEFAULT TABLESPACE users")]
@@ -148,6 +165,161 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
 
         Assert.Equal("oracle", activity.GetTagValue(SemanticConventions.AttributeDbSystem));
         Assert.Equal(expected, queryText);
+    }
+
+    [Theory]
+    [InlineData("\uFEFF")]
+    [InlineData("EXPLAIN PLAN FOR ")]
+    public void OracleProvider_FailedKeyManagementCommand_RedactsSecretFromBothQueryTextAttributes(string prefix)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            // Use an invalid SQLite command with the Oracle provider name to exercise CommandError.
+            RenamedSqliteDatabaseProvider.NameOverride = "Oracle.EntityFrameworkCore";
+            using var context = CreateSqliteContext(this.connection, renameProvider: true);
+
+            var commandText = prefix + "ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first";
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        var expected = prefix + "ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?";
+
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal("oracle", activity.GetTagValue(SemanticConventions.AttributeDbSystem));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
+    [InlineData("PRAGMA key \"opaquevalue\"", "PRAGMA key ?")]
+    [InlineData("PRAGMA key opaquevalue", "PRAGMA key ?")]
+    [InlineData("PRAGMA key = -opaquevalue", null)]
+    [InlineData("PRAGMA key = -1opaquevalue", null)]
+    [InlineData("PRAGMA key -opaquevalue", null)]
+    [InlineData("PRAGMA main.key.opaquevalue", null)]
+    [InlineData("PRAGMA key..opaquevalue", null)]
+    [InlineData("PRAGMA key.0opaquevalue", null)]
+    [InlineData("PRAGMA [main].[key] .opaquevalue", null)]
+    [InlineData("PRAGMA key = 123-opaquevalue", null)]
+    [InlineData("PRAGMA key = -1)opaquevalue", null)]
+    [InlineData("PRAGMA key = 'sample' -opaquevalue", null)]
+    [InlineData("PRAGMA key = [sample] -opaquevalue", null)]
+    [InlineData("PRAGMA key = opaquevalue'part'", null)]
+    [InlineData("PRAGMA key = *opaquevalue", null)]
+    [InlineData("PRAGMA [main].rekey(/* note */ + opaquevalue)", null)]
+    public void SqliteProvider_FailedKeyPragma_DoesNotExposeValueInQueryText(string commandText, string? expected)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
+    [InlineData(
+        "EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
+        "EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "EXPLAIN ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]",
+        "EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT q'[x' FROM (SELECT 'x' AS q); EXPLAIN ATTACH/* ]' */ DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]",
+        "SELECT q? FROM (SELECT ? AS q); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT q'[x' FROM (SELECT 'x' AS q); EXPLAIN ATTACH/* ]' */ DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS [reports]",
+        "SELECT q? FROM (SELECT ? AS q); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "SELECT e'path\\' FROM (SELECT 1 AS e); EXPLAIN ATTACH DATABASE [file:report?mode=memory&key=x'opaquevalue] AS [reports]",
+        "SELECT e? FROM (SELECT ? AS e); EXPLAIN ATTACH DATABASE ? AS [reports]")]
+    public void SqliteProvider_AttachDelimitedFilename_RedactsFilenameFromQueryText(string commandText, string expectedQueryText)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            context.Database.ExecuteSqlRaw(commandText);
+        }
+
+        Assert.Equal(expectedQueryText, this.GetQueryText(Assert.Single(exported)));
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE private_filename", "ATTACH DATABASE ?")]
+    [InlineData(
+        "ATTACH DATABASE (private_filename)/* no alias */; SELECT 42",
+        "ATTACH DATABASE (?); SELECT ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY -opaquevalue", null)]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY (1 - opaquevalue)", null)]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY 'sample' || opaquevalue", null)]
+    [InlineData("ATTACH DATABASE private_filename COLLATE NOCASE AS reports", null)]
+    [InlineData("ATTACH DATABASE (private_filename) COLLATE NOCASE AS reports", null)]
+    [InlineData("ATTACH DATABASE private_filename || '.db' AS reports", null)]
+    [InlineData("ATTACH DATABASE (private_filename)(1) AS reports", null)]
+    [InlineData("ATTACH DATABASE /var/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE ./private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE \\private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 123\\private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE ~/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025 / private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE (2025 / (12)) /* path */ / private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/.private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/123private_filename.db AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/(12/private_filename.db) AS reports", null)]
+    [InlineData("ATTACH DATABASE 2025/12/NULL.db AS reports", null)]
+    [InlineData("ATTACH DATABASE - 2025 // private_filename.db AS reports", null)]
+    public void SqliteProvider_FailedAttach_ProtectsBothQueryTextAttributes(string commandText, string? expected)
+    {
+        var exported = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation(options =>
+                   {
+                       options.EmitOldAttributes = true;
+                       options.EmitNewAttributes = true;
+                   })
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            Assert.Throws<SqliteException>(() => context.Database.ExecuteSqlRaw(commandText));
+        }
+
+        var activity = Assert.Single(exported);
+        Assert.Equal(ActivityStatusCode.Error, activity.Status);
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
     }
 
     [Theory]
@@ -325,6 +497,26 @@ public sealed class EntityFrameworkQuerySanitizationTests : IDisposable
         Assert.Equal(expected, this.GetQueryText(activity));
         Assert.DoesNotContain("secret-name", activity.DisplayName, StringComparison.Ordinal);
         Assert.DoesNotContain("secret-name", activity.GetTagValue(SemanticConventions.AttributeDbQuerySummary)?.ToString() ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SqliteProvider_UnquotedFunctionWithSymbolAndBom_RedactsArgument()
+    {
+        const string Function = "\U0001F4BF\uFEFF$p";
+        const string CommandText = "SELECT " + Function + "('a)opaquevalue')";
+        var exported = new List<Activity>();
+        this.connection.CreateFunction<string, string>(Function, static argument => argument);
+
+        using (Sdk.CreateTracerProviderBuilder()
+                   .AddInMemoryExporter(exported)
+                   .AddEntityFrameworkCoreInstrumentation()
+                   .Build())
+        {
+            using var context = CreateSqliteContext(this.connection);
+            context.Database.ExecuteSqlRaw(CommandText);
+        }
+
+        Assert.Equal($"SELECT {Function}(?)", this.GetQueryText(Assert.Single(exported)));
     }
 
     private static AccountsContext CreateSqliteContext(SqliteConnection connection, bool renameProvider = false)

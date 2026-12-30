@@ -36,6 +36,7 @@ AWS lambda instrumentation:
 * [`DisableAwsXRayContextExtraction`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 * [`SetParentFromBatch`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 * [`EnrichWithInput`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
+* [`RecordException`](/src/OpenTelemetry.Instrumentation.AWSLambda/AWSLambdaInstrumentationOptions.cs)
 
 ### Enriching the invocation span
 
@@ -77,6 +78,22 @@ TracerProvider tracerProvider = Sdk.CreateTracerProviderBuilder()
 > The action runs after the activity is created, so attributes it sets are not
 > visible to samplers.
 
+### RecordException
+
+The instrumentation sets the span status to `Error` and the `error.type`
+attribute to the exception type if the handler throws an exception. The
+exception message is never recorded in the status description.
+Additionally, the `RecordException` option may be turned on to record the
+exception as an `exception` event on the span. Exception messages and stack
+traces may contain data from the function input, such as values the
+instrumentation otherwise redacts, so this option is off by default.
+
+```csharp
+using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+    .AddAWSLambdaConfigurations(options => options.RecordException = true)
+    .Build();
+```
+
 ### Query string redaction
 
 For HTTP triggered functions the request query string is supplied by the caller
@@ -111,8 +128,12 @@ The parent extraction is supported for the input types listed in the table below
 | Type | Parent extraction source |
 | ---- | ------------------------ |
 | `APIGatewayProxyRequest, APIGatewayHttpApiV2ProxyRequest`, `ApplicationLoadBalancerRequest` | HTTP headers of the request |
-| `SQSEvent` | Attributes of the last `SQSMessage` (if `SetParentFromMessageBatch` is `true`) |
+| `SQSEvent` | Attributes of the last `SQSMessage` (if `SetParentFromBatch` is `true`) |
 | `SNSEvent` | Attributes of the last `SNSRecord` |
+
+For `SQSEvent`, the wrapper applies baggage only when `SetParentFromBatch` is
+`true` and all messages in the batch carry the same baggage. For `SNSEvent`,
+the wrapper applies baggage only when the event holds a single record.
 
 ### Lambda Function
 

@@ -130,6 +130,8 @@ Environment.SetEnvironmentVariable("KUSTO_DATA_TRACE_REQUEST_BODY", "1");
 This option can be set to instruct the instrumentation to record the sanitized
 query text as an attribute on the activity. Query text is
 sanitized to remove literal values and replace them with a placeholder character.
+The query text is not recorded for a query that has syntax errors, because its
+literal values cannot be reliably told apart from the rest of the query.
 
 The default value is `false` and can be changed by the code like below.
 

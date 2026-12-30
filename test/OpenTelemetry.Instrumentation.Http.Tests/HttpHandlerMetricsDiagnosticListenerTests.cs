@@ -13,8 +13,11 @@ namespace OpenTelemetry.Instrumentation.Http.Tests;
 
 public class HttpHandlerMetricsDiagnosticListenerTests
 {
-    [Fact]
-    public void OnStopEventWrittenSetsServerPortTagForNonDefaultPort()
+    [Theory]
+    [InlineData("http://example.com:8080/", 8080)]
+    [InlineData("http://example.com/", 80)]
+    [InlineData("https://example.com/", 443)]
+    public void OnStopEventWrittenSetsServerPortTag(string url, int expectedPort)
     {
         var metricItems = new List<Metric>();
 
@@ -23,7 +26,7 @@ public class HttpHandlerMetricsDiagnosticListenerTests
             .AddInMemoryExporter(metricItems)
             .Build();
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri("http://example.com:8080/"));
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(url));
         using var response = new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Version = new Version(1, 1) };
 
         using var activity = new Activity("test").Start();
@@ -49,6 +52,6 @@ public class HttpHandlerMetricsDiagnosticListenerTests
             attributes[tag.Key] = tag.Value;
         }
 
-        Assert.Equal(8080, attributes[SemanticConventions.AttributeServerPort]);
+        Assert.Equal(expectedPort, attributes[SemanticConventions.AttributeServerPort]);
     }
 }

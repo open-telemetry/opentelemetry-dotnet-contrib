@@ -114,8 +114,10 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         using var scope = SemanticConventionScope.Get(emitOldAttributes, emitNewAttributes);
 
         List<Activity> stoppedActivities = [];
+        var sampler = new WcfTestSampler();
 
         var builder = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(sampler)
             .AddInMemoryExporter(stoppedActivities);
 
         if (instrument)
@@ -225,6 +227,21 @@ public class TelemetryBindingElementForHttpTests : IClassFixture<WeaverFixture>,
         else
         {
             Assert.Empty(stoppedActivities);
+        }
+
+        if (instrument && !filter)
+        {
+            var outgoingRequestTags = Assert.IsType<KeyValuePair<string, object?>[]>(sampler.OutgoingRequestTags);
+            WcfSamplerTestHelpers.AssertOutgoingRequestSamplingTags(
+                emitOldAttributes,
+                emitNewAttributes,
+                outgoingRequestTags,
+                this.serviceBaseUri,
+                emptyOrNullAction);
+        }
+        else
+        {
+            Assert.Null(sampler.OutgoingRequestTags);
         }
     }
 

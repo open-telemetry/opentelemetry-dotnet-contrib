@@ -47,6 +47,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     private Activity? activity;
 
+    private object? requestEventGate;
+
     /// <summary>
     /// The complete flag.
     /// </summary>
@@ -86,15 +88,25 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         bool recordException)
     {
         this.host = host;
-        this.FullServiceName = fullServiceName?.Trim('/') ?? "unknownservice/unknownmethod";
+        this.FullServiceName = GrpcTagHelper.RemoveLeadingSlash(fullServiceName ?? string.Empty);
         this.recordMessageEvents = recordMessageEvents;
         this.recordException = recordException;
     }
 
     /// <summary>
-    /// Gets the full name of the service.
+    /// Gets the full name of the service, or an empty string if it is not available.
     /// </summary>
     protected string FullServiceName { get; }
+
+    /// <summary>
+    /// Gets the activity owned by this scope.
+    /// </summary>
+    protected Activity? RpcActivity => this.activity;
+
+    /// <summary>
+    /// Gets a value indicating whether a span still needs its terminal status.
+    /// </summary>
+    protected bool HasOpenActivity => this.activity is not null && Volatile.Read(ref this.complete) == 0;
 
     /// <summary>
     /// Records a request message.
@@ -106,7 +118,8 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
 
         this.requestMessageCounter++;
 
-        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents)
+        if (this.activity == null || !this.activity.IsAllDataRequested || !this.recordMessageEvents
+            || (this.requestEventGate is not null && !this.HasOpenActivity))
         {
             return;
         }
@@ -138,18 +151,46 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
         }
     }
 
-    /// <summary>
-    /// Completes the RPC.
-    /// </summary>
-    public void Complete()
+    // Claim the activity before adding the message so a response that arrives after
+    // disposal's fallback cannot add an event to a span that has already stopped.
+    public void CompleteUnaryResponse(TResponse response)
     {
-        if (this.activity == null)
+        Guard.ThrowIfNull(response);
+        if (this.activity is null || !this.TryMarkAsCompleted())
         {
             return;
         }
 
-        // The overall Span status should remain unset however the grpc status code attribute is required
-        this.StopActivity((int)StatusCode.OK);
+        try
+        {
+            this.RecordResponse(response);
+        }
+        catch (Exception exception)
+        {
+            var statusCode = exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown;
+            this.CompleteWithException(exception, statusCode, markAsCompleted: false);
+            throw;
+        }
+
+        this.StopActivity((int)StatusCode.OK, markAsCompleted: false);
+    }
+
+    /// <summary>
+    /// Completes a successful RPC.
+    /// </summary>
+    public void Complete()
+        => this.Complete(StatusCode.OK);
+
+    /// <summary>
+    /// Completes the RPC with the assigned gRPC status.
+    /// </summary>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    public void Complete(StatusCode statusCode)
+    {
+        if (this.activity != null)
+        {
+            this.StopActivity((int)statusCode);
+        }
     }
 
     /// <summary>
@@ -160,12 +201,7 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     {
         Guard.ThrowIfNull(exception);
 
-        if (this.activity == null)
-        {
-            return;
-        }
-
-        this.StopActivity(exception);
+        this.CompleteWithException(exception, exception is RpcException rpcException ? rpcException.StatusCode : StatusCode.Unknown);
     }
 
     /// <inheritdoc/>
@@ -181,41 +217,201 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     }
 
     /// <summary>
-    /// Sets the activity for this RPC scope. Should only be called once.
+    /// Restores an activity or clears the supplied replacement if restoration is rejected.
     /// </summary>
-    /// <param name="activity">The activity.</param>
-    protected void SetActivity(Activity? activity)
+    /// <param name="activityToRestore">The activity originally current in this execution context.</param>
+    /// <param name="activityToClear">The activity to clear if it remains current after restoration.</param>
+    protected static void RestoreActivity(Activity? activityToRestore, Activity? activityToClear)
     {
-        this.activity = activity;
-
-        if (this.activity == null || !this.activity.IsAllDataRequested)
+        if (Activity.Current == activityToRestore)
         {
             return;
         }
 
-        GrpcTagHelper.SetGrpcSystemName(this.activity);
-        GrpcTagHelper.SetGrpcMethodAndDisplayNameFromActivity(this.activity, this.FullServiceName);
-
-        if (this.host is { Length: > 0 } host)
+        if (activityToRestore is not { IsStopped: true })
         {
-            TrySetServerAttributes(this.activity, host);
+            Activity.Current = activityToRestore;
+        }
+
+        // The setter may reject an activity that stops during restoration.
+        // Leave an activity chosen by a CurrentChanged observer during successful restoration.
+        if (activityToClear is not null &&
+            Activity.Current == activityToClear &&
+            activityToRestore is { IsStopped: true })
+        {
+            Activity.Current = null;
         }
     }
 
-    private static void TrySetServerAttributes(Activity activity, string host)
+    /// <summary>
+    /// Records a failed RPC with a known terminal status.
+    /// </summary>
+    /// <param name="exception">The exception.</param>
+    /// <param name="statusCode">The final gRPC status code.</param>
+    /// <param name="markAsCompleted">Whether to claim completion before recording the exception.</param>
+    protected void CompleteWithException(Exception exception, StatusCode statusCode, bool markAsCompleted = true)
     {
-        // Add a placeholder for the scheme so the parse succeeds. The value is not important.
-        if (!Uri.TryCreate($"http://{host}", UriKind.Absolute, out var uri))
+        if (this.activity is null || (markAsCompleted && !this.TryMarkAsCompleted()))
         {
             return;
         }
 
-        activity.SetTag(SemanticConventions.AttributeServerAddress, uri.Host);
+        try
+        {
+            if (this.activity.IsAllDataRequested && this.recordException)
+            {
+                this.activity.AddException(exception);
+            }
+        }
+        catch (Exception observerError)
+        {
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("exception recording", observerError);
+        }
+        finally
+        {
+            this.StopActivity((int)statusCode, markAsCompleted: false);
+        }
+    }
+
+    /// <summary>
+    /// Creates the tags to start the activity with, so that samplers can use them.
+    /// </summary>
+    /// <param name="additionalTags">The additional tags.</param>
+    /// <param name="channelTarget">The channel target, used when the call has no host.</param>
+    /// <returns>The tags.</returns>
+    protected List<KeyValuePair<string, object?>> CreateActivityTags(
+        IReadOnlyDictionary<string, object?>? additionalTags,
+        string? channelTarget = null)
+    {
+        List<KeyValuePair<string, object?>> tags = [new(SemanticConventions.AttributeRpcSystemName, GrpcTagHelper.RpcSystemGrpc)];
+
+        if (GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
+        {
+            tags.Add(new(SemanticConventions.AttributeRpcMethod, GrpcTagHelper.RpcMethodOther));
+            tags.Add(new(SemanticConventions.AttributeRpcMethodOriginal, this.FullServiceName.Length > 0 ? this.FullServiceName : null));
+        }
+        else
+        {
+            tags.Add(new(SemanticConventions.AttributeRpcMethod, this.FullServiceName));
+        }
+
+        if (this.host is { Length: > 0 } host)
+        {
+            TryAddServerTags(tags, host);
+        }
+        else if (channelTarget is { } target && !string.IsNullOrWhiteSpace(target))
+        {
+            AddServerTagsFromTarget(tags, target);
+        }
+
+        if (additionalTags != null)
+        {
+            tags.AddRange(additionalTags);
+        }
+
+        return tags;
+    }
+
+    /// <summary>
+    /// Sets the activity for this RPC scope. Should only be called once.
+    /// </summary>
+    /// <param name="activity">The activity.</param>
+    /// <param name="synchronizeRequestEvents">Whether request events can race a completion fallback.</param>
+    protected void SetActivity(Activity? activity, bool synchronizeRequestEvents = false)
+    {
+        if (synchronizeRequestEvents && this.recordMessageEvents && activity is not null)
+        {
+            this.requestEventGate = new();
+        }
+
+        this.activity = activity;
+
+        if (activity != null && GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) == null)
+        {
+            activity.DisplayName = GrpcTagHelper.RpcSystemGrpc;
+        }
+    }
+
+    private static bool TryAddServerTags(List<KeyValuePair<string, object?>> tags, string hostAndPort)
+    {
+        // A scheme with no default port keeps an explicit port such as 80.
+        if (!Uri.TryCreate($"grpc://{hostAndPort}", UriKind.Absolute, out var uri) || uri.Host.Length == 0)
+        {
+            return false;
+        }
+
+        var host = uri.Host;
+        if (uri.HostNameType == UriHostNameType.IPv6)
+        {
+            host = host.Substring(1, host.Length - 2);
+        }
+
+        tags.Add(new(SemanticConventions.AttributeServerAddress, host));
 
         if (!uri.IsDefaultPort)
         {
-            activity.SetTag(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(uri.Port, cacheValue: true));
+            tags.Add(new(SemanticConventions.AttributeServerPort, PortTelemetryHelper.GetBoxedPort(uri.Port, cacheValue: true)));
         }
+
+        return true;
+    }
+
+    // See https://github.com/grpc/grpc/blob/v1.76.0/doc/naming.md.
+    private static void AddServerTagsFromTarget(List<KeyValuePair<string, object?>> tags, string target)
+    {
+        var colon = target.AsSpan().IndexOf(':');
+        var scheme = colon > 0 ? target.Substring(0, colon) : null;
+        var rest = target.Substring(colon + 1);
+
+        switch (scheme)
+        {
+            case "dns":
+                if (rest.StartsWith("//", StringComparison.Ordinal))
+                {
+                    // Skip the authority, which names the DNS server.
+                    var slash = rest.IndexOf('/', 2);
+                    rest = slash < 0 ? string.Empty : rest.Substring(slash + 1);
+                }
+
+                if (TryAddServerTags(tags, rest))
+                {
+                    return;
+                }
+
+                break;
+
+            case "unix":
+                tags.Add(new(SemanticConventions.AttributeServerAddress, rest.StartsWith("//", StringComparison.Ordinal) ? rest.Substring(2) : rest));
+                return;
+
+            case "unix-abstract":
+                break;
+
+            case "ipv4":
+            case "ipv6":
+                if (string.Equals(scheme, "ipv6", StringComparison.Ordinal) &&
+                    (rest.Length == 0 || rest[0] != '['))
+                {
+                    rest = $"[{rest}]";
+                }
+
+                if (rest.AsSpan().IndexOf(',') < 0 && TryAddServerTags(tags, rest))
+                {
+                    return;
+                }
+
+                break;
+
+            default:
+                if (target.IndexOf("://", StringComparison.Ordinal) < 0 && TryAddServerTags(tags, target))
+                {
+                    return;
+                }
+
+                break;
+        }
+
+        tags.Add(new(SemanticConventions.AttributeServerAddress, target));
     }
 
     /// <summary>
@@ -250,32 +446,37 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             this.activity.SetTag(SemanticConventions.AttributeErrorType, grpcStatusName);
         }
 
-        this.activity.Stop();
-    }
-
-    /// <summary>
-    /// Stops the activity.
-    /// </summary>
-    /// <param name="exception">The exception.</param>
-    private void StopActivity(Exception exception)
-    {
-        if (!this.TryMarkAsCompleted() || this.activity is null)
+        // Stop restores the activity that was current when the RPC started. If the RPC
+        // completes on another operation, preserve that operation's current activity.
+        var current = Activity.Current;
+        try
         {
-            return;
+            this.activity.Stop();
         }
-
-        var grpcStatusCode = exception is RpcException rpcException
-            ? rpcException.StatusCode
-            : StatusCode.Unknown;
-
-        if (this.activity.IsAllDataRequested && this.recordException)
+        catch (Exception observerError)
         {
-            this.activity.AddException(exception);
+            GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity stop", observerError);
         }
-
-        // Defer to StopActivity to apply the span-kind specific status rules so that, for example,
-        // server spans do not report an error status for status codes the conventions consider successful.
-        this.StopActivity((int)grpcStatusCode, markAsCompleted: false);
+        finally
+        {
+            try
+            {
+                var afterStop = Activity.Current;
+                if (current != this.activity)
+                {
+                    RestoreActivity(current, afterStop);
+                }
+                else if (afterStop == this.activity)
+                {
+                    // A throwing stop observer can prevent Stop from clearing the RPC span.
+                    Activity.Current = null;
+                }
+            }
+            catch (Exception observerError)
+            {
+                GrpcCoreInstrumentationEventSource.Log.ReportCompletionObserverFailure("activity restoration", observerError);
+            }
+        }
     }
 
     /// <summary>
@@ -283,7 +484,17 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
     /// </summary>
     /// <returns>Returns <c>true</c> if marked as completed successfully.</returns>
     private bool TryMarkAsCompleted()
-        => Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    {
+        if (this.requestEventGate is { } gate)
+        {
+            lock (gate)
+            {
+                return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+            }
+        }
+
+        return Interlocked.CompareExchange(ref this.complete, 1, 0) == 0;
+    }
 
     /// <summary>
     /// Atomically reserves one of the message events allowed for the RPC.
@@ -326,25 +537,56 @@ internal abstract class RpcScope<TRequest, TResponse> : IDisposable
             // Only log once per call so a peer cannot also flood the log.
             if (Interlocked.Exchange(ref this.messageEventLimitLogged, 1) == 0)
             {
-                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(this.FullServiceName, MaxMessageEvents);
+                GrpcCoreInstrumentationEventSource.Log.MessageEventLimitExceeded(
+                    GrpcTagHelper.GetRecognizedGrpcMethod(this.FullServiceName) ?? GrpcTagHelper.RpcMethodOther,
+                    MaxMessageEvents);
             }
 
             return;
         }
 
-        var messageSize = message.CalculateSize();
+        // Servers receive requests and send responses.
+        var sent = request != (this.activity.Kind == ActivityKind.Server);
 
         var attributes = new ActivityTagsCollection(
         [
             new("name", "message"),
-            new(SemanticConventions.AttributeMessageType, request ? "SENT" : "RECEIVED"),
+            new(SemanticConventions.AttributeMessageType, sent ? "SENT" : "RECEIVED"),
             new(SemanticConventions.AttributeMessageId, request ? this.requestMessageCounter : this.responseMessageCounter),
-
-            // TODO how to get the real compressed or uncompressed sizes
-            new(SemanticConventions.AttributeMessageCompressedSize, messageSize),
-            new(SemanticConventions.AttributeMessageUncompressedSize, messageSize),
         ]);
 
-        this.activity.AddEvent(new ActivityEvent(eventName, default, attributes));
+        int? uncompressedSize = null;
+        try
+        {
+            uncompressedSize = message.CalculateSize();
+        }
+        catch (Exception)
+        {
+            // A custom marshaller can process the message independently of CalculateSize.
+            // Keep the event and leave the RPC result to the application and transport.
+        }
+
+        if (uncompressedSize is { } size)
+        {
+            attributes.Add(SemanticConventions.AttributeMessageUncompressedSize, size);
+        }
+
+        var messageEvent = new ActivityEvent(eventName, default, attributes);
+        if (request && this.requestEventGate is { } gate)
+        {
+            // Serialize publication with the completion claim. Custom message sizing
+            // stays outside the gate so it cannot delay cancellation of the span.
+            lock (gate)
+            {
+                if (this.complete == 0)
+                {
+                    this.activity.AddEvent(messageEvent);
+                }
+            }
+
+            return;
+        }
+
+        this.activity.AddEvent(messageEvent);
     }
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
 using System.Web;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Internal;
@@ -25,14 +27,31 @@ internal sealed class HttpInListener : IDisposable
 
         TelemetryHttpModule.Options.TextMapPropagator = Propagators.DefaultTextMapPropagator;
 
+        ConfigureRouteSelectionStartup(VerifiedRouteCapture.RegisterAtStartup);
         TelemetryHttpModule.Options.OnRequestStartedCallback += this.StartActivity;
         TelemetryHttpModule.Options.OnExceptionCallback += this.OnException;
     }
 
     public void Dispose()
     {
+        ConfigureRouteSelectionStartup(null);
         TelemetryHttpModule.Options.OnRequestStartedCallback -= this.StartActivity;
         TelemetryHttpModule.Options.OnExceptionCallback -= this.OnException;
+    }
+
+    private static void ConfigureRouteSelectionStartup(Action? callback)
+    {
+        try
+        {
+            // The module is independently packaged. An older module lacks this hook,
+            // in which case we retain template labels rather than registering late.
+            typeof(TelemetryHttpModule).GetProperty("InitializeBeforeFirstRequest", BindingFlags.Static | BindingFlags.NonPublic)
+                ?.SetValue(null, callback);
+        }
+        catch (Exception ex)
+        {
+            AspNetInstrumentationEventSource.Log.EnrichmentException("Route selection startup hook", ex);
+        }
     }
 
     private static void StoreMetricStartTimestamp(HttpContextBase context, long metricStartTimestamp)
@@ -41,15 +60,6 @@ internal sealed class HttpInListener : IDisposable
         {
             context.Items[MetricStartTimestampHttpContextItemsKey] = metricStartTimestamp;
         }
-    }
-
-    private string? GetRouteTemplate(HttpContextBase context, HttpRequestBase request, HttpResponseBase response)
-    {
-        // Only the route values of requests that were served can be trusted to be names of an existing controller and action.
-        // The error type is stored when the exception is raised, so unlike context.Error it is still
-        // set if the application clears the error and then redirects or renders an error page.
-        var isSuccessful = response.StatusCode < 400 && context.Error is null && context.Items[ErrorTypeHttpContextItemsKey] is null;
-        return this.routeHelper.GetRouteTemplate(request, isSuccessful);
     }
 
     private void RecordDuration(Activity? activity, HttpContextBase context, HttpRequestBase? request = null, HttpResponseBase? response = null, string? routeTemplate = null)
@@ -94,6 +104,10 @@ internal sealed class HttpInListener : IDisposable
         {
             tags.Add(SemanticConventions.AttributeErrorType, errorType);
         }
+        else if (response.StatusCode is >= 500 and <= 599)
+        {
+            tags.Add(SemanticConventions.AttributeErrorType, response.StatusCode.ToString(CultureInfo.InvariantCulture));
+        }
 
         var normalizedMethod = this.requestDataHelper.GetNormalizedHttpMethod(request.HttpMethod);
         tags.Add(SemanticConventions.AttributeHttpRequestMethod, normalizedMethod);
@@ -120,7 +134,7 @@ internal sealed class HttpInListener : IDisposable
             tags.Add(SemanticConventions.AttributeNetworkProtocolVersion, protocolVersion);
         }
 
-        var template = routeTemplate ?? this.GetRouteTemplate(context, request, response);
+        var template = routeTemplate ?? this.routeHelper.GetRouteTemplate(request, context);
         if (!string.IsNullOrEmpty(template))
         {
             tags.Add(SemanticConventions.AttributeHttpRoute, template);
@@ -149,6 +163,11 @@ internal sealed class HttpInListener : IDisposable
         // is only boxed and stored in the HttpContext when there is no activity to provide it.
         var handleManager = AspNetInstrumentation.Instance.HandleManager;
         var metricStartTimestamp = handleManager.MetricHandles > 0 ? Stopwatch.GetTimestamp() : 0L;
+
+        if (metricStartTimestamp != 0L)
+        {
+            VerifiedRouteCapture.Enable(context);
+        }
 
         if (handleManager.TracingHandles == 0)
         {
@@ -236,6 +255,11 @@ internal sealed class HttpInListener : IDisposable
             {
                 AspNetInstrumentationEventSource.Log.EnrichmentException("OnStartActivity", ex);
             }
+
+            if (activity.IsAllDataRequested && metricStartTimestamp == 0L)
+            {
+                VerifiedRouteCapture.Enable(context);
+            }
         }
 
         return activity;
@@ -267,14 +291,15 @@ internal sealed class HttpInListener : IDisposable
             request = context.Request;
             response = context.Response;
 
-            activity.SetTag(SemanticConventions.AttributeHttpResponseStatusCode, TelemetryHelper.GetBoxedStatusCode(response.StatusCode));
+            var statusCode = response.StatusCode;
+            activity.SetTag(SemanticConventions.AttributeHttpResponseStatusCode, TelemetryHelper.GetBoxedStatusCode(statusCode));
 
             if (activity.Status == ActivityStatusCode.Unset)
             {
-                activity.SetStatus(SpanHelper.ResolveActivityStatusForHttpStatusCode(activity.Kind, response.StatusCode));
+                activity.SetStatus(SpanHelper.ResolveActivityStatusForHttpStatusCode(activity.Kind, statusCode));
             }
 
-            template = this.GetRouteTemplate(context, request, response);
+            template = this.routeHelper.GetRouteTemplate(request, context);
 
             if (!string.IsNullOrEmpty(template))
             {
@@ -290,6 +315,14 @@ internal sealed class HttpInListener : IDisposable
             catch (Exception ex)
             {
                 AspNetInstrumentationEventSource.Log.EnrichmentException("OnStopActivity", ex);
+            }
+
+            // Response enrichment can explicitly set the final span status or error type.
+            if (activity.Status == ActivityStatusCode.Error &&
+                statusCode is >= 500 and <= 599 &&
+                activity.GetTagItem(SemanticConventions.AttributeErrorType) == null)
+            {
+                activity.SetTag(SemanticConventions.AttributeErrorType, statusCode.ToString(CultureInfo.InvariantCulture));
             }
         }
 

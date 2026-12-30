@@ -35,7 +35,7 @@ jobs:
       changes: ${{ steps.changes.outputs.changes }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      uses: actions/checkout@v7.0.1
       if: github.event_name == 'push' || github.event_name == 'merge_group'
       with:
         filter: 'tree:0'
@@ -43,14 +43,14 @@ jobs:
         show-progress: false
 
     - name: Filter paths
-      uses: AurorNZ/paths-filter@ead37777b84ca4c3301a92f453c4040b85287e76 # v5.1.0
+      uses: AurorNZ/paths-filter@v5.1.0
       id: changes
       with:
         filters: |
           md: [ '**.md' ]
           pwsh: [ '**.ps1', '**.psm1', '**.psd1' ]
           yml: [ '**.yml', '**.yaml', '.yamllint' ]
-          build: ['build/**', '.github/**/*.yml', '!.github/workflows/package-*', '**/*.targets', '**/*.props', 'global.json', 'NuGet.config']
+          build: ['build/**', '.github/**/*.yml', '!.github/workflows/package-*', '**/*.targets', '**/*.props', 'global.json', 'NuGet.config', '.github/workflows/actions.lock']
           github: ['.github/**/*']
           shared: ['src/Shared/**', 'test/Shared/**']
           contrib-shared-tests: ['test/OpenTelemetry.Contrib.Shared.Benchmarks/**', 'test/OpenTelemetry.Contrib.Shared.FuzzTests/**', 'test/OpenTelemetry.Contrib.Shared.Tests/**']

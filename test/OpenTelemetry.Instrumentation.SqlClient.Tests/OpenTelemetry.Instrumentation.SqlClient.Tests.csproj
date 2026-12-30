@@ -33,8 +33,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Security.Cryptography.Pkcs" VersionOverride="10.0.15" />
-    <PackageReference Include="System.Security.Cryptography.Xml" VersionOverride="10.0.15" />
+    <!--
+      TODO: Remove this reference once Microsoft.Data.SqlClient requires a patched
+      Microsoft.Bcl.Cryptography version on .NET 10 and later.
+      Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+    -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" VersionOverride="10.0.16" />
+    <PackageReference Include="System.Security.Cryptography.Xml" VersionOverride="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>
@@ -46,5 +52,16 @@
     <EmbeddedResource Include="*.Dockerfile" LogicalName="%(FileName)%(Extension)" />
     <EmbeddedResource Include="$(RepoRoot)\test\Shared\weaver.Dockerfile" LogicalName="weaver.Dockerfile" />
   </ItemGroup>
+
+  <!-- Preserve the assembly image for load-context tests before coverage rewrites the test output. -->
+  <Target Name="EmbedCollectibleInstrumentation"
+          BeforeTargets="AssignTargetPaths"
+          DependsOnTargets="ResolveReferences"
+          Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', '$(NetMinimumSupportedVersion)'))">
+    <ItemGroup>
+      <EmbeddedResource Include="@(ReferenceCopyLocalPaths->WithMetadataValue('Filename', 'OpenTelemetry.Instrumentation.SqlClient')->WithMetadataValue('Extension', '.dll'))"
+                        LogicalName="CollectibleInstrumentation.dll" />
+    </ItemGroup>
+  </Target>
 
 </Project>

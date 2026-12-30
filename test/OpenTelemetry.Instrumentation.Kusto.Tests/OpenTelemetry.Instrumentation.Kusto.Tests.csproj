@@ -11,6 +11,12 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Azure.Kusto.Data" />
+    <!--
+      TODO: Remove this reference once Kusto Data and Testcontainers resolve
+      a patched Microsoft.Bcl.Cryptography version transitively on all targets.
+      Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+    -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="OpenTelemetry.Exporter.InMemory" />
     <PackageReference Include="Testcontainers.Kusto" />
     <PackageReference Include="Verify.XunitV3" />

@@ -79,6 +79,32 @@ public class TestRulesCache
         Assert.Equal("Default", applier.RuleName);
     }
 
+    [Theory]
+    [InlineData(10000)]
+    [InlineData(1)]
+    public void TestUpdateRulesKeepsTheHighestPriorityRulesAndTheDefaultRule(int defaultRulePriority)
+    {
+        var clock = new TestClock();
+        var rulesCache = new RulesCache(clock, "test", ResourceBuilder.CreateEmpty().Build(), new AlwaysOffSampler());
+
+        // the update contains more rules than the cache applies, in no particular order
+        List<SamplingRule> newRules = [this.CreateRule("Default", 1, 0.05, defaultRulePriority)];
+        for (var priority = 1000; priority >= 1; priority--)
+        {
+            newRules.Add(this.CreateRule($"Rule{priority:D4}", 0, 0.20, priority));
+        }
+
+        rulesCache.UpdateRules(newRules);
+
+        // assert that the rules of the highest priority (lowest number) are applied in order, along with the default rule
+        var ruleNames = rulesCache.RuleAppliers.Select(applier => applier.RuleName).ToList();
+        Assert.Equal(101, ruleNames.Count);
+        Assert.Contains("Default", ruleNames);
+        Assert.Equal(
+            Enumerable.Range(1, 100).Select(priority => $"Rule{priority:D4}"),
+            ruleNames.Where(name => name != "Default"));
+    }
+
     [Fact]
     public void TestShouldSampleMatchesExactRule()
     {

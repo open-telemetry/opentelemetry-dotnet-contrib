@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
+* The Azure VM detector no longer emits an empty `cloud.resource_id` resource
+  attribute when the instance metadata does not contain a resource ID.
+  ([#6258](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6258))
+
+## 1.21.0-beta.2
+
+Released 2026-Dec-11
+
+* Raised the minimum `System.Text.Json` version to `10.0.16` to address
+  [CVE-2026-128145](https://github.com/advisories/GHSA-jhxf-6qff-p2jg).
+  ([#6220](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6220))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11

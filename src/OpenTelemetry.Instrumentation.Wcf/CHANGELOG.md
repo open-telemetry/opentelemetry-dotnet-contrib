@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
+* Extracted shared client and server span attribute generation and reused RPC
+  method metadata.
+  ([#6172](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6172))
+
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
+* Isolated outgoing WCF request completion and callbacks from unrelated
+  activity and baggage contexts.
+  ([#6232](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6232))
+
+## 1.21.0-beta.2
+
+Released 2026-Dec-02
+
+* Isolated WCF server activities and baggage to their request execution contexts.
+  ([#6142](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6142))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11

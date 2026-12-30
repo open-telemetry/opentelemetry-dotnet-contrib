@@ -24,4 +24,8 @@ internal sealed class InfluxDBEventSource : EventSource
     [Event(2, Message = "Dropped a data point of metric '{0}' because none of its values can be written as line protocol.", Level = EventLevel.Warning)]
     public void DataPointDropped(string metricName)
         => this.WriteEvent(2, metricName);
+
+    [Event(3, Message = "Dropped a data point of metric '{0}' because its line protocol record is longer than {1} bytes.", Level = EventLevel.Warning)]
+    public void DataPointTooLong(string metricName, int maxLength)
+        => this.WriteEvent(3, metricName, maxLength);
 }

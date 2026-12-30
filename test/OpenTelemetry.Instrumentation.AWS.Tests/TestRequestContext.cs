@@ -69,5 +69,7 @@ internal class TestRequestContext(AmazonWebServiceRequest originalRequest, IRequ
 
     public AWSCredentials ExplicitAWSCredentials => throw new NotImplementedException();
 
+    public ImmutableCredentials ResolvedCredentials { get => throw new NotImplementedException(); set => throw new NotImplementedException(); }
+
     ISigner IRequestContext.Signer { get => this.Signer; set => throw new NotImplementedException(); }
 }

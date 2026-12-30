@@ -132,6 +132,38 @@ public static class KustoProcessorTests
         }
     }
 
+    [Theory]
+    [InlineData("1,https://host/p,{0}")]
+    [InlineData("//{0}")]
+    [InlineData(" // {0},1")]
+    [InlineData("\n//{0}\n1,2")]
+    [InlineData("1,2//{0}\n3,4//{0}")]
+    [InlineData("1,https://host/p\n{0}")]
+    public static void Process_Inline_Data_Island_With_Comment_Marker_Is_Sanitized_Or_Omitted(string data)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // The lexer ends the raw data at a comment marker, and the rest of the data becomes trivia.
+        var query = $".ingest inline into table T <| {string.Format(CultureInfo.InvariantCulture, data, secret)}";
+
+        AssertNotEmitted(query, secret);
+    }
+
+    [Theory]
+    [InlineData("1,https://host/p,{0}\n")]
+    [InlineData("//{0}\n")]
+    [InlineData("\n//{0}\n1,2\n")]
+    [InlineData("1,2//{0}\n3,4//{0}\n")]
+    public static void Process_Bracketed_Inline_Data_Island_With_Comment_Marker_Is_Sanitized_Or_Omitted(string data)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // The comment is trivia of the closing bracket, which is outside the raw data token.
+        var query = $".ingest inline into table T [{string.Format(CultureInfo.InvariantCulture, data, secret)}]";
+
+        AssertNotEmitted(query, secret);
+    }
+
     [Property(MaxTest = MaxTest)]
     public static void Process_Unknown_Command_Literal_Is_Sanitized_Or_Omitted(NonEmptyString input)
     {
@@ -155,9 +187,32 @@ public static class KustoProcessorTests
         var secret = "secret_" + Alphanumeric(input.Get);
 
         // The "{...}" object syntax is not valid KQL here, so the parser drops it into a SkippedTokens region.
-        // The secret is an unquoted bareword (an identifier, not a literal) inside that region and must still be
-        // redacted, since in an unparsable region a bareword cannot be told apart from a value.
+        // The secret is an unquoted bareword (an identifier, not a literal) inside that region and must not be
+        // emitted, since in an unparsable region a bareword cannot be told apart from a value.
         var query = $"print x = {{k:{secret}}}";
+
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+
+        if (info.Sanitized is not null)
+        {
+            Assert.DoesNotContain(secret, info.Sanitized);
+        }
+    }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    [InlineData("\ndeclare query_parameters(p:long)")]
+    [InlineData("\n//")]
+    [InlineData("\n#")]
+    public static void Process_Literal_After_Line_Break_In_Literal_Is_Sanitized_Or_Omitted(string lineBreak)
+    {
+        const string secret = "secret_value_0xDEADBEEF";
+
+        // A string literal ends at a line break, so the quote written to close the first literal opens one
+        // instead, and the secret is parsed as a name, a comment or a directive rather than as a literal.
+        var query = $"StormEvents | where Note has 'first{lineBreak}second' and State == '{secret}' | take 10";
 
         var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
 
@@ -238,6 +293,16 @@ public static class KustoProcessorTests
         var secret = "secret_\uD83D\uDE00_" + Alphanumeric(input.Get);
         var query = $"StormEvents | where State == \"{secret}\"";
 
+        var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
+
+        if (info.Sanitized is not null)
+        {
+            Assert.DoesNotContain(secret, info.Sanitized);
+        }
+    }
+
+    private static void AssertNotEmitted(string query, string secret)
+    {
         var info = KustoProcessor.Process(shouldSummarize: false, shouldSanitize: true, query);
 
         if (info.Sanitized is not null)

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
+* Fixed `container.id` not being reported on Amazon ECS on Fargate, where
+  the container id in the cgroup path is `<task id>-<number>` instead of 64
+  hexadecimal characters.
+  ([#6202](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6202))
+
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
+
 ## 1.21.0-beta.1
 
 Released 2026-Nov-11

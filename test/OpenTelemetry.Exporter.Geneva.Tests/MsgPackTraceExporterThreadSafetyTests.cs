@@ -86,17 +86,11 @@ public class MsgPackTraceExporterThreadSafetyTests
                         // representing a proper Fluentd Forward Mode message.
                         try
                         {
-                            var data = new byte[serialized.Count];
-                            Array.Copy(serialized.Array!, serialized.Offset, data, 0, serialized.Count);
-
-                            var msgPackReader = new MessagePack.MessagePackReader(data);
-
-                            var deserialized = MessagePack.MessagePackSerializer.Deserialize<object>(
-                                ref msgPackReader,
-                                MessagePack.Resolvers.ContractlessStandardResolver.Options);
+                            using var msgPackReader = new MessagePack.MessagePackReader((ReadOnlyMemory<byte>)serialized);
+                            var deserialized = msgPackReader.Deserialize<object>();
 
                             Assert.True(msgPackReader.End);
-                            Assert.Equal(data.Length, msgPackReader.Consumed);
+                            Assert.Equal(serialized.Count, msgPackReader.BytesConsumed);
 
                             // Verify the Fluentd Forward Mode structure:
                             // [ "Span", [ [<timestamp>, { map }] ], { "TimeFormat": "DateTime" } ]

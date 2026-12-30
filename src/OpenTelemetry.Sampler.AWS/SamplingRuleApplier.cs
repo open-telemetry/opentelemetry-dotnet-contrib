@@ -8,6 +8,17 @@ namespace OpenTelemetry.Sampler.AWS;
 
 internal class SamplingRuleApplier
 {
+    // The limits of the X-Ray API on the patterns of a sampling rule. The time taken to match a pattern grows with
+    // its length and the length of the value it is matched against, and this is done for every root span.
+    private const int MaxHostLength = 64;
+    private const int MaxHttpMethodLength = 10;
+    private const int MaxResourceArnLength = 500;
+    private const int MaxServiceNameLength = 64;
+    private const int MaxServiceTypeLength = 64;
+    private const int MaxUrlPathLength = 128;
+    private const int MaxAttributeCount = 5;
+    private const int MaxAttributeLength = 32;
+
     public SamplingRuleApplier(string clientId, Clock clock, SamplingRule rule, Statistics? statistics)
     {
         this.ClientId = clientId;
@@ -90,7 +101,38 @@ internal class SamplingRuleApplier
             return "It has no RuleName.";
         }
 
-        return !IsValidRate(rule.FixedRate) ? "Its FixedRate is not between 0 and 1." : null;
+        if (!IsValidRate(rule.FixedRate))
+        {
+            return "Its FixedRate is not between 0 and 1.";
+        }
+
+        if (rule.Host?.Length > MaxHostLength ||
+            rule.HttpMethod?.Length > MaxHttpMethodLength ||
+            rule.ResourceArn?.Length > MaxResourceArnLength ||
+            rule.ServiceName?.Length > MaxServiceNameLength ||
+            rule.ServiceType?.Length > MaxServiceTypeLength ||
+            rule.UrlPath?.Length > MaxUrlPathLength)
+        {
+            return "Its Host, HTTPMethod, ResourceARN, ServiceName, ServiceType or URLPath is longer than the X-Ray API allows.";
+        }
+
+        if (rule.Attributes is { } attributes)
+        {
+            if (attributes.Count > MaxAttributeCount)
+            {
+                return "It has more Attributes than the X-Ray API allows.";
+            }
+
+            foreach (var attribute in attributes)
+            {
+                if (attribute.Key.Length > MaxAttributeLength || attribute.Value?.Length > MaxAttributeLength)
+                {
+                    return "One of its Attributes is longer than the X-Ray API allows.";
+                }
+            }
+        }
+
+        return null;
     }
 
     public static string? ValidateTarget(SamplingTargetDocument target)

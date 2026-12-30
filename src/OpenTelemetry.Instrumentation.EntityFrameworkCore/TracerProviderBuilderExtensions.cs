@@ -47,7 +47,6 @@ public static class TracerProviderBuilderExtensions
         Action<EntityFrameworkInstrumentationOptions>? configure)
     {
         Guard.ThrowIfNull(builder);
-
         name ??= Options.DefaultName;
 
         if (configure != null)

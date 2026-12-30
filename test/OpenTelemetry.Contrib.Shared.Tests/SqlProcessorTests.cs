@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using static OpenTelemetry.Instrumentation.SqlProcessor;
@@ -41,6 +42,361 @@ public class SqlProcessorTests(ITestOutputHelper output)
         Assert.Equal("SELECT table", sqlStatementInfo.DbQuerySummary);
     }
 
+    [Theory]
+    [InlineData("SELECT $p('), 'opaquevalue'", "SELECT $p('), ?")]
+    [InlineData("SELECT :app::p('), 'opaquevalue'", "SELECT :app::p('), ?")]
+    [InlineData("SELECT @p('), 'opaquevalue'", "SELECT @p('), ?")]
+    [InlineData("SELECT #p('), 'opaquevalue'", "SELECT #p('), ?")]
+    [InlineData("SELECT \uFEFF$p('), 'opaquevalue'", "SELECT \uFEFF$p('), ?")]
+    [InlineData("SELECT t\uFEFF$p, 'opaquevalue' FROM items", "SELECT t\uFEFF$p, ? FROM items")]
+    [InlineData("SELECT 1 IN ('lead', $p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', :p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', @p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    [InlineData("SELECT 1 IN ('lead', #p('), 'opaquevalue')", "SELECT ? IN (?)")]
+    public void GetSanitizedSql_SqliteNamedParameters_KeepLiteralBoundaries(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("\U0001F4BF\uFEFF$p")]
+    [InlineData("\u00B7\uFEFF$p")]
+    [InlineData("from\U0001F4BF\uFEFF$p")]
+    public void GetSanitizedSql_SqliteUnquotedIdentifierWithSymbol_PreservesLiteralBoundaries(string function)
+    {
+        var result = GetSanitizedSql($"SELECT {function}('a)opaquevalue')", SqlDialect.Sqlite);
+
+        Assert.Equal($"SELECT {function}(?)", result.SanitizedSql);
+        Assert.Equal("SELECT", result.DbQuerySummary);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'opaquevalue'), 2 IN('b','c'); SELECT 3 IN('d','e')",
+        "SELECT ? IN(?, \uFEFF$p('), ?), ? IN(?); SELECT ? IN(?)")]
+    [InlineData(
+        "WITH src(a\uFEFF$b) AS (SELECT 2) SELECT 1 IN('opaquevalue', a\uFEFF$b), 2 IN('b','c') FROM src",
+        "WITH src(a\uFEFF$b) AS (SELECT ?) SELECT ? IN(?, a\uFEFF$b), ? IN(?) FROM src")]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'other'), 2 IN('start', (3 + 4), 'end'), 5 IN('e','f')",
+        "SELECT ? IN(?, \uFEFF$p('), ?), ? IN(?), ? IN(?)")]
+    [InlineData(
+        "SELECT 1 IN('lead', \uFEFF$p('), 'other'); SELECT 2 IN('start'; ATTACH DATABASE ('other.db') AS other KEY [opaquevalue]",
+        "SELECT ? IN(?, \uFEFF$p('), ?); SELECT ? IN(?; ATTACH DATABASE (?) AS other KEY [?]")]
+    [InlineData("SELECT 1 IN('lead', $p(;), 'opaquevalue')", "SELECT ? IN(?)")]
+    public void GetSanitizedSql_SqliteInClauseWithBomBeforeDollar_CompactsLaterLists(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteNestedInClausesWithBom_CompactsAfterFallback()
+    {
+        const int NestingDepth = 16_384;
+        var sql = "SELECT " + string.Concat(Enumerable.Repeat("1 IN('opaquevalue', ", NestingDepth))
+            + "\uFEFF$p" + new string(')', NestingDepth) + ", 2 IN('b','c')";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.DoesNotContain("opaquevalue", result.SanitizedSql, StringComparison.Ordinal);
+        Assert.EndsWith(", ? IN(?)", result.SanitizedSql, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("SELECT ", "")]
+    [InlineData("SELECT 1 IN ('lead', ", ")")]
+    public void GetSanitizedSql_SqliteMalformedNamespaceOnlyParameter_SuppressesQueryDetails(string prefix, string suffix)
+    {
+        var result = GetSanitizedSql(prefix + new string(':', 16_384) + suffix, SqlDialect.Sqlite);
+
+        Assert.True(result.SuppressQueryText);
+        Assert.Empty(result.SanitizedSql);
+        Assert.Empty(result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteAttachRepeatedUnterminatedParameters_SuppressesQueryDetails()
+    {
+        var parameters = string.Concat(Enumerable.Repeat("$a(", 16_384));
+        var result = GetSanitizedSql($"ATTACH DATABASE {parameters}", SqlDialect.Sqlite);
+
+        Assert.True(result.SuppressQueryText);
+        Assert.Empty(result.SanitizedSql);
+        Assert.Empty(result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteLineCommentWithCarriageReturn_RedactsFollowingLiteral()
+    {
+        var sql = "-- note\r' text\nSELECT 'opaquevalue'";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal("\nSELECT ?", result.SanitizedSql);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_MySqlUnknownEscapeMode_RedactsRemainder()
+    {
+        var sql = "SELECT * FROM t WHERE path = 'folder\\' AND code = 'opaquevalue'";
+
+        var result = GetSanitizedSql(sql, SqlDialect.MySql);
+
+        Assert.DoesNotContain("opaquevalue", result.SanitizedSql, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Oracle, "GRANT CONNECT TO a, b IDENTIFIED BY first, opaquevalue")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY first SET opaquevalue WITH BACKUP")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET ENCRYPTION KEY IDENTIFIED BY first MIGRATE USING opaquevalue")]
+    [InlineData((int)SqlDialect.Oracle, "ALTER PLUGGABLE DATABASE sales UNPLUG INTO '/tmp/k' ENCRYPT USING opaquevalue")]
+    [InlineData((int)SqlDialect.Teradata, "MODIFY USER etl AS DROP DEFAULT JOURNAL TABLE, PASSWORD = opaquevalue")]
+    [InlineData((int)SqlDialect.Teradata, "MODIFY USER etl AS DEFAULT DATABASE = backup, PASSWORD = opaquevalue")]
+    [InlineData((int)SqlDialect.Sqlite, "PRAGMA key = \"opaquevalue\"")]
+    [InlineData((int)SqlDialect.Sqlite, "PRAGMA main.rekey = \"opaquevalue\"")]
+    [InlineData((int)SqlDialect.Sqlite, "PRAGMA key(\"opaquevalue\")")]
+    [InlineData((int)SqlDialect.Sqlite, "ATTACH DATABASE 'other.db' AS other KEY \"opaquevalue\"")]
+    [InlineData((int)SqlDialect.Db2, "CREATE SERVER s TYPE DB2/UDB WRAPPER drda AUTHORIZATION \"u\" PASSWORD \"opaquevalue\"")]
+    public void GetSanitizedSql_AdministrativeCredentials_AreRedacted(int dialect, string sql)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.DoesNotContain("opaquevalue", result.SanitizedSql, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.PostgreSql, "CREATE USER MAPPING FOR alice SERVER billing", "CREATE USER MAPPING FOR ? SERVER billing")]
+    [InlineData((int)SqlDialect.PostgreSql, "DROP USER MAPPING IF EXISTS FOR alice SERVER billing", "DROP USER MAPPING IF EXISTS FOR ? SERVER billing")]
+    [InlineData((int)SqlDialect.Db2, "CREATE USER MAPPING FOR alice SERVER billing OPTIONS (REMOTE_AUTHID 'remoteuser', REMOTE_PASSWORD 'opaquepassword')", "CREATE USER MAPPING FOR ? SERVER billing OPTIONS (REMOTE_AUTHID ?, REMOTE_PASSWORD ?)")]
+    [InlineData((int)SqlDialect.Db2, "ALTER USER MAPPING FOR alice SERVER billing OPTIONS (SET REMOTE_PASSWORD 'opaquepassword')", "ALTER USER MAPPING FOR ? SERVER billing OPTIONS (SET REMOTE_PASSWORD ?)")]
+    [InlineData((int)SqlDialect.Db2, "DROP USER MAPPING FOR alice SERVER billing", "DROP USER MAPPING FOR ? SERVER billing")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER GROUP g ADD USER alice, bob", "ALTER GROUP g ADD USER ?, ?")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER DEFAULT PRIVILEGES FOR USER alice GRANT SELECT ON TABLES TO bob", "ALTER DEFAULT PRIVILEGES FOR USER ? GRANT SELECT ON TABLES TO bob")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER DEFAULT PRIVILEGES FOR USER alice, bob GRANT SELECT ON TABLES TO reader", "ALTER DEFAULT PRIVILEGES FOR USER ?, ? GRANT SELECT ON TABLES TO reader")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER DEFAULT PRIVILEGES FOR ROLE alice, bob IN SCHEMA reports, audit GRANT SELECT ON TABLES TO reader", "ALTER DEFAULT PRIVILEGES FOR ROLE ?, ? IN SCHEMA reports, audit GRANT SELECT ON TABLES TO reader")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER DEFAULT PRIVILEGES FOR ROLE alice, bob REVOKE SELECT ON TABLES FROM reader", "ALTER DEFAULT PRIVILEGES FOR ROLE ?, ? REVOKE SELECT ON TABLES FROM reader")]
+    [InlineData((int)SqlDialect.PostgreSql, "ALTER DEFAULT PRIVILEGES FOR ROLE U&\"d!0061ta\" UESCAPE '!', bob GRANT SELECT ON TABLES TO reader", "ALTER DEFAULT PRIVILEGES FOR ROLE U&\"?\" UESCAPE ?, ? GRANT SELECT ON TABLES TO reader")]
+    [InlineData((int)SqlDialect.Oracle, "ALTER USER alice, bob GRANT CONNECT THROUGH pool_user", "ALTER USER ?, ? GRANT CONNECT THROUGH pool_user")]
+    [InlineData((int)SqlDialect.Oracle, "CREATE PLUGGABLE DATABASE pdb ADMIN USER alice IDENTIFIED BY pass", "CREATE PLUGGABLE DATABASE pdb ADMIN USER ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.MySql, "ALTER USER alice DROP 2 FACTOR, bob IDENTIFIED BY 'x'", "ALTER USER ? DROP ? FACTOR, ? IDENTIFIED BY ?")]
+    public void GetSanitizedSql_AdministrativeAccountNames_AreRedacted(int dialect, string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.PostgreSql, "SELECT 'a\\'opaquevalue'", "SELECT ?")]
+    [InlineData((int)SqlDialect.PostgreSql, "SELECT E'a\\'opaquevalue'", "SELECT ?")]
+    [InlineData((int)SqlDialect.MySql, "SELECT 'a\\'opaquevalue'", "SELECT ?")]
+    public void GetSanitizedSql_BackslashQuoteWithSessionSensitiveDialect_DoesNotExposeLiteral(
+        int dialect,
+        string sql,
+        string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT code ` 'apple', code ` 'banana' FROM items", "SELECT code ` ?, code ` ? FROM items")]
+    [InlineData(
+        "SELECT * FROM items WHERE code IN (1, code ` 2) AND code ` 3 > 4",
+        "SELECT * FROM items WHERE code IN (?) AND code ` ? > ?")]
+    public void GetSanitizedSql_PostgreSqlBacktickOperators_PreserveOperatorAndRedactOperands(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.PostgreSql);
+
+        Assert.Equal(expected, result.SanitizedSql);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_Db2DollarIdentifiers_DoNotChangeLiteralBoundaries()
+    {
+        var result = GetSanitizedSql(
+            "SELECT $amount$ FROM invoices WHERE note = '$amount$ opaquevalue'",
+            SqlDialect.Db2);
+
+        Assert.Equal("SELECT $amount$ FROM invoices WHERE note = ?", result.SanitizedSql);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_MySqlBacktickIdentifier_IsPreserved()
+    {
+        var result = GetSanitizedSql("SELECT `shop's name`, 'apple' FROM items", SqlDialect.MySql);
+
+        Assert.Equal("SELECT `shop's name`, ? FROM items", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData("SET QUOTED_IDENTIFIER OFF; SELECT \"opaquevalue\"", "SET QUOTED_IDENTIFIER OFF; SELECT ?")]
+    [InlineData("SELECT \"opaquevalue\" FROM [items]", "SELECT ? FROM [items]")]
+    [InlineData("SELECT \"column name\" FROM [items] WHERE [id] = 1", "SELECT ? FROM [items] WHERE [id] = ?")]
+    public void GetSanitizedSql_SqlServerSessionSensitiveDoubleQuotes_AreRedacted(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.SqlServer);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    // T-SQL allows a quoted column alias immediately after the expression with AS omitted.
+    [Theory]
+    [InlineData("SELECT e'path\\', 'opaquevalue' FROM (SELECT 1 AS e) x", "SELECT e?, ? FROM (SELECT ? AS e) x")]
+    [InlineData("SELECT E'path\\', 'opaquevalue' FROM (SELECT 1 AS E) x", "SELECT E?, ? FROM (SELECT ? AS E) x")]
+    [InlineData(
+        "SELECT q'[alias', [id]'opaquevalue' FROM (SELECT 1 AS q, 2 AS [id]) x",
+        "SELECT q?, [id]? FROM (SELECT ? AS q, ? AS [id]) x")]
+    [InlineData(
+        "SELECT NQ'[alias', [id]'opaquevalue' FROM (SELECT 1 AS NQ, 2 AS [id]) x",
+        "SELECT NQ?, [id]? FROM (SELECT ? AS NQ, ? AS [id]) x")]
+    [InlineData("SELECT N'opaquevalue''suffix\\', 'othervalue'", "SELECT ?, ?")]
+    public void GetSanitizedSql_SqlServerStringPrefixes_RespectTransactSqlLiteralBoundaries(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.SqlServer);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT \"opaquevalue\"", "SELECT ?")]
+    [InlineData((int)SqlDialect.Sqlite, "INSERT INTO items (note) VALUES (\"opaquevalue\")", "INSERT INTO items (note) VALUES (?)")]
+    [InlineData((int)SqlDialect.Firebird, "SELECT \"opaquevalue\"", "SELECT ?")]
+    [InlineData((int)SqlDialect.Firebird, "INSERT INTO items (note) VALUES (\"opaquevalue\")", "INSERT INTO items (note) VALUES (?)")]
+    public void GetSanitizedSql_SqliteAndFirebirdSessionSensitiveDoubleQuotes_AreRedacted(
+        int dialect,
+        string sql,
+        string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Sqlite)]
+    [InlineData((int)SqlDialect.Firebird)]
+    [InlineData((int)SqlDialect.Db2)]
+    [InlineData((int)SqlDialect.SqlServer)]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_DoesNotCaptureFollowingWord(int dialect)
+    {
+        var result = GetSanitizedSql("SELECT * FROM \"items\" WHERE id = 1", (SqlDialect)dialect);
+
+        Assert.Equal("SELECT * FROM ? WHERE id = ?", result.SanitizedSql);
+        Assert.Equal("SELECT", result.DbQuerySummary);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"items\" [alias] WHERE id = 1", "SELECT")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"items\" [alias] WHERE id = 1", "SELECT")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"items\" /* alias */ [alias], [orders] WHERE id = 1", "SELECT [orders]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"items\" /* alias */ [alias], [orders] WHERE id = 1", "SELECT [orders]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM [items] JOIN \"orders\" [alias] ON 1 = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM [items] JOIN \"orders\" [alias] ON 1 = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM [db].\"items\" [alias] WHERE id = 1", "SELECT [db]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM [db].\"items\" [alias] WHERE id = 1", "SELECT [db]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM \"db\".[items] WHERE id = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.SqlServer, "SELECT * FROM \"db\".[items] WHERE id = 1", "SELECT [items]")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT * FROM 'items' alias WHERE id = 1", "SELECT alias")]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_DoesNotCaptureBracketedAlias(int dialect, string sql, string expectedSummary)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expectedSummary, result.DbQuerySummary);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Sqlite)]
+    [InlineData((int)SqlDialect.SqlServer)]
+    public void GetSanitizedSql_SessionSensitiveDoubleQuotedName_PreservesRedactionAfterQualifiedAlias(int dialect)
+    {
+        const string sql = "SELECT * FROM \"items\" [alias].IDENTIFIED BY opaquevalue";
+
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal("SELECT * FROM ? [alias].IDENTIFIED BY ?", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.PostgreSql, "CREATE USER mapping", "CREATE USER ?")]
+    [InlineData((int)SqlDialect.PostgreSql, "SELECT authorization, password FROM users", "SELECT authorization, password FROM users")]
+    [InlineData((int)SqlDialect.Sqlite, "PRAGMA foreign_keys = ON", "PRAGMA foreign_keys = ON")]
+    [InlineData((int)SqlDialect.Sqlite, "SELECT key, secret FROM t", "SELECT key, secret FROM t")]
+    [InlineData((int)SqlDialect.PostgreSql, "SELECT mapping, privileges, \"group\" FROM users", "SELECT mapping, privileges, \"group\" FROM users")]
+    [InlineData((int)SqlDialect.Oracle, "SELECT admin, encrypt, decrypt, password FROM t", "SELECT admin, encrypt, decrypt, password FROM t")]
+    [InlineData((int)SqlDialect.Teradata, "SELECT backup, password FROM accounts", "SELECT backup, password FROM accounts")]
+    [InlineData((int)SqlDialect.Db2, "SELECT authorization, server, password FROM SYSIBM.SYSDUMMY1", "SELECT authorization, server, password FROM SYSIBM.SYSDUMMY1")]
+    [InlineData((int)SqlDialect.MySql, "SELECT group_name, password FROM account_data", "SELECT group_name, password FROM account_data")]
+    public void GetSanitizedSql_AdministrativeWordsOutsideCredentialClause_ArePreserved(int dialect, string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.SqlServer, "users")]
+    [InlineData((int)SqlDialect.Oracle, "users")]
+    [InlineData((int)SqlDialect.Default, "users")]
+    [InlineData((int)SqlDialect.Oracle, "\"administer key management\"")]
+    public void GetSanitizedSql_MergeWithMigrateAlias_PreservesSourceIdentifier(int dialect, string target)
+    {
+        var sql = $"MERGE INTO {target} migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42";
+
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal($"MERGE INTO {target} migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?")]
+    [InlineData((int)SqlDialect.Default, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?")]
+    [InlineData((int)SqlDialect.Oracle, "administer /* note */ key management SET ENCRYPTION KEY IDENTIFIED BY first REVERSE MIGRATE USING \"opaquevalue\"", "administer  key management SET ENCRYPTION KEY IDENTIFIED BY ? REVERSE MIGRATE USING \"?\"")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY first SET opaquevalue WITH BACKUP", "ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY ? SET ? WITH BACKUP")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"opaquevalue\" FROM '/tmp/k' IDENTIFIED BY first", "ADMINISTER KEY MANAGEMENT IMPORT KEYS WITH SECRET \"?\" FROM ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY first MIGRATE USING opaquevalue; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = 42", "ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY ? MIGRATE USING ?; MERGE INTO users migrate USING incoming_rows src ON (migrate.id = src.id) WHEN MATCHED THEN UPDATE SET migrate.status = ?")]
+    [InlineData((int)SqlDialect.Oracle, "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Default, "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "\uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "SELECT 1;\n\uFEFF/* note */ ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k' IDENTIFIED BY first", "SELECT ?;\n\uFEFF ADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ? IDENTIFIED BY ?")]
+    [InlineData((int)SqlDialect.Oracle, "EXPLAIN PLAN FOR ADMINISTER /* note */ KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "EXPLAIN PLAN FOR ADMINISTER  KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
+    [InlineData((int)SqlDialect.Default, "EXPLAIN PLAN FOR \uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "EXPLAIN PLAN FOR \uFEFFADMINISTER KEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
+    [InlineData((int)SqlDialect.Default, "ADMINISTER \uFEFFKEY MANAGEMENT EXPORT KEYS WITH SECRET \"opaquevalue\" TO '/tmp/k'", "ADMINISTER \uFEFFKEY MANAGEMENT EXPORT KEYS WITH SECRET \"?\" TO ?")]
+    public void GetSanitizedSql_OracleKeyManagementCredentials_AreRedacted(int dialect, string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, (SqlDialect)dialect);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM unnest(ARRAY[['a','1'],['b','opaquevalue'],['c','3']])", "opaquevalue")]
+    [InlineData("UPDATE accounts SET attrs = ARRAY[[label_key, 'premium]'],[token_key,'opaquevalue']]", "opaquevalue")]
+    [InlineData("SELECT ARRAY[[id, 4111111111111111],[2,3]] FROM t", "4111111111111111")]
+    [InlineData("SELECT * FROM t WHERE v = arr [idx + 987654]", "987654")]
+    public void GetSanitizedSql_PostgreSqlArrayAndSubscriptLiterals_AreRedacted(string sql, string value)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.PostgreSql);
+
+        Assert.DoesNotContain(value, result.SanitizedSql, StringComparison.Ordinal);
+        Assert.DoesNotContain(value, result.DbQuerySummary, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void GetSanitizedSql_UnterminatedEscapedIdentifierInFromClause_SanitizesLiterals()
     {
@@ -62,6 +418,319 @@ public class SqlProcessorTests(ITestOutputHelper output)
         Assert.DoesNotContain("secret-name", sqlStatementInfo.SanitizedSql);
         Assert.DoesNotContain("123", sqlStatementInfo.SanitizedSql);
         Assert.DoesNotContain("DEADBEEF", sqlStatementInfo.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData("SELECT pragma, key FROM items")]
+    [InlineData("SELECT attach, key FROM items")]
+    public void GetSanitizedSql_SqliteColumnsNamedDirectiveAndKey_PreserveValidQuery(string sql)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(sql, result.SanitizedSql);
+        Assert.Equal("SELECT items", result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteAttachWithKeyNamedSchema_RedactsOnlyCredential()
+    {
+        const string sql = "ATTACH DATABASE 'other.db' AS key KEY opaquevalue";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal("ATTACH DATABASE ? AS key KEY ?", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData("key")]
+    [InlineData("(key)")]
+    [InlineData("((key))")]
+    public void GetSanitizedSql_SqliteAttachWithKeyNamedSchemaAndNoCredential_PreservesAlias(string alias)
+    {
+        var result = GetSanitizedSql($"ATTACH DATABASE 'other.db' AS {alias}", SqlDialect.Sqlite);
+
+        Assert.Equal($"ATTACH DATABASE ? AS {alias}", result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("((example))")]
+    [InlineData("((key))")]
+    public void GetSanitizedSql_SqliteAttachWithNestedCredential_RedactsValue(string credential)
+    {
+        var result = GetSanitizedSql($"ATTACH DATABASE 'other.db' AS reports KEY {credential}", SqlDialect.Sqlite);
+
+        Assert.Equal("ATTACH DATABASE ? AS reports KEY ((?))", result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE [file:report?mode=memory&key=opaquevalue] AS [reports]", "ATTACH DATABASE ? AS [reports]")]
+    [InlineData("ATTACH DATABASE (([file:report?mode=memory&key=opaquevalue])) AS [reports]", "ATTACH DATABASE ((?)) AS [reports]")]
+    [InlineData("ATTACH DATABASE `file:report?mode=memory&hexkey=opaquevalue` AS `reports`", "ATTACH DATABASE ? AS `reports`")]
+    [InlineData("ATTACH DATABASE `file:report``name?mode=memory&key=opaquevalue` AS [reports]", "ATTACH DATABASE ? AS [reports]")]
+    [InlineData(
+        "ATTACH DATABASE (SELECT [filename] AS [source] FROM (SELECT ':memory:' AS [filename])) AS [reports]",
+        "ATTACH DATABASE (SELECT ? AS ? FROM (SELECT ? AS ?)) AS [reports]")]
+    [InlineData(
+        "EXPLAIN ATTACH [file:report?mode=memory&key=opaquevalue] AS [reports]; SELECT [items] FROM [reports]",
+        "EXPLAIN ATTACH ? AS [reports]; SELECT [items] FROM [reports]")]
+    [InlineData(
+        "ATTACH DATABASE (SELECT 1 IN (1, abs(2)) AS nested_name FROM [files]) AS [reports]",
+        "ATTACH DATABASE (SELECT ? IN (?, abs(?)) AS nested_name FROM ?) AS [reports]")]
+    public void GetSanitizedSql_SqliteAttachDelimitedFilename_RedactsFilenameAndPreservesAlias(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.DbQuerySummary, StringComparison.Ordinal);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE opaquevalue AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("EXPLAIN ATTACH opaquevalue AS reports", "EXPLAIN ATTACH ? AS reports")]
+    [InlineData("ATTACH DATABASE database AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DaTAbAsE$filename AS reports", "ATTACH ? AS reports")]
+    [InlineData("ATTACH DATABASE key AS key KEY opaquevalue", "ATTACH DATABASE ? AS key KEY ?")]
+    [InlineData("ATTACH ((/* before */opaquevalue)/* after */) AS reports", "ATTACH ((?)) AS reports")]
+    [InlineData("ATTACH DATABASE t\uFEFF$key AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DATABASE \U0001F4BFfile AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData(
+        "SELECT t\uFEFF$key FROM items; EXPLAIN QUERY PLAN ATTACH dAtAbAsE database$filename AS reports; SELECT opaquevalue FROM items",
+        "SELECT t\uFEFF$key FROM items; EXPLAIN QUERY PLAN ATTACH dAtAbAsE ? AS reports; SELECT opaquevalue FROM items")]
+    public void GetSanitizedSql_SqliteAttachBareFilename_RedactsFilenameAndPreservesAlias(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE private_filename", "ATTACH DATABASE ?")]
+    [InlineData("EXPLAIN ATTACH ((private_filename)/* no alias */)", "EXPLAIN ATTACH ((?))")]
+    [InlineData("ATTACH DATABASE (private_filename-- no alias or closing parenthesis", "ATTACH DATABASE (?")]
+    [InlineData(
+        "ATTACH DATABASE (/* filename */private_filename); SELECT private_filename FROM items WHERE id = 42",
+        "ATTACH DATABASE (?); SELECT private_filename FROM items WHERE id = ?")]
+    [InlineData("ATTACH DATABASE (private_filename; SELECT 1", "ATTACH DATABASE (?; SELECT ?")]
+    public void GetSanitizedSql_SqliteAttachBareFilenameWithoutAlias_RedactsFilename(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE lower(':memory:') AS reports", "ATTACH DATABASE lower(?) AS reports")]
+    [InlineData("ATTACH DATABASE (lower(':memory:')); SELECT 1", "ATTACH DATABASE (lower(?)); SELECT ?")]
+    [InlineData("ATTACH DATABASE CURRENT_TIME AS reports", "ATTACH DATABASE CURRENT_TIME AS reports")]
+    [InlineData("ATTACH DATABASE NULL COLLATE NOCASE AS reports", "ATTACH DATABASE NULL COLLATE NOCASE AS reports")]
+    [InlineData("ATTACH DATABASE .5 AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DATABASE 120/10 AS reports", "ATTACH DATABASE ?/? AS reports")]
+    [InlineData("ATTACH DATABASE 120/abs(10) AS reports", "ATTACH DATABASE ?/abs(?) AS reports")]
+    [InlineData("ATTACH DATABASE 120 / 10 / abs(2) AS reports", "ATTACH DATABASE ? / ? / abs(?) AS reports")]
+    [InlineData("ATTACH DATABASE 120 / .5 AS reports", "ATTACH DATABASE ? / ? AS reports")]
+    [InlineData("ATTACH DATABASE 120 / ? / ABS(2) AS reports", "ATTACH DATABASE ? / ? / ABS(?) AS reports")]
+    [InlineData("ATTACH DATABASE (120 / 10) / abs(2) AS reports", "ATTACH DATABASE (? / ?) / abs(?) AS reports")]
+    [InlineData(
+        "ATTACH DATABASE 120 / (10 / abs(2)) AS reports; SELECT 10 / denom FROM (SELECT 2 AS denom)",
+        "ATTACH DATABASE ? / (? / abs(?)) AS reports; SELECT ? / denom FROM (SELECT ? AS denom)")]
+    [InlineData(
+        "ATTACH DATABASE 120 / (SELECT 10 / denom FROM (SELECT 2 AS denom)) AS reports",
+        "ATTACH DATABASE ? / (SELECT ? / denom FROM (SELECT ? AS denom)) AS reports")]
+    [InlineData("ATTACH DATABASE CASE WHEN 1 THEN ':memory:' ELSE '' END AS reports", "ATTACH DATABASE CASE WHEN ? THEN ? ELSE ? END AS reports")]
+    [InlineData("ATTACH DATABASE x'cafe' AS reports", "ATTACH DATABASE x? AS reports")]
+    [InlineData(
+        "ATTACH (SELECT filename FROM (SELECT ':memory:' AS filename)) AS reports",
+        "ATTACH (SELECT filename FROM (SELECT ? AS filename)) AS reports")]
+    public void GetSanitizedSql_SqliteAttachFilenameExpression_PreservesExpression(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("[files] AS files_alias", "SELECT")]
+    [InlineData("`files` f", "SELECT")]
+    public void GetSanitizedSql_SqliteAttachNestedSelect_RedactedNameDoesNotCaptureAlias(string target, string expectedSummary)
+    {
+        var result = GetSanitizedSql($"ATTACH DATABASE (SELECT name FROM {target}) AS [reports]", SqlDialect.Sqlite);
+
+        Assert.Equal(expectedSummary, result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteBlobLiteral_RedactsValue()
+    {
+        var result = GetSanitizedSql("SELECT X'1234', x'4567'", SqlDialect.Sqlite);
+
+        Assert.Equal("SELECT X?, x?", result.SanitizedSql);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteAttachLongBracketedFilename_PreservesAlias()
+    {
+        var filename = $"file:{new string('a', 130)}'s?mode=memory&key=opaquevalue";
+
+        var result = GetSanitizedSql($"ATTACH DATABASE [{filename}] AS [reports]", SqlDialect.Sqlite);
+
+        Assert.Equal("ATTACH DATABASE ? AS [reports]", result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE @key AS reports", "ATTACH DATABASE ? AS reports")]
+    [InlineData("ATTACH DATABASE ':memory:' AS :key", "ATTACH DATABASE ? AS ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY @key", "ATTACH DATABASE ? AS reports KEY ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY :key", "ATTACH DATABASE ? AS reports KEY ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY $key", "ATTACH DATABASE ? AS reports KEY ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY $app::key(bind)", "ATTACH DATABASE ? AS reports KEY ?")]
+    [InlineData("ATTACH DATABASE (SELECT @key) AS reports", "ATTACH DATABASE (SELECT ?) AS reports")]
+    [InlineData("ATTACH DATABASE \uFEFF$file::key(bind) AS reports", "ATTACH DATABASE \uFEFF? AS reports")]
+    [InlineData("ATTACH DATABASE ':memory:' AS reports KEY \uFEFF$key::value(bind)", "ATTACH DATABASE ? AS reports KEY \uFEFF?")]
+    public void GetSanitizedSql_SqliteAttachWithNamedParameters_PreservesQuery(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("ATTACH DATABASE 'other.db' AS ('reports' || '2026') KEY opaquevalue")]
+    [InlineData("ATTACH DATABASE 'other.db' AS (SELECT 'reports') KEY opaquevalue")]
+    [InlineData("ATTACH DATABASE 'other.db' AS lower('reports') KEY opaquevalue")]
+    [InlineData("ATTACH DATABASE 'other.db' AS (SELECT 'reports' AS key) KEY opaquevalue")]
+    [InlineData("ATTACH DATABASE 'other.db' AS (key) KEY opaquevalue")]
+    public void GetSanitizedSql_SqliteAttachWithExpressionAlias_OmitsQueryDetails(string sql)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(string.Empty, result.SanitizedSql);
+        Assert.Equal(string.Empty, result.DbQuerySummary);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SuppressedSqliteAttach_DoesNotLeaveCredentialInSharedBuffer()
+    {
+        var credential = $"opaque{Guid.NewGuid():N}";
+        var sql = $"ATTACH DATABASE 'other.db' AS ('reports' || '2026') KEY {credential}";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+        var buffer = ArrayPool<char>.Shared.Rent(sql.Length * 2);
+        try
+        {
+            Assert.True(result.SuppressQueryText);
+            Assert.Empty(result.SanitizedSql);
+            Assert.Empty(result.DbQuerySummary);
+            Assert.True(buffer.AsSpan().IndexOf(credential.AsSpan(), StringComparison.Ordinal) < 0);
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(buffer, clearArray: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("PRAGMA key = -1", "PRAGMA key = ?")]
+    [InlineData("PRAGMA key = 1.5", "PRAGMA key = ?")]
+    [InlineData("PRAGMA key = x'cafe'", "PRAGMA key = x?")]
+    [InlineData("PRAGMA key = + /* comment */ 0x2a", "PRAGMA key = ?")]
+    [InlineData("PRAGMA main.rekey(- .5); SELECT key FROM sample", "PRAGMA main.rekey(?); SELECT key FROM sample")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY ?", "ATTACH DATABASE ? AS backup KEY ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY ((?12)); SELECT 1", "ATTACH DATABASE ? AS backup KEY ((?)); SELECT ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY (- /* comment */ 1.5)", "ATTACH DATABASE ? AS backup KEY (?)")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY \U0001F4BFopaquevalue", "ATTACH DATABASE ? AS backup KEY ?")]
+    [InlineData("PRAGMA key\f= example", "PRAGMA key\f= ?")]
+    [InlineData("PRAGMA key(\fexample)", "PRAGMA key(\f?)")]
+    [InlineData("EXPLAIN\fPRAGMA key = example", "EXPLAIN\fPRAGMA key = ?")]
+    [InlineData("\uFEFFPRAGMA key = example", "\uFEFFPRAGMA key = ?")]
+    [InlineData("PRAGMA key \uFEFF= example", "PRAGMA key \uFEFF= ?")]
+    [InlineData("PRAGMA key = \uFEFF example", "PRAGMA key = \uFEFF ?")]
+    [InlineData("PRAGMA main.\uFEFFkey = example", "PRAGMA main.\uFEFFkey = ?")]
+    [InlineData("PRAGMA \"main\".\uFEFFkey = example", "PRAGMA \"main\".\uFEFFkey = ?")]
+    [InlineData("SELECT 1;\uFEFFPRAGMA key = example", "SELECT ?;\uFEFFPRAGMA key = ?")]
+    [InlineData("ATTACH DATABASE 'other.db' AS reports KEY\fexample", "ATTACH DATABASE ? AS reports KEY\f?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS backup KEY opaquevalue", "ATTACH DATABASE ? AS backup KEY ?")]
+    [InlineData("PRAGMA grant . key = opaquevalue", "PRAGMA grant . key = ?")]
+    [InlineData("PRAGMA backup . key(opaquevalue); SELECT key FROM sample", "PRAGMA backup . key(?); SELECT key FROM sample")]
+    public void GetSanitizedSql_SqliteCredentialSeparators_PreserveRedaction(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_SqliteBomInsideIdentifier_PreservesName()
+    {
+        const string tableName = "t\uFEFFable";
+        var sql = $"SELECT * FROM {tableName}";
+
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(sql, result.SanitizedSql);
+        Assert.Equal($"SELECT {tableName}", result.DbQuerySummary);
+    }
+
+    [Theory]
+    [InlineData("PRAGMA \"key\" = opaquevalue", "PRAGMA \"key\" = ?")]
+    [InlineData("PRAGMA main.\"rekey\" = opaquevalue", "PRAGMA main.\"rekey\" = ?")]
+    [InlineData("PRAGMA \"main\".\"hexkey\" = opaquevalue", "PRAGMA \"main\".\"hexkey\" = ?")]
+    [InlineData("PRAGMA 'textkey' = opaquevalue", "PRAGMA ? = ?")]
+    [InlineData("PRAGMA \"key\".\"rekey\" = opaquevalue", "PRAGMA \"key\".\"rekey\" = ?")]
+    [InlineData("PRAGMA 'key'.'rekey' = opaquevalue", "PRAGMA ?.? = ?")]
+    [InlineData("PRAGMA key/*schema*/ . rekey(opaquevalue)", "PRAGMA key . rekey(?)")]
+    [InlineData("PRAGMA [key].rekey = opaquevalue", "PRAGMA [key].rekey = ?")]
+    [InlineData("PRAGMA key . foreign_keys = ON", "PRAGMA key . foreign_keys = ON")]
+    public void GetSanitizedSql_QuotedSqliteKeyPragma_RedactsValue(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+    }
+
+    [Theory]
+    [InlineData("PRAGMA key \"opaquevalue\"", "PRAGMA key ?")]
+    [InlineData("PRAGMA key opaquevalue", "PRAGMA key ?")]
+    [InlineData("PRAGMA \"main\".\"hexkey\" opaquevalue", "PRAGMA \"main\".\"hexkey\" ?")]
+    [InlineData("PRAGMA key; SELECT opaquevalue FROM items", "PRAGMA key; SELECT opaquevalue FROM items")]
+    [InlineData("PRAGMA main.key \"opaque\"\"value\"", "PRAGMA main.key ?")]
+    [InlineData("PRAGMA \"main\"/* qualifier */ . [rekey] [opaquevalue]", "PRAGMA \"main\" . [rekey] ?")]
+    [InlineData("PRAGMA [main].`key` `opaquevalue`", "PRAGMA [main].`key` ?")]
+    [InlineData("PRAGMA 'main'.'key' \"opaquevalue\"", "PRAGMA ?.? ?")]
+    [InlineData("PRAGMA foreign_keys \"opaquevalue\"; SELECT [key]", "PRAGMA foreign_keys ?; SELECT [key]")]
+    [InlineData("PRAGMA main \"rekey\" = opaquevalue", "PRAGMA main ? = ?")]
+    [InlineData("PRAGMA main [rekey](opaquevalue)", "PRAGMA main ?(?)")]
+    [InlineData("PRAGMA main..\"opaquevalue\"", "PRAGMA main..?")]
+    [InlineData("PRAGMA \"main\" . \"opaquevalue", "PRAGMA \"main\" . ?")]
+    [InlineData("PRAGMA \"main\" . \"foreign_keys\"; PRAGMA \"page_size\"", "PRAGMA \"main\" . \"foreign_keys\"; PRAGMA \"page_size\"")]
+    public void GetSanitizedSql_SqlitePragma_RecognizesOnlyQuotedNameComponents(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
+        Assert.False(result.SuppressQueryText);
+    }
+
+    [Theory]
+    [InlineData("EXPLAIN PRAGMA main.\"key\" = example", "EXPLAIN PRAGMA main.\"key\" = ?")]
+    [InlineData("EXPLAIN QUERY PLAN PRAGMA key(example)", "EXPLAIN QUERY PLAN PRAGMA key(?)")]
+    [InlineData(
+        "SELECT 1; EXPLAIN ATTACH DATABASE ':memory:' AS scratch KEY example",
+        "SELECT ?; EXPLAIN ATTACH DATABASE ? AS scratch KEY ?")]
+    [InlineData("EXPLAIN QUERY PLAN SELECT pragma, key FROM items", "EXPLAIN QUERY PLAN SELECT pragma, key FROM items")]
+    [InlineData("SELECT explain, query, plan, pragma, key FROM items", "SELECT explain, query, plan, pragma, key FROM items")]
+    public void GetSanitizedSql_SqliteExplainPrefix_TracksOnlyTheExplainedStatement(string sql, string expected)
+    {
+        var result = GetSanitizedSql(sql, SqlDialect.Sqlite);
+
+        Assert.Equal(expected, result.SanitizedSql);
     }
 
     [Theory]
@@ -198,7 +867,6 @@ public class SqlProcessorTests(ITestOutputHelper output)
 
     [Theory]
     [InlineData("SELECT * FROM Users WHERE Name IN ('carol@example.com', \"Fabrikam (UK)\", \"alice@example.com\", \"x\", \"secret-name\")")]
-    [InlineData("SELECT * FROM Users WHERE Name IN ('a', \"b\\\")c\", 'secret-name')")]
     [InlineData("SELECT * FROM Users WHERE Name IN (1, 2 # don't )\n, 'secret-name')")]
     public void GetSanitizedSql_InClauseLiteralOrCommentContainingCloseParenWithBackslashDialect_SanitizesAllLiterals(string sql)
     {
@@ -213,6 +881,17 @@ public class SqlProcessorTests(ITestOutputHelper output)
         // Control: the same values quoted with single quotes are also sanitized.
         var control = SqlProcessor.GetSanitizedSql(sql.Replace('"', '\''), SqlDialect.MySql);
         Assert.Equal("SELECT * FROM Users WHERE Name IN (?)", control.SanitizedSql);
+    }
+
+    [Fact]
+    public void GetSanitizedSql_InClauseWithAmbiguousMySqlEscape_RedactsRemainder()
+    {
+        var sql = "SELECT * FROM Users WHERE Name IN ('a', \"b\\\")c\", 'opaquevalue')";
+
+        var result = GetSanitizedSql(sql, SqlDialect.MySql);
+
+        Assert.Equal("SELECT * FROM Users WHERE Name IN (?, ?", result.SanitizedSql);
+        Assert.DoesNotContain("opaquevalue", result.SanitizedSql, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -276,7 +955,7 @@ public class SqlProcessorTests(ITestOutputHelper output)
         this.output.WriteLine($"Sanitized: {sqlStatementInfo.SanitizedSql}");
 
         Assert.DoesNotContain("secret-name", sqlStatementInfo.SanitizedSql);
-        Assert.Equal("SELECT * FROM Users WHERE Name IN (?)", sqlStatementInfo.SanitizedSql);
+        Assert.Equal("SELECT * FROM Users WHERE Name IN (?", sqlStatementInfo.SanitizedSql);
     }
 
     [Theory]
@@ -1910,12 +2589,17 @@ public class SqlProcessorTests(ITestOutputHelper output)
 
     [Theory]
     [InlineData(
-        (int)SqlDialect.Default,
+        (int)SqlDialect.Db2,
         "SELECT G'a]secret-name', GX'00410042', UX'00410042', BX'DEADBEEF' FROM SYSIBM.SYSDUMMY1",
         "SELECT G?, GX?, UX?, BX? FROM SYSIBM.SYSDUMMY1")]
-    [InlineData((int)SqlDialect.Default, "VALUES ARRAY[G'a]secret-name', G'b']", "VALUES ARRAY[G?, G?]")]
+    [InlineData((int)SqlDialect.Db2, "VALUES ARRAY[G'a]secret-name', G'b']", "VALUES ARRAY[G?, G?]")]
+    [InlineData((int)SqlDialect.Db2, "VALUES ARRAY[\"apple\", \"banana\"]", "VALUES ARRAY[?, ?]")]
     [InlineData(
-        (int)SqlDialect.Default,
+        (int)SqlDialect.Db2,
+        "SELECT \"apple \"\"pie\"\"\", 'banana' FROM SYSIBM.SYSDUMMY1",
+        "SELECT ?, ? FROM SYSIBM.SYSDUMMY1")]
+    [InlineData(
+        (int)SqlDialect.Db2,
         "/* outer /* inner */ don't */ SELECT 'secret-name' FROM SYSIBM.SYSDUMMY1",
         " SELECT ? FROM SYSIBM.SYSDUMMY1")]
     [InlineData(
@@ -1941,7 +2625,6 @@ public class SqlProcessorTests(ITestOutputHelper output)
     [InlineData((int)SqlDialect.Oracle, "SELECT nq'[customer's secret-name]' FROM dual", "SELECT ? FROM dual")]
     public void GetSanitizedSql_AdditionalDialectForms_SanitizeValues(int dialect, string sql, string expected)
     {
-        // Db2 uses the default preset, including graphic/binary literals and nested comments.
         var result = GetSanitizedSql(sql, (SqlDialect)dialect);
 
         Assert.Equal(expected, result.SanitizedSql);

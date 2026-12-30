@@ -22,40 +22,14 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
     {
         Guard.ThrowIfNull(message);
 
-        var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
-        Message reply;
-        try
-        {
-            reply = this.Inner.Request(message);
-        }
-        catch (Exception ex)
-        {
-            ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
-            throw;
-        }
-
-        ClientChannelInstrumentation.AfterRequestCompleted(reply, telemetryState);
-        return reply;
+        return this.RequestInternal(message, () => this.Inner.Request(message));
     }
 
     Message IRequestChannel.Request(Message message, TimeSpan timeout)
     {
         Guard.ThrowIfNull(message);
 
-        var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
-        Message reply;
-        try
-        {
-            reply = this.Inner.Request(message, timeout);
-        }
-        catch (Exception ex)
-        {
-            ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
-            throw;
-        }
-
-        ClientChannelInstrumentation.AfterRequestCompleted(reply, telemetryState);
-        return reply;
+        return this.RequestInternal(message, () => this.Inner.Request(message, timeout));
     }
 
     IAsyncResult IRequestChannel.BeginRequest(Message message, TimeSpan timeout, AsyncCallback? callback, object? state)
@@ -77,10 +51,10 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
         Guard.ThrowIfNull(result);
 
         var asyncResult = (AsyncResultWithTelemetryState)result;
-        Message reply;
+        Message? reply = null;
         try
         {
-            reply = this.Inner.EndRequest(asyncResult.Inner);
+            asyncResult.EndInInnerContext(() => reply = this.Inner.EndRequest(asyncResult.Inner));
         }
         catch (Exception ex)
         {
@@ -89,19 +63,47 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
         }
 
         ClientChannelInstrumentation.AfterRequestCompleted(reply, asyncResult.TelemetryState);
-        return reply;
+        return reply!;
+    }
+
+    private Message RequestInternal(Message message, Func<Message> request)
+    {
+        Message? reply = null;
+
+        void ExecuteRequest()
+        {
+            var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
+            try
+            {
+                using var suppression = telemetryState.BeginDownstreamSuppression();
+                reply = request();
+            }
+            catch (Exception ex)
+            {
+                ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
+                throw;
+            }
+
+            ClientChannelInstrumentation.AfterRequestCompleted(reply, telemetryState);
+        }
+
+        ClientChannelExecutionContext.RunWithTelemetryRestoration(ExecuteRequest);
+        return reply!;
     }
 
     private IAsyncResult InternalBeginRequest(Message message, Func<AsyncCallback?, object?, IAsyncResult> beginRequestDelegate, AsyncCallback? callback, object? state)
     {
         IAsyncResult? result = null;
+        var callerContext = callback == null ? default : ClientChannelExecutionContext.Capture();
 
-        void ExecuteInChildContext(object? unused)
+        void ExecuteInChildContext()
         {
             var telemetryState = ClientChannelInstrumentation.BeforeSendRequest(message, ((IRequestChannel)this).RemoteAddress?.Uri);
-            var asyncCallback = AsyncResultWithTelemetryState.GetAsyncCallback(callback, telemetryState);
+            var beginInvocation = callback == null ? null : new ClientChannelExecutionContext.BeginInvocation();
+            var asyncCallback = AsyncResultWithTelemetryState.GetAsyncCallback(callback, telemetryState, callerContext, beginInvocation);
             try
             {
+                using var suppression = telemetryState.BeginDownstreamSuppression();
                 result = new AsyncResultWithTelemetryState(beginRequestDelegate(asyncCallback, state), telemetryState);
             }
             catch (Exception ex)
@@ -109,17 +111,14 @@ internal class InstrumentedRequestChannel : InstrumentedChannel<IRequestChannel>
                 ClientChannelInstrumentation.AfterRequestCompleted(null, telemetryState, ex);
                 throw;
             }
+            finally
+            {
+                beginInvocation?.Complete();
+                telemetryState.RestoreOwningContextIfCompleted();
+            }
         }
 
-        var executionContext = ExecutionContext.Capture();
-        if (executionContext == null)
-        {
-            ExecuteInChildContext(null);
-        }
-        else
-        {
-            ExecutionContext.Run(executionContext, ExecuteInChildContext, null);
-        }
+        ClientChannelExecutionContext.RunWithBaggageRestoration(ExecuteInChildContext);
 
         return result!;
     }

@@ -22,11 +22,15 @@ public class TelemetryHttpModule : IHttpModule
     private const string EndRequestHandledContextKey = "__AspnetOpenTelemetryInstrumentationEndRequestHandled__";
 
     private static readonly MethodInfo? OnExecuteRequestStepMethodInfo = typeof(HttpApplication).GetMethod("OnExecuteRequestStep");
+    private static readonly object FirstRequestLock = new();
+    private static volatile bool firstRequestInitialized;
 
     /// <summary>
     /// Gets the <see cref="TelemetryHttpModuleOptions"/> applied to requests processed by the handler.
     /// </summary>
     public static TelemetryHttpModuleOptions Options { get; } = new();
+
+    internal static Action? InitializeBeforeFirstRequest { get; set; }
 
     /// <inheritdoc />
     public void Dispose()
@@ -56,9 +60,43 @@ public class TelemetryHttpModule : IHttpModule
         }
     }
 
+    private static void InitializeFirstRequest()
+    {
+        if (firstRequestInitialized)
+        {
+            return;
+        }
+
+        lock (FirstRequestLock)
+        {
+            if (firstRequestInitialized)
+            {
+                return;
+            }
+
+            try
+            {
+                InitializeBeforeFirstRequest?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                AspNetTelemetryEventSource.Log.CallbackException(null, nameof(InitializeBeforeFirstRequest), ex);
+            }
+            finally
+            {
+                // A request thread abort must not replay the failed initialization on future requests.
+                firstRequestInitialized = true;
+            }
+        }
+    }
+
     private void Application_BeginRequest(object sender, EventArgs e)
     {
         AspNetTelemetryEventSource.Log.TraceCallback("Application_BeginRequest");
+
+        // All requests pass this gate before dispatch. Run initialization separately from
+        // ActivityHelper so no application enrichment runs while the gate is held.
+        InitializeFirstRequest();
         ActivityHelper.StartAspNetActivity(Options.TextMapPropagator, new HttpContextWrapper(((HttpApplication)sender).Context), Options.OnRequestStartedCallback);
     }
 

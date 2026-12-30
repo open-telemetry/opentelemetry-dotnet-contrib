@@ -1,11 +1,14 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Tests;
+using OpenTelemetry.Trace;
+using StatusCode = Grpc.Core.StatusCode;
 
 namespace OpenTelemetry.Instrumentation.GrpcCore.Tests;
 
@@ -147,6 +150,29 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         }
     }
 
+    [Theory]
+    [InlineData(FoobarService.UnaryMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.UnaryMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.ClientStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.ClientStreamingMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.ServerStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.ServerStreamingMethod, StatusCode.InvalidArgument)]
+    [InlineData(FoobarService.DuplexStreamingMethod, StatusCode.Internal)]
+    [InlineData(FoobarService.DuplexStreamingMethod, StatusCode.InvalidArgument)]
+    public async Task ServerHandlerRecordsAssignedStatusOnNormalReturn(string method, StatusCode status)
+    {
+        Func<Foobar.FoobarClient, Metadata?, Task> invoke = method switch
+        {
+            FoobarService.UnaryMethod => FoobarService.MakeUnaryAsyncRequest,
+            FoobarService.ClientStreamingMethod => FoobarService.MakeClientStreamingRequest,
+            FoobarService.ServerStreamingMethod => FoobarService.MakeServerStreamingRequest,
+            FoobarService.DuplexStreamingMethod => FoobarService.MakeDuplexStreamingRequest,
+            _ => throw new ArgumentOutOfRangeException(nameof(method)),
+        };
+
+        await TestHandlerFailure(invoke, method, statusCode: status, returnWithStatus: true);
+    }
+
     /// <summary>
     /// Validates that baggage extracted from the request headers is only
     /// visible to the RPC it was sent with and does not overwrite the baggage
@@ -186,6 +212,171 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         Assert.NotNull(activityListener.Activity);
         Assert.Equal("from-the-caller", tenantSeenByHandler);
         Assert.Null(Baggage.GetBaggage("tenant"));
+    }
+
+    [Fact]
+    public async Task UnaryServerHandlerKeepsItsBaggageWhenTheRequestHasNoBaggage()
+    {
+        const string Key = "handler-value";
+        var previous = Baggage.Current;
+        Baggage.Current = default;
+        try
+        {
+            // The newer SDK's isolated baggage flow deliberately hides a child's writes.
+            await SetHandlerBaggageAsync();
+            var expectedInHandler = Baggage.GetBaggage(Key);
+            Baggage.ClearBaggage();
+
+            var testTags = new TestActivityTags();
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                Propagator = new BaggagePropagator(),
+                AdditionalTags = testTags.Tags,
+            });
+            using var listener = new InterceptorActivityListener(testTags);
+
+            var request = new NonProtobufPayload();
+            await interceptor.UnaryServerHandler(
+                request,
+                new TestServerCallContext([]),
+                async (message, _) =>
+                {
+                    await SetHandlerBaggageAsync();
+                    Assert.Equal(expectedInHandler, Baggage.GetBaggage(Key));
+                    return message;
+                });
+
+            Assert.Null(Baggage.GetBaggage(Key));
+            await interceptor.UnaryServerHandler(
+                request,
+                new TestServerCallContext([]),
+                static (message, _) =>
+                {
+                    Assert.Null(Baggage.GetBaggage(Key));
+                    return Task.FromResult(message);
+                });
+        }
+        finally
+        {
+            Baggage.Current = previous;
+        }
+
+        static async Task SetHandlerBaggageAsync()
+        {
+            await Task.Yield();
+            Baggage.SetBaggage(Key, "local");
+        }
+    }
+
+    [Fact]
+    public async Task UnaryServerHandlerUsesIncomingContextWithAnAmbientActivityAndBaggage()
+    {
+        using var ambient = new Activity("ambient").SetIdFormat(ActivityIdFormat.W3C).Start();
+        var previousBaggage = Baggage.Current;
+        Baggage.SetBaggage("origin", "ambient");
+        try
+        {
+            var remote = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+            var headers = new Metadata { { "baggage", "origin=remote" } };
+            new TraceContextPropagator().Inject(
+                new PropagationContext(remote, default),
+                headers,
+                static (metadata, key, value) => metadata.Add(key, value));
+
+            var testTags = new TestActivityTags();
+            var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+            {
+                Propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]),
+                AdditionalTags = testTags.Tags,
+            });
+            using var listener = new InterceptorActivityListener(testTags);
+
+            await interceptor.UnaryServerHandler(
+                new NonProtobufPayload(),
+                new TestServerCallContext(headers),
+                (message, _) =>
+                {
+                    Assert.Equal("remote", Baggage.GetBaggage("origin"));
+                    return Task.FromResult(message);
+                });
+
+            Assert.NotNull(listener.Activity);
+            Assert.Equal(remote.TraceId, listener.Activity.TraceId);
+            Assert.Equal(remote.SpanId, listener.Activity.ParentSpanId);
+            Assert.Same(ambient, Activity.Current);
+            Assert.Equal("ambient", Baggage.GetBaggage("origin"));
+        }
+        finally
+        {
+            Baggage.Current = previousBaggage;
+        }
+    }
+
+    [Fact]
+    public async Task UnaryServerHandlersForTheSameCallKeepTheirLocalParentAndBaggage()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions
+        {
+            Propagator = new CompositeTextMapPropagator([new TraceContextPropagator(), new BaggagePropagator()]),
+            AdditionalTags = testTags.Tags,
+        });
+        using var listener = new InterceptorActivityListener(testTags);
+        var headers = new Metadata
+        {
+            { "traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01" },
+            { "baggage", "origin=remote" },
+        };
+
+        await interceptor.UnaryServerHandler(
+            new NonProtobufPayload(),
+            new TestServerCallContext(headers),
+            async (message, context) =>
+            {
+                var parent = Activity.Current;
+                Assert.NotNull(parent);
+                Baggage.SetBaggage("origin", "outer");
+                var result = await interceptor.UnaryServerHandler(
+                    message,
+                    context,
+                    static (nested, _) =>
+                    {
+                        Assert.Equal("outer", Baggage.GetBaggage("origin"));
+                        return Task.FromResult(nested);
+                    });
+
+                Assert.NotNull(listener.Activity);
+                Assert.Equal(parent.SpanId, listener.Activity.ParentSpanId);
+                return result;
+            });
+    }
+
+    /// <summary>
+    /// Validates the name of the activity that a call starts for its method.
+    /// </summary>
+    /// <param name="method">The method name.</param>
+    /// <param name="expectedOperationName">The expected activity name.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData(null, GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("//Service/other", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other/", GrpcTagHelper.RpcSystemGrpc)]
+    [InlineData("/Service/other", "Service/other")]
+    public async Task UnaryServerHandlerStartsActivityNamedForMethod(string? method, string expectedOperationName)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], method),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        var activity = activityListener.Activity;
+        Assert.NotNull(activity);
+        Assert.Equal(expectedOperationName, activity.OperationName);
     }
 
     /// <summary>
@@ -306,16 +497,67 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
     }
 
     /// <summary>
+    /// Validates that the RPC and server attributes of a unary call are available to the sampler.
+    /// </summary>
+    /// <returns>A task.</returns>
+    [Fact]
+    public async Task UnaryServerHandlerProvidesSamplingTagsAtCreation()
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+
+        List<SamplingParameters> samplingParameters = [];
+        using var tracerProvider = GrpcCoreClientInterceptorTests.CreateTracerProvider(testTags, samplingParameters);
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], host: "example.com:50051"),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        GrpcCoreClientInterceptorTests.ValidateSamplingTags(Assert.Single(samplingParameters), activityListener.Activity, FoobarService.UnaryMethod, "example.com", 50051);
+    }
+
+    /// <summary>
+    /// Validates the server attributes set from the host the client used to reach the server.
+    /// </summary>
+    /// <param name="host">The host the client used to reach the server.</param>
+    /// <param name="expectedServerAddress">The expected server address.</param>
+    /// <param name="expectedServerPort">The expected server port, if any.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData("example.com:80", "example.com", 80)]
+    [InlineData("example.com", "example.com", null)]
+    [InlineData("[2001:db8::1]:50051", "2001:db8::1", 50051)]
+    public async Task UnaryServerHandlerSetsServerAttributesFromHost(string host, string expectedServerAddress, int? expectedServerPort)
+    {
+        var testTags = new TestActivityTags();
+        var interceptor = new ServerTracingInterceptor(new ServerTracingInterceptorOptions { AdditionalTags = testTags.Tags });
+        using var activityListener = new InterceptorActivityListener(testTags);
+
+        await interceptor.UnaryServerHandler(
+            FoobarService.DefaultRequestMessage,
+            new TestServerCallContext([], host: host),
+            (request, context) => Task.FromResult(FoobarService.DefaultResponseMessage));
+
+        GrpcCoreClientInterceptorTests.ValidateServerAttributes(activityListener.Activity, expectedServerAddress, expectedServerPort);
+    }
+
+    /// <summary>
     /// A common method to test server interceptor handler failure.
     /// </summary>
     /// <param name="clientRequestFunc">The specific client request function.</param>
     /// <param name="expectedMethodName">The expected gRPC method name.</param>
     /// <param name="additionalMetadata">The additional metadata, if any.</param>
+    /// <param name="statusCode">The failure status code sent by the server.</param>
+    /// <param name="returnWithStatus">Whether the handler returns normally with the failure status.</param>
     /// <returns>A Task.</returns>
     private static async Task TestHandlerFailure(
         Func<Foobar.FoobarClient, Metadata?, Task> clientRequestFunc,
         string expectedMethodName,
-        Metadata? additionalMetadata = null)
+        Metadata? additionalMetadata = null,
+        StatusCode statusCode = StatusCode.ResourceExhausted,
+        bool returnWithStatus = false)
     {
         // starts the server with the server interceptor
         var testTags = new TestActivityTags();
@@ -323,27 +565,37 @@ public class GrpcCoreServerInterceptorTests(WeaverFixture weaver, ITestOutputHel
         using var server = FoobarService.Start(new ServerTracingInterceptor(interceptorOptions));
 
         using var activityListener = new InterceptorActivityListener(testTags);
-        var client = FoobarService.ConstructRpcClient(
-            server.Target,
-            additionalMetadata:
-            [
-                new Metadata.Entry("traceparent", FoobarService.DefaultTraceparentWithSampling),
-                new Metadata.Entry(FoobarService.RequestHeaderFailWithStatusCode, StatusCode.ResourceExhausted.ToString()),
-                new Metadata.Entry(FoobarService.RequestHeaderErrorDescription, "fubar"),
-            ]);
+        var metadata = new Metadata
+        {
+            { "traceparent", FoobarService.DefaultTraceparentWithSampling },
+            { FoobarService.RequestHeaderFailWithStatusCode, statusCode.ToString() },
+            { FoobarService.RequestHeaderErrorDescription, "fubar" },
+        };
+        if (returnWithStatus)
+        {
+            metadata.Add(FoobarService.RequestHeaderReturnWithStatusCode, "true");
+        }
 
-        await Assert.ThrowsAsync<RpcException>(async () => await clientRequestFunc(client, additionalMetadata).ConfigureAwait(false));
+        var client = FoobarService.ConstructRpcClient(server.Target, additionalMetadata: metadata);
+        var exception = await Assert.ThrowsAsync<RpcException>(
+            async () => await clientRequestFunc(client, additionalMetadata).ConfigureAwait(false));
+        Assert.Equal(statusCode, exception.StatusCode);
 
         var activity = activityListener.Activity;
 
         GrpcCoreClientInterceptorTests.ValidateCommonActivityTags(
             activity,
             expectedMethodName,
-            StatusCode.ResourceExhausted,
+            statusCode,
             interceptorOptions.RecordMessageEvents,
-            interceptorOptions.RecordException);
+            recordedExceptions: !returnWithStatus);
 
         Assert.NotNull(activity);
+        if (returnWithStatus)
+        {
+            Assert.Empty(activity.Events);
+        }
+
         Assert.Equal(FoobarService.DefaultParentFromTraceparentHeader.SpanId, activity.ParentSpanId);
     }
 

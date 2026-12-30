@@ -17,7 +17,7 @@ namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
 /// <summary>
 /// An <see cref="IDispatchMessageInspector"/> implementation which adds telemetry to incoming requests.
 /// </summary>
-internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
+internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector, ICallContextInitializer
 {
     private readonly IDictionary<string, ActionMetadata> actionMappings;
 
@@ -64,6 +64,10 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
                 operationName: action);
         }
 
+        // WCF can resume the receive pump or switch execution contexts before invoking the operation.
+        // Carry request telemetry in the operation context and restore the dispatcher's ambient state.
+        using var scope = new WcfOperationContext.Scope(Activity.Current, WcfOperationContext.CurrentBaggageSlot);
+
         if (!ctx.ActivityContext.IsValid())
         {
             // The request has no trace context. Clear Activity.Current so that StartActivity does not use it as the parent.
@@ -81,6 +85,13 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
 
         if (activity != null)
         {
+            var baggage = textMapPropagator is TraceContextPropagator ? Baggage.Current : ctx.Baggage;
+
+            // Older OpenTelemetry.Api versions mutate the existing baggage holder.
+            // Detach it so the request receives its own holder.
+            WcfOperationContext.CurrentBaggageSlot = null;
+            Baggage.Current = baggage;
+
             if (!string.IsNullOrEmpty(action))
             {
                 activity.DisplayName = action;
@@ -93,7 +104,7 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
                     activity.SetTag(WcfInstrumentationConstants.AttributeSoapMessageVersion, request.Version.ToString());
                 }
 
-                if (options?.Enrich is { } enrich)
+                if (options.Enrich is { } enrich)
                 {
                     try
                     {
@@ -105,26 +116,25 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
                     }
                 }
             }
-
-            if (textMapPropagator is not TraceContextPropagator)
-            {
-                Baggage.Current = ctx.Baggage;
-            }
         }
 
-        if (options?.RecordException == true)
+        if (activity == null && !options.RecordException)
         {
-            OperationContext.Current?.Extensions.Add(new WcfOperationContext(activity));
+            return null;
         }
 
-        return activity;
+        var context = new WcfOperationContext(activity, WcfOperationContext.CurrentBaggageSlot);
+        OperationContext.Current?.Extensions.Add(context);
+        return context;
     }
 
     /// <inheritdoc/>
     public void BeforeSendReply(ref Message reply, object? correlationState)
     {
-        if (correlationState is Activity activity)
+        if (correlationState is WcfOperationContext { Activity: { } activity } context)
         {
+            using var scope = context.Enter(completing: true);
+
             if (activity.IsAllDataRequested && reply != null)
             {
                 var options = WcfInstrumentationActivitySource.Options;
@@ -165,11 +175,23 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
             }
 
             activity.Stop();
+        }
+    }
 
-            if (Propagators.DefaultTextMapPropagator is not TraceContextPropagator)
-            {
-                Baggage.Current = default;
-            }
+    object? ICallContextInitializer.BeforeInvoke(
+        InstanceContext instanceContext,
+        IClientChannel channel,
+        Message message)
+    {
+        var context = OperationContext.Current?.Extensions.Find<WcfOperationContext>();
+        return context?.Activity == null ? null : context.Enter();
+    }
+
+    void ICallContextInitializer.AfterInvoke(object? correlationState)
+    {
+        if (correlationState is WcfOperationContext.Scope scope)
+        {
+            scope.Dispose();
         }
     }
 
@@ -192,26 +214,10 @@ internal class TelemetryDispatchMessageInspector : IDispatchMessageInspector
         Message request,
         IClientChannel channel)
     {
-        var tags = new List<KeyValuePair<string, object?>>();
-
-        if (options.EmitOldRpcAttributes)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcSystem, WcfInstrumentationConstants.WcfSystemValue));
-            tags.Add(new(SemanticConventions.AttributeRpcService, actionMetadata.ContractName));
-
-            if (!options.EmitNewRpcAttributes)
-            {
-                tags.Add(new(SemanticConventions.AttributeRpcMethod, actionMetadata.OperationName));
-            }
-        }
-
-        if (options.EmitNewRpcAttributes)
-        {
-            tags.Add(new(SemanticConventions.AttributeRpcMethod, WcfInstrumentationConstants.GetRpcMethod(actionMetadata.ContractName, actionMetadata.OperationName)));
-            tags.Add(new(SemanticConventions.AttributeRpcSystemName, WcfInstrumentationConstants.WcfSystemValue));
-        }
-
         var localAddressUri = channel.LocalAddress?.Uri;
+        var tags = new List<KeyValuePair<string, object?>>(WcfRpcTagHelper.DefaultTagCapacity);
+        WcfRpcTagHelper.AddRpcTags(tags, options, actionMetadata);
+
         if (localAddressUri != null)
         {
             var port = PortTelemetryHelper.GetBoxedPort(localAddressUri.Port, cacheValue: true);

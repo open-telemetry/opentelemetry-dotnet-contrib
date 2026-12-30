@@ -9,8 +9,8 @@ internal sealed class InstrumentedDuplexSessionChannel : InstrumentedDuplexChann
 {
     private readonly IDuplexSessionChannel inner;
 
-    public InstrumentedDuplexSessionChannel(IDuplexSessionChannel inner, TimeSpan telemetryTimeout)
-        : base(inner, telemetryTimeout)
+    public InstrumentedDuplexSessionChannel(IDuplexSessionChannel inner, TimeSpan telemetryTimeout, object replyCorrelationScope)
+        : base(inner, telemetryTimeout, replyCorrelationScope)
     {
         this.inner = inner;
     }

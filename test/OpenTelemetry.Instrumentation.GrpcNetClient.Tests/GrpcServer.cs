@@ -14,7 +14,15 @@ namespace OpenTelemetry.Instrumentation.Grpc.Tests;
 internal sealed class GrpcServer<TService> : IAsyncDisposable
     where TService : class
 {
+    private readonly string? pathBase;
+    private readonly string? routeGroup;
     private IHost? host;
+
+    public GrpcServer(string? pathBase = null, string? routeGroup = null)
+    {
+        this.pathBase = pathBase;
+        this.routeGroup = routeGroup;
+    }
 
     public Uri Address
     {
@@ -89,7 +97,7 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
                 // Setup a HTTP/2 endpoint without TLS
                 webBuilder
                     .ConfigureKestrel(options => options.ListenLocalhost(port, o => o.Protocols = HttpProtocols.Http2))
-                    .UseStartup<Startup>();
+                    .UseStartup(_ => new Startup(this.pathBase, this.routeGroup));
             });
 
         return hostBuilder.Build();
@@ -97,15 +105,36 @@ internal sealed class GrpcServer<TService> : IAsyncDisposable
 
     private class Startup
     {
+        private readonly string? pathBase;
+        private readonly string? routeGroup;
+
+        public Startup(string? pathBase, string? routeGroup)
+        {
+            this.pathBase = pathBase;
+            this.routeGroup = routeGroup;
+        }
+
         public void ConfigureServices(IServiceCollection services) => services.AddGrpc();
 
         public void Configure(IApplicationBuilder app)
         {
+            if (this.pathBase != null)
+            {
+                app.UsePathBase(this.pathBase);
+            }
+
             app.UseRouting();
 
             app.UseEndpoints(endpoints =>
             {
-                endpoints.MapGrpcService<TService>();
+                if (this.routeGroup != null)
+                {
+                    endpoints.MapGroup(this.routeGroup).MapGrpcService<TService>();
+                }
+                else
+                {
+                    endpoints.MapGrpcService<TService>();
+                }
             });
         }
     }

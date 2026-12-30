@@ -20,12 +20,18 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$([MSBuild]::GetTargetFrameworkIdentifier(`$(TargetFramework)`))' == '.NETCoreApp'">
-    <PackageReference Include="System.Security.Cryptography.Xml" VersionOverride="10.0.15" />
+    <PackageReference Include="System.Security.Cryptography.Xml" VersionOverride="10.0.16" />
     <PackageReference Include="System.ServiceModel.Http" />
     <PackageReference Include="System.ServiceModel.NetTcp" />
   </ItemGroup>
 
   <ItemGroup>
+    <!--
+      TODO: Remove this reference once the SSH.NET dependency from Testcontainers
+      requires a patched Microsoft.Bcl.Cryptography version on .NET Framework.
+      Fixes https://github.com/advisories/GHSA-jhxf-6qff-p2jg
+    -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Condition="'$(TargetFrameworkIdentifier)' == '.NETFramework'" />
     <PackageReference Include="OpenTelemetry.Exporter.InMemory" />
     <PackageReference Include="Testcontainers" />
   </ItemGroup>

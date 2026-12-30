@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.ServiceModel;
 using System.ServiceModel.Channels;
 
 namespace OpenTelemetry.Instrumentation.Wcf.Implementation;
@@ -11,12 +12,13 @@ internal static class RequestTelemetryStateTracker
     // later than that (e.g. an infinite WCF timeout); the timer then fires early and OnTimer re-arms it.
     private const long MaxTimerDueIn = 0xFFFFFFFE;
 
-    private static readonly Dictionary<string, Entry> OutstandingRequestStates = [];
+    private static readonly Dictionary<CorrelationKey, Entry> OutstandingRequestStates = [];
     private static readonly SortedSet<EntryTimeoutProperties> TimeoutQueue = [];
-    private static readonly Dictionary<object, HashSet<string>> RequestsByOwner = [];
+    private static readonly Dictionary<object, HashSet<CorrelationKey>> RequestsByOwner = [];
     private static readonly Lock Sync = new();
-    private static readonly Timer Timer = new(OnTimer);
+    private static readonly Timer Timer = CreateTimer(OnTimer);
     private static long currentTimerDueAt = Timeout.Infinite;
+    private static long nextRegistrationOrder;
 
     public static void PushTelemetryState(Message request, RequestTelemetryState telemetryState, TimeSpan timeout, Action<RequestTelemetryState> timeoutCallback)
     {
@@ -24,23 +26,34 @@ internal static class RequestTelemetryStateTracker
         if (messageId != null)
         {
             telemetryState.MessageId = messageId;
+            var key = new CorrelationKey(telemetryState.ReplyCorrelationScope, messageId);
             var expiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)timeout.TotalMilliseconds;
-            var timeoutProps = new EntryTimeoutProperties(messageId, expiresAt, timeoutCallback);
-            var entry = new Entry(telemetryState, timeoutProps);
             lock (Sync)
             {
-                OutstandingRequestStates.Add(messageId, entry);
+                var timeoutProps = new EntryTimeoutProperties(key, expiresAt, nextRegistrationOrder++, timeoutCallback);
+                var entry = new Entry(telemetryState, timeoutProps);
+                OutstandingRequestStates.Add(key, entry);
                 TimeoutQueue.Add(timeoutProps);
-                AddToOwnerIndex(messageId, telemetryState.Owner);
+                AddToOwnerIndex(key, telemetryState.Owner);
                 SetTimerEarlierIfNeeded(expiresAt);
             }
         }
     }
 
-    public static RequestTelemetryState? PopTelemetryState(Message reply)
+    public static RequestTelemetryState? PopTelemetryState(Message reply, object replyCorrelationScope)
     {
-        var relatesTo = reply?.Headers.RelatesTo?.ToString();
-        return relatesTo == null ? null : PopTelemetryState(relatesTo);
+        string? relatesTo;
+        try
+        {
+            relatesTo = reply?.Headers.RelatesTo?.ToString();
+        }
+        catch (MessageHeaderException)
+        {
+            // Let WCF handle an invalid or ambiguous reply header.
+            return null;
+        }
+
+        return relatesTo == null ? null : PopTelemetryState(new CorrelationKey(replyCorrelationScope, relatesTo));
     }
 
     public static List<RequestTelemetryState> RemoveTelemetryStates(object owner)
@@ -50,15 +63,15 @@ internal static class RequestTelemetryStateTracker
         lock (Sync)
         {
             // Only the requests of this owner are visited, regardless of how many are outstanding overall.
-            if (RequestsByOwner.TryGetValue(owner, out var messageIds))
+            if (RequestsByOwner.TryGetValue(owner, out var keys))
             {
                 RequestsByOwner.Remove(owner);
 
-                foreach (var messageId in messageIds)
+                foreach (var key in keys)
                 {
-                    var entry = OutstandingRequestStates[messageId];
+                    var entry = OutstandingRequestStates[key];
 
-                    OutstandingRequestStates.Remove(messageId);
+                    OutstandingRequestStates.Remove(key);
                     TimeoutQueue.Remove(entry.TimeoutProperties);
                     removed.Add(entry.State);
                 }
@@ -68,36 +81,49 @@ internal static class RequestTelemetryStateTracker
         return removed;
     }
 
-    public static void RemoveTelemetryState(RequestTelemetryState? telemetryState)
+    public static void RemoveTelemetryState(RequestTelemetryState telemetryState)
     {
-        var messageId = telemetryState?.MessageId;
-        if (messageId == null)
+        if (telemetryState.MessageId is not { } messageId)
         {
             return;
         }
 
+        var key = new CorrelationKey(telemetryState.ReplyCorrelationScope, messageId);
         lock (Sync)
         {
-            // Only remove the entry if it still belongs to this state: a reply may have popped it
-            // already, and a later request could reuse the id.
-            if (OutstandingRequestStates.TryGetValue(messageId, out var entry)
+            // A reply may have removed the entry already, and a later request could reuse the ID.
+            if (OutstandingRequestStates.TryGetValue(key, out var entry)
                 && ReferenceEquals(entry.State, telemetryState))
             {
-                RemoveEntry(messageId, entry);
+                RemoveEntry(key, entry);
             }
         }
     }
 
-    private static RequestTelemetryState? PopTelemetryState(string messageId)
+    internal static Timer CreateTimer(TimerCallback callback)
+    {
+        // A Timer captures ExecutionContext when it is constructed. Static initialization can occur
+        // while the first request's activity and instrumentation suppression are current.
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            return new Timer(callback);
+        }
+
+        using var flowControl = ExecutionContext.SuppressFlow();
+        return new Timer(callback);
+    }
+
+    private static RequestTelemetryState? PopTelemetryState(CorrelationKey key)
     {
         lock (Sync)
         {
-            if (OutstandingRequestStates.TryGetValue(messageId, out var entry))
+            if (OutstandingRequestStates.TryGetValue(key, out var entry))
             {
-                RemoveEntry(messageId, entry);
+                RemoveEntry(key, entry);
+                return entry.State;
             }
 
-            return entry?.State;
+            return null;
         }
     }
 
@@ -126,7 +152,7 @@ internal static class RequestTelemetryStateTracker
                 {
                     timedOutEntries ??= [];
 
-                    timedOutEntries.Add(new(entryTimeoutProps, OutstandingRequestStates[entryTimeoutProps.MessageId]));
+                    timedOutEntries.Add(new(entryTimeoutProps, OutstandingRequestStates[entryTimeoutProps.Key]));
                 }
                 else
                 {
@@ -137,7 +163,7 @@ internal static class RequestTelemetryStateTracker
 
             foreach (var entry in timedOutEntries ?? Enumerable.Empty<Tuple<EntryTimeoutProperties, Entry>>())
             {
-                RemoveEntry(entry.Item1.MessageId, entry.Item2);
+                RemoveEntry(entry.Item1.Key, entry.Item2);
             }
 
             // when there's no more outstanding requests we set time timer to infinite, effectively disabling it until another request arrives
@@ -162,31 +188,31 @@ internal static class RequestTelemetryStateTracker
         }
     }
 
-    private static void AddToOwnerIndex(string messageId, object? owner)
+    private static void AddToOwnerIndex(CorrelationKey key, object? owner)
     {
         if (owner == null)
         {
             return;
         }
 
-        if (!RequestsByOwner.TryGetValue(owner, out var messageIds))
+        if (!RequestsByOwner.TryGetValue(owner, out var keys))
         {
-            RequestsByOwner[owner] = messageIds = [];
+            RequestsByOwner[owner] = keys = [];
         }
 
-        messageIds.Add(messageId);
+        keys.Add(key);
     }
 
-    private static void RemoveEntry(string messageId, Entry entry)
+    private static void RemoveEntry(CorrelationKey key, Entry entry)
     {
-        OutstandingRequestStates.Remove(messageId);
+        OutstandingRequestStates.Remove(key);
         TimeoutQueue.Remove(entry.TimeoutProperties);
 
         var owner = entry.State.Owner;
-        if (owner != null && RequestsByOwner.TryGetValue(owner, out var messageIds))
+        if (owner != null && RequestsByOwner.TryGetValue(owner, out var keys))
         {
-            messageIds.Remove(messageId);
-            if (messageIds.Count == 0)
+            keys.Remove(key);
+            if (keys.Count == 0)
             {
                 RequestsByOwner.Remove(owner);
             }
@@ -219,6 +245,17 @@ internal static class RequestTelemetryStateTracker
         currentTimerDueAt = dueAt;
     }
 
+    private readonly struct CorrelationKey(object? scope, string messageId) : IEquatable<CorrelationKey>
+    {
+        private readonly (object? Scope, string MessageId) value = (scope, messageId);
+
+        public bool Equals(CorrelationKey other) => this.value.Equals(other.value);
+
+        public override bool Equals(object? obj) => obj is CorrelationKey other && this.Equals(other);
+
+        public override int GetHashCode() => this.value.GetHashCode();
+    }
+
     private class Entry
     {
         public readonly RequestTelemetryState State;
@@ -233,14 +270,17 @@ internal static class RequestTelemetryStateTracker
 
     private class EntryTimeoutProperties : IComparable
     {
-        public readonly string MessageId;
+        public readonly CorrelationKey Key;
         public readonly long ExpiresAt;
         public readonly Action<RequestTelemetryState> TimeoutCallback;
 
-        public EntryTimeoutProperties(string messageId, long expiresAt, Action<RequestTelemetryState> timeoutCallback)
+        private readonly long registrationOrder;
+
+        public EntryTimeoutProperties(CorrelationKey key, long expiresAt, long registrationOrder, Action<RequestTelemetryState> timeoutCallback)
         {
-            this.MessageId = messageId;
+            this.Key = key;
             this.ExpiresAt = expiresAt;
+            this.registrationOrder = registrationOrder;
             this.TimeoutCallback = timeoutCallback;
         }
 
@@ -251,13 +291,9 @@ internal static class RequestTelemetryStateTracker
                 return 1;
             }
 
+            // Different scopes can have the same message ID and expiry.
             var result = this.ExpiresAt.CompareTo(other.ExpiresAt);
-            if (result == 0)
-            {
-                result = string.Compare(this.MessageId, other.MessageId, StringComparison.Ordinal);
-            }
-
-            return result;
+            return result != 0 ? result : this.registrationOrder.CompareTo(other.registrationOrder);
         }
     }
 }

@@ -2,11 +2,23 @@
 
 ## Unreleased
 
+## 1.22.0-beta.1
+
+Released 2026-Dec-18
+
 * **Breaking Change**: Update to version
   [1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md)
   of the Semantic Conventions for gRPC. The `rpc.response.status_code`
   attribute is renamed to `rpc.status_code`.
   ([#6071](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6071))
+
+* Fixed `rpc.method` and the span name for a method path that is not in the
+  `/service/method` form. They are now `_OTHER` and `grpc`, and
+  `rpc.method_original` has the method name.
+  ([#6109](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6109))
+
+* Updated OpenTelemetry core component version(s) to `1.22.0`.
+  ([#6228](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6228))
 
 ## 1.21.0-beta.1
 

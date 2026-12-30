@@ -30,6 +30,18 @@ internal static class ConfluentKafkaCommon
     /// </summary>
     internal const int MaxMessageKeyLength = 256;
 
+    /// <summary>
+    /// The maximum number of characters of a Kafka topic name. Longer names are not recorded
+    /// in the <c>messaging.destination.name</c> attribute or in the span name.
+    /// </summary>
+    internal const int MaxTopicNameLength = 249;
+
+    /// <summary>
+    /// The maximum number of characters of a cluster id recorded in the
+    /// <c>kafka.cluster.id</c> attribute. Longer cluster ids are ignored.
+    /// </summary>
+    internal const int MaxClusterIdLength = 256;
+
     // messaging.operation.name values (system-specific operation names).
     internal const string SendOperationName = "send";
     internal const string PollOperationName = "poll";
@@ -124,6 +136,40 @@ internal static class ConfluentKafkaCommon
         _ => null,
     };
 
+    /// <summary>
+    /// Determines whether a topic name passed to a producer is too long to be the name of a Kafka topic.
+    /// </summary>
+    /// <param name="topic">The topic name, which may be <see langword="null"/>.</param>
+    /// <remarks>
+    /// The topic is chosen by the caller and is seen by the instrumentation before the Kafka
+    /// client has validated it, so it is untrusted input: without a bound, every metric point
+    /// and span would pin the full-size string in memory, even though Kafka rejects the name.
+    /// Such a name is omitted rather than truncated, so that each rejected name does not
+    /// create a new metric point.
+    /// </remarks>
+    /// <returns>
+    /// <see langword="true"/> when <paramref name="topic"/> is longer than
+    /// <see cref="MaxTopicNameLength"/> and must not be recorded; otherwise, <see langword="false"/>.
+    /// </returns>
+    internal static bool IsTopicNameTooLong(string? topic) => topic?.Length > MaxTopicNameLength;
+
+    /// <summary>
+    /// Validates a cluster id reported by a broker before it is cached and recorded on spans.
+    /// </summary>
+    /// <param name="clusterId">The cluster id reported by the broker, which may be <see langword="null"/>.</param>
+    /// <remarks>
+    /// The cluster id is cached for the lifetime of the process and recorded on every span, so a
+    /// very long value would make every batch of spans too large to export. Kafka generates
+    /// 22-character cluster ids. Unlike a message key, an identifier is not meaningful when
+    /// truncated, so a longer value is ignored instead.
+    /// </remarks>
+    /// <returns>
+    /// <paramref name="clusterId"/>, or <see langword="null"/> when it is absent or longer than
+    /// <see cref="MaxClusterIdLength"/>, in which case the attribute must be omitted.
+    /// </returns>
+    internal static string? ValidateClusterId(string? clusterId) =>
+        clusterId is { Length: <= MaxClusterIdLength } ? clusterId : null;
+
     private static string TruncateMessageKey(string value)
     {
         if (value.Length <= MaxMessageKeyLength)
@@ -149,7 +195,7 @@ internal static class ConfluentKafkaCommon
         {
             using var admin = new DependentAdminClientBuilder(handle).Build();
             var result = await admin.DescribeClusterAsync(new DescribeClusterOptions { RequestTimeout = TimeSpan.FromSeconds(5) }).ConfigureAwait(false);
-            return result.ClusterId;
+            return ValidateClusterId(result.ClusterId);
         }
         catch (Exception ex)
         {

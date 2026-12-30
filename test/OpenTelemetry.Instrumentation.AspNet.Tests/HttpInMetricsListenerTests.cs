@@ -1,6 +1,8 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics;
+using System.Globalization;
 using System.Web;
 using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.AspNet.Implementation;
@@ -49,17 +51,56 @@ public class HttpInMetricsListenerTests
         await stopTask;
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var metricPoints = new List<MetricPoint>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            metricPoints.Add(point);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedItems));
 
         Assert.Equal(1L, metricPoint.GetHistogramCount());
         Assert.InRange(metricPoint.GetHistogramSum(), 0, 60);
+    }
+
+    [Theory]
+    [InlineData(true, "Orders/Details/{id}")]
+    [InlineData(false, "{controller}/{action}/{id}")]
+    public void AspNetTracesAndMetricsUseTheSameRouteLabel(bool actionSelected, string expectedRoute)
+    {
+        var context = new HttpContextWrapper(RouteTestHelper.BuildHttpContext(
+            "http://localhost/orders/DETAILS/1",
+            1,
+            "{controller}/{action}/{id}",
+            "GET"));
+        var exportedSpans = new List<Activity>();
+        var exportedMetrics = new List<Metric>();
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+            .AddAspNetInstrumentation()
+            .AddInMemoryExporter(exportedSpans)
+            .Build();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddAspNetInstrumentation()
+            .AddInMemoryExporter(exportedMetrics)
+            .Build();
+
+        var activity = ActivityHelper.StartAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            context,
+            TelemetryHttpModule.Options.OnRequestStartedCallback);
+        if (actionSelected)
+        {
+            VerifiedRouteCapture.Record(context, context.Request.RequestContext.RouteData, "Orders", "Details");
+        }
+
+        context.Response.StatusCode = 200;
+        ActivityHelper.StopAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            activity,
+            context,
+            TelemetryHttpModule.Options.OnRequestStoppedCallback);
+        meterProvider.ForceFlush();
+
+        var span = Assert.Single(exportedSpans);
+        Assert.Equal(expectedRoute, span.GetTagItem("http.route"));
+        Assert.Equal("GET " + expectedRoute, span.DisplayName);
+
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedMetrics));
+        Assert.Equal(expectedRoute, GetRouteTag(metricPoint));
     }
 
     [Theory]
@@ -91,14 +132,7 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var metricPoints = new List<MetricPoint>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            metricPoints.Add(point);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metricPoint = GetSingleMetricPoint(Assert.Single(exportedItems));
 
         Assert.Equal(1L, metricPoint.GetHistogramCount());
         Assert.True(metricPoint.GetHistogramSum() > 0, "Metric sum (duration) should be greater than 0.");
@@ -119,17 +153,17 @@ public class HttpInMetricsListenerTests
     [InlineData("https://localhost/", 0, null, null, "https", "localhost", null, 443, 200)]
     [InlineData("https://localhost/", 0, null, null, "https", null, null, null, 200, false)]
     [InlineData("http://localhost/api/Values/5", 0, null, null, "http", "localhost", null, 80, 200)]
-    [InlineData("http://localhost/api/Values/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/Values/{id}", 80, 200)]
-    [InlineData("http://localhost/api/Values/5", 2, "api/{controller}/{id}", null, "http", "localhost", "api/Values/{id}", 80, 201)]
-    [InlineData("http://localhost/api/Values/5", 3, "api/{controller}/{id}", null, "http", "localhost", "api/Values/{id}", 80, 200)]
-    [InlineData("http://localhost/api/Values/5", 4, "api/Values/{id}", null, "http", "localhost", "api/Values/{id}", 80, 200)]
-    [InlineData("http://localhost/api/Unserved/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 500)] // The route values are not trusted until a request is served successfully.
-    [InlineData("http://localhost/api/Values/Details", 3, "api/{controller}/{actionName}", null, "http", "localhost", "api/Values/{actionName}", 80, 200)]
+    [InlineData("http://localhost/api/Values/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 200)]
+    [InlineData("http://localhost/api/Values/5", 2, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 201)]
+    [InlineData("http://localhost/api/Values/5", 3, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 200)]
+    [InlineData("http://localhost/api/Values/5", 4, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 200)]
+    [InlineData("http://localhost/api/Unserved/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 80, 500)]
+    [InlineData("http://localhost/api/Values/Details", 3, "api/{controller}/{actionName}", null, "http", "localhost", "api/{controller}/{actionName}", 80, 200)]
     [InlineData("http://localhost:8080/api/Values/5", 0, null, null, "http", "localhost", null, 8080, 200)]
-    [InlineData("http://localhost:8080/api/Values/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/Values/{id}", 8080, 200)]
-    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", "enrich", "http", "localhost", "api/Values/{id}", 8080, 200)]
-    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", "throw", "http", "localhost", "api/Values/{id}", 8080, 200)]
-    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", null, "http", "localhost", "api/Values/{id}", 8080, 200)]
+    [InlineData("http://localhost:8080/api/Values/5", 1, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 8080, 200)]
+    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", "enrich", "http", "localhost", "api/{controller}/{id}", 8080, 200)]
+    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", "throw", "http", "localhost", "api/{controller}/{id}", 8080, 200)]
+    [InlineData("http://localhost:8080/api/Values/5", 3, "api/{controller}/{id}", null, "http", "localhost", "api/{controller}/{id}", 8080, 200)]
     public void AspNetMetricTagsAreCollectedSuccessfully(
         string url,
         int routeType,
@@ -173,22 +207,15 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var item = Assert.Single(exportedItems);
-
-        var metricPoints = new List<MetricPoint>();
-        foreach (var p in item.GetMetricPoints())
-        {
-            metricPoints.Add(p);
-        }
-
-        var metricPoint = Assert.Single(metricPoints);
+        var metric = Assert.Single(exportedItems);
+        var metricPoint = GetSingleMetricPoint(metric);
 
         var count = metricPoint.GetHistogramCount();
         var sum = metricPoint.GetHistogramSum();
 
-        Assert.Equal(MetricType.Histogram, exportedItems[0].MetricType);
-        Assert.Equal("http.server.request.duration", exportedItems[0].Name);
-        Assert.Equal("s", exportedItems[0].Unit);
+        Assert.Equal(MetricType.Histogram, metric.MetricType);
+        Assert.Equal("http.server.request.duration", metric.Name);
+        Assert.Equal("s", metric.Unit);
         Assert.Equal(1L, count);
         Assert.True(sum > 0, "Metric sum (duration) should be greater than 0.");
 
@@ -209,7 +236,12 @@ public class HttpInMetricsListenerTests
             expectedTagCount++;
         }
 
-        Assert.Equal(expectedTagCount, metricPoints[0].Tags.Count);
+        if (expectedStatus is >= 500 and <= 599)
+        {
+            expectedTagCount++;
+        }
+
+        Assert.Equal(expectedTagCount, metricPoint.Tags.Count);
         var tags = new Dictionary<string, object?>(metricPoint.Tags.Count);
         foreach (var tag in metricPoint.Tags)
         {
@@ -227,6 +259,7 @@ public class HttpInMetricsListenerTests
         // of the ServerVariables property.
         ExpectTag("GET", "http.request.method");
         ExpectTag(expectedStatus, "http.response.status_code");
+        ExpectTag(expectedStatus is >= 500 and <= 599 ? expectedStatus.ToString(CultureInfo.InvariantCulture) : null, "error.type");
         ExpectTag(expectedRoute, "http.route");
         ExpectTag(expectedHost, "server.address");
         ExpectTag(expectedPort, "server.port");
@@ -271,17 +304,16 @@ public class HttpInMetricsListenerTests
             .AddInMemoryExporter(exportedItems)
             .Build();
 
-        // The instrumentation, and so the set of names it has seen, is shared by all tests, so the names here are unique to this test.
         // System.Web routing binds the controller and action from the URL before it is known whether they exist.
         for (var i = 0; i < 100; i++)
         {
             Send($"http://localhost/x{i}/y{i}/1", 404);
         }
 
-        // An error before the controller is known to exist does not make its name trusted.
+        // An error before controller selection does not add its name to the route.
         Send("http://localhost/Widgets/Show/1", 500);
 
-        // The names of controllers and actions that were served are used, whatever the outcome or casing.
+        // Even successful responses do not prove that the names were selected by MVC or Web API.
         Send("http://localhost/Gadgets/List/1", 200);
         Send("http://localhost/Gadgets/List/2", 500);
         Send("http://localhost/gAdGeTs/lIsT/3", 200);
@@ -289,26 +321,7 @@ public class HttpInMetricsListenerTests
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var routes = new Dictionary<string, long>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            string? route = null;
-            foreach (var tag in point.Tags)
-            {
-                if (tag.Key == "http.route")
-                {
-                    route = (string?)tag.Value;
-                }
-            }
-
-            Assert.NotNull(route);
-            routes[route] = routes.TryGetValue(route, out var count) ? count + point.GetHistogramCount() : point.GetHistogramCount();
-        }
-
-        Assert.Equal(2, routes.Count);
-        Assert.Equal(100 + 1 + 1, routes["{controller}/{action}/{id}"]);
-        Assert.Equal(3, routes["Gadgets/List/{id}"]);
+        AssertRouteHistogramCount(Assert.Single(exportedItems), "{controller}/{action}/{id}", 105);
 
         static void Send(string url, int statusCode)
         {
@@ -318,6 +331,38 @@ public class HttpInMetricsListenerTests
             var activity = ActivityHelper.StartAspNetActivity(Propagators.DefaultTextMapPropagator, new HttpContextWrapper(HttpContext.Current), TelemetryHttpModule.Options.OnRequestStartedCallback);
             ActivityHelper.StopAspNetActivity(Propagators.DefaultTextMapPropagator, activity, new HttpContextWrapper(HttpContext.Current), TelemetryHttpModule.Options.OnRequestStoppedCallback);
         }
+    }
+
+    [Theory]
+    [InlineData("OPTIONS", 204)]
+    [InlineData("HEAD", 200)]
+    [InlineData("GET", 302)]
+    public void AspNetMetricRouteKeepsTokensWithoutControllerSelection(string method, int statusCode)
+    {
+        HttpContext.Current = RouteTestHelper.BuildHttpContext(
+            "http://localhost/Unverified/Action/1", 1, "{controller}/{action}/{id}", method);
+        HttpContext.Current.Response.StatusCode = statusCode;
+
+        var exportedItems = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .AddAspNetInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var context = new HttpContextWrapper(HttpContext.Current);
+        var activity = ActivityHelper.StartAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            context,
+            TelemetryHttpModule.Options.OnRequestStartedCallback);
+        ActivityHelper.StopAspNetActivity(
+            Propagators.DefaultTextMapPropagator,
+            activity,
+            context,
+            TelemetryHttpModule.Options.OnRequestStoppedCallback);
+        meterProvider.ForceFlush();
+
+        var point = GetSingleMetricPoint(Assert.Single(exportedItems));
+        Assert.Equal("{controller}/{action}/{id}", GetRouteTag(point));
     }
 
     [Fact]
@@ -331,38 +376,19 @@ public class HttpInMetricsListenerTests
 
         // The instrumentation sees the exception when it is raised. The application then handles it, for example in
         // Application_Error by clearing the error and redirecting to an error page, so by the end of the request
-        // HttpContext.Error is null and the status code is not an error. This is more requests than names are remembered for.
-        for (var i = 0; i < HttpRequestRouteHelper.MaxResolvedTemplates + 100; i++)
+        // HttpContext.Error is null and the status code is not an error.
+        for (var i = 0; i < 3; i++)
         {
             Send($"http://localhost/missing{i}/page{i}/1", 302, new HttpException(404, "Not found"));
         }
 
-        // Names that exist are still used afterwards.
+        // The outcome of a later request does not change the route template.
         Send("http://localhost/Basket/View/1", 200, exception: null);
         Send("http://localhost/Basket/View/2", 200, exception: null);
 
         meterProvider.ForceFlush();
 
-        var metric = Assert.Single(exportedItems);
-        var routes = new Dictionary<string, long>();
-        foreach (var point in metric.GetMetricPoints())
-        {
-            string? route = null;
-            foreach (var tag in point.Tags)
-            {
-                if (tag.Key == "http.route")
-                {
-                    route = (string?)tag.Value;
-                }
-            }
-
-            Assert.NotNull(route);
-            routes[route] = routes.TryGetValue(route, out var count) ? count + point.GetHistogramCount() : point.GetHistogramCount();
-        }
-
-        Assert.Equal(2, routes.Count);
-        Assert.Equal(HttpRequestRouteHelper.MaxResolvedTemplates + 100, routes["{controller}/{action}/{id}"]);
-        Assert.Equal(2, routes["Basket/View/{id}"]);
+        AssertRouteHistogramCount(Assert.Single(exportedItems), "{controller}/{action}/{id}", 5);
 
         static void Send(string url, int statusCode, Exception? exception)
         {
@@ -378,5 +404,42 @@ public class HttpInMetricsListenerTests
             HttpContext.Current.Response.StatusCode = statusCode;
             ActivityHelper.StopAspNetActivity(Propagators.DefaultTextMapPropagator, activity, context, TelemetryHttpModule.Options.OnRequestStoppedCallback);
         }
+    }
+
+    private static MetricPoint GetSingleMetricPoint(Metric metric)
+    {
+        var points = metric.GetMetricPoints().GetEnumerator();
+        Assert.True(points.MoveNext());
+        var point = points.Current;
+        Assert.False(points.MoveNext());
+        return point;
+    }
+
+    private static void AssertRouteHistogramCount(Metric metric, string expectedRoute, long expectedCount)
+    {
+        long count = 0;
+        foreach (var point in metric.GetMetricPoints())
+        {
+            Assert.Equal(expectedRoute, GetRouteTag(point));
+            count += point.GetHistogramCount();
+        }
+
+        Assert.Equal(expectedCount, count);
+    }
+
+    private static string GetRouteTag(MetricPoint point)
+    {
+        string? route = null;
+        foreach (var tag in point.Tags)
+        {
+            if (tag.Key == "http.route")
+            {
+                Assert.Null(route);
+                route = Assert.IsType<string>(tag.Value);
+            }
+        }
+
+        Assert.NotNull(route);
+        return route;
     }
 }

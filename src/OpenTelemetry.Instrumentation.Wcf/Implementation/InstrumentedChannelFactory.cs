@@ -11,6 +11,9 @@ internal sealed class InstrumentedChannelFactory<TChannel> : InstrumentedChannel
 {
     private readonly CustomBinding binding;
 
+    // WCF's service channel factory shares its request/reply correlator across duplex channels.
+    private readonly object replyCorrelationScope = new();
+
     public InstrumentedChannelFactory(IChannelFactory<TChannel> inner, CustomBinding binding)
         : base(inner)
     {
@@ -32,9 +35,9 @@ internal sealed class InstrumentedChannelFactory<TChannel> : InstrumentedChannel
             : typeof(TChannel) == typeof(IRequestSessionChannel)
                 ? (TChannel)(IRequestSessionChannel)new InstrumentedRequestSessionChannel((IRequestSessionChannel)innerChannel)
                 : typeof(TChannel) == typeof(IDuplexChannel)
-                    ? (TChannel)(IDuplexChannel)new InstrumentedDuplexChannel((IDuplexChannel)innerChannel, this.binding.SendTimeout)
+                    ? (TChannel)(IDuplexChannel)new InstrumentedDuplexChannel((IDuplexChannel)innerChannel, this.binding.SendTimeout, this.replyCorrelationScope)
                     : typeof(TChannel) == typeof(IDuplexSessionChannel)
-                        ? (TChannel)(IDuplexSessionChannel)new InstrumentedDuplexSessionChannel((IDuplexSessionChannel)innerChannel, this.binding.SendTimeout)
+                        ? (TChannel)(IDuplexSessionChannel)new InstrumentedDuplexSessionChannel((IDuplexSessionChannel)innerChannel, this.binding.SendTimeout, this.replyCorrelationScope)
                         : throw new NotImplementedException();
     }
 }

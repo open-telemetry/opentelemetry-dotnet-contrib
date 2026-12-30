@@ -107,7 +107,7 @@ public class LogSerializationTests
             doLog(logger);
 
             var exportedDataItem = Assert.Single(exportedData);
-            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exportedDataItem, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+            var fluentdData = MessagePack.MessagePackSerializer.Deserialize<object>(exportedDataItem.AsSpan());
 
             return GetFields(fluentdData);
         }
