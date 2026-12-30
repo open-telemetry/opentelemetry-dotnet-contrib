@@ -102,7 +102,7 @@
     <PackageVersion Include="AWSSDK.StepFunctions" Version="4.1.0.6" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
     <PackageVersion Include="CommandLineParser" Version="2.9.1" />
-    <PackageVersion Include="FsCheck.Xunit.v3" Version="3.6.0" />
+    <PackageVersion Include="FsCheck.Xunit.v3" Version="3.6.1" />
     <PackageVersion Include="GitHubActionsTestLogger" Version="3.0.6" />
     <PackageVersion Include="Google.Api.Gax" Version="4.16.1" />
     <PackageVersion Include="Google.Protobuf" Version="3.37.0" />
