@@ -8,23 +8,41 @@ namespace OpenTelemetry.Instrumentation.ConfluentKafka;
 
 internal static class KafkaProducerMetrics
 {
-    internal static readonly Counter<long> Records = ConfluentKafkaCommon.Meter.CreateCounter<long>(
-        "kafka.producer.record_send_total", "{record}", "Number of records transmitted to Kafka brokers.");
-
-    internal static readonly Counter<long> Bytes = ConfluentKafkaCommon.Meter.CreateCounter<long>(
-        "kafka.producer.byte_total", "By", "Message bytes transmitted to Kafka brokers, including message and batch framing.");
-
     private static readonly ConcurrentDictionary<KafkaProducerMetricsRegistration, byte> Registrations = new();
 
     static KafkaProducerMetrics()
     {
         var meter = ConfluentKafkaCommon.Meter;
-        meter.CreateObservableGauge("kafka.producer.requests_in_flight", () => ObserveSum(s => s.RequestsInFlight), "{request}", "Requests awaiting broker responses.");
-        meter.CreateObservableGauge("kafka.producer.buffer_total_bytes", () => ObserveSum(s => s.BufferTotalBytes), "By", "Configured producer queue capacity.");
-        meter.CreateObservableGauge("kafka.producer.buffer_available_bytes", () => ObserveSum(s => s.BufferAvailableBytes), "By", "Available producer queue capacity.");
-        meter.CreateObservableGauge("kafka.producer.record_queue_time_avg", () => ObserveTiming(false, false), "ms", "Sample-weighted average internal producer queue latency in the latest statistics windows.");
-        meter.CreateObservableGauge("kafka.producer.produce_throttle_time_avg", () => ObserveTiming(true, false), "ms", "Sample-weighted average broker throttle time in the latest statistics windows.");
-        meter.CreateObservableGauge("kafka.producer.produce_throttle_time_max", () => ObserveTiming(true, true), "ms", "Maximum broker throttle time in the latest statistics windows.");
+        meter.CreateObservableGauge(
+            "kafka.producer.requests_in_flight",
+            () => ObserveSum(s => s.RequestsInFlight),
+            "{request}",
+            "Requests awaiting broker responses.");
+        meter.CreateObservableGauge(
+            "kafka.producer.buffer_total_bytes",
+            () => ObserveSum(s => s.BufferTotalBytes),
+            "By",
+            "Configured producer queue capacity.");
+        meter.CreateObservableGauge(
+            "kafka.producer.buffer_available_bytes",
+            () => ObserveSum(s => s.BufferAvailableBytes),
+            "By",
+            "Available producer queue capacity.");
+        meter.CreateObservableGauge(
+            "kafka.producer.record_queue_time_avg",
+            () => ObserveTiming(false, false),
+            "ms",
+            "Sample-weighted average internal producer queue latency in the latest statistics windows.");
+        meter.CreateObservableGauge(
+            "kafka.producer.produce_throttle_time_avg",
+            () => ObserveTiming(true, false),
+            "ms",
+            "Sample-weighted average broker throttle time in the latest statistics windows.");
+        meter.CreateObservableGauge(
+            "kafka.producer.produce_throttle_time_max",
+            () => ObserveTiming(true, true),
+            "ms",
+            "Maximum broker throttle time in the latest statistics windows.");
     }
 
     public static void Register(KafkaProducerMetricsRegistration registration) => Registrations.TryAdd(registration, 0);

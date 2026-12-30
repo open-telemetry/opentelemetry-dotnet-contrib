@@ -2,23 +2,14 @@
 
 ## Unreleased
 
-* Added opt-in, process-aggregated producer metrics from librdkafka statistics,
-  including transmitted records and bytes, buffer capacity, in-flight requests,
-  queue latency, and throttling.
+* Added opt-in, process-aggregated native producer gauge metrics from
+  `librdkafka` statistics, covering buffer capacity, in-flight requests,
+  internal queue latency, and broker throttling.
   ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
 
-* Fixed producer construction with enumerable configuration and preserved
-  per-producer statistics callbacks when client metrics are enabled.
-  ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
-
-* Moved native producer statistics processing off the Kafka poll thread using
-  bounded channels adapted from Aspire, with overflow diagnostics and
-  per-producer disposal cleanup.
-  ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
-
-* Track producer transmission deltas per partition, preserve configuration and
-  callback error handling on instrumented builds, and enforce the native
-  one-day statistics interval limit.
+* Fixed `InstrumentedProducerBuilder<TKey, TValue>.Build()` throwing
+  `InvalidCastException` when constructed with a non-`ClientConfig`
+  key-value collection.
   ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
 
 ## 0.7.0-alpha.1

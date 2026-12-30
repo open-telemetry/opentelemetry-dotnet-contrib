@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Globalization;
 using OpenTelemetry.Instrumentation.ConfluentKafka;
 
 namespace Confluent.Kafka;
@@ -64,7 +65,7 @@ public sealed class InstrumentedProducerBuilder<TKey, TValue> : ProducerBuilder<
         {
             nativeConfig.Add(new KeyValuePair<string, string>(
                 "statistics.interval.ms",
-                ((int)this.options.StatisticsInterval.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                ((int)this.options.StatisticsInterval.TotalMilliseconds).ToString(CultureInfo.InvariantCulture)));
         }
 
         var userHandler = this.StatisticsHandler;
@@ -73,7 +74,10 @@ public sealed class InstrumentedProducerBuilder<TKey, TValue> : ProducerBuilder<
         {
             var handler = KafkaProducerStatisticsHandler.Create(registration.Enqueue, userHandler);
             var producer = new InstrumentedProducer<TKey, TValue>(
-                this.BuildNativeProducer(nativeConfig, handler), this.options, GetBootstrapServers(nativeConfig), registration);
+                this.BuildNativeProducer(nativeConfig, handler),
+                this.options,
+                GetBootstrapServers(nativeConfig),
+                registration);
             registration = null;
             return producer;
         }

@@ -11,12 +11,10 @@ namespace OpenTelemetry.Instrumentation.ConfluentKafka.Tests;
 public class KafkaProducerStatisticsTests
 {
     [Fact]
-    public void ActiveFixtureUsesPartitionCountersAndSampleWeightedMilliseconds()
+    public void ActiveFixtureUsesSampleWeightedMilliseconds()
     {
         var snapshot = KafkaProducerStatisticsParser.Parse(ReadFixture("active"));
 
-        var partition = Assert.Single(snapshot.Partitions);
-        Assert.Equal(new KafkaProducerStatistics.PartitionCounters("example", 0, 10, 1000), partition);
         Assert.Equal(3, snapshot.RequestsInFlight);
         Assert.Equal(1000, snapshot.BufferTotalBytes);
         Assert.Equal(900, snapshot.BufferAvailableBytes);
@@ -32,7 +30,7 @@ public class KafkaProducerStatisticsTests
     {
         using var document = JsonDocument.Parse(ReadFixture(state));
         var root = document.RootElement;
-        foreach (var field in new[] { "type", "ts", "msg_size", "msg_size_max", "brokers", "topics" })
+        foreach (var field in new[] { "type", "ts", "msg_size", "msg_size_max", "brokers" })
         {
             Assert.True(root.TryGetProperty(field, out _), $"Missing mapped field {field}.");
         }
@@ -58,7 +56,6 @@ public class KafkaProducerStatisticsTests
     {
         var snapshot = KafkaProducerStatisticsParser.Parse(json);
 
-        Assert.Empty(snapshot.Partitions);
         Assert.Null(snapshot.RequestsInFlight);
         Assert.Null(snapshot.BufferTotalBytes);
         Assert.Null(snapshot.BufferAvailableBytes);
@@ -103,19 +100,26 @@ public class KafkaProducerStatisticsTests
         registration.Update(ReadFixture("active"));
         listener.Collect();
 
-        Assert.IsType<Counter<long>>(listener.Instruments["kafka.producer.record_send_total"]);
-        Assert.IsType<Counter<long>>(listener.Instruments["kafka.producer.byte_total"]);
-        Assert.Equal("{record}", listener.Instruments["kafka.producer.record_send_total"].Unit);
-        Assert.Equal("By", listener.Instruments["kafka.producer.byte_total"].Unit);
+        Assert.IsType<ObservableGauge<long>>(listener.Instruments["kafka.producer.requests_in_flight"]);
+        Assert.IsType<ObservableGauge<long>>(listener.Instruments["kafka.producer.buffer_total_bytes"]);
+        Assert.IsType<ObservableGauge<long>>(listener.Instruments["kafka.producer.buffer_available_bytes"]);
+        Assert.Equal("{request}", listener.Instruments["kafka.producer.requests_in_flight"].Unit);
+        Assert.Equal("By", listener.Instruments["kafka.producer.buffer_total_bytes"].Unit);
+        Assert.Equal("By", listener.Instruments["kafka.producer.buffer_available_bytes"].Unit);
         Assert.Equal(3, listener.Gauge("kafka.producer.requests_in_flight"));
         Assert.Equal(1000, listener.Gauge("kafka.producer.buffer_total_bytes"));
         Assert.Equal(900, listener.Gauge("kafka.producer.buffer_available_bytes"));
         Assert.Equal(3, listener.Gauge("kafka.producer.record_queue_time_avg"));
         Assert.Equal(8, listener.Gauge("kafka.producer.produce_throttle_time_avg"));
         Assert.Equal(12, listener.Gauge("kafka.producer.produce_throttle_time_max"));
-        Assert.Equal(8, listener.Instruments.Count);
+        Assert.Equal(6, listener.Instruments.Count);
         Assert.False(listener.HasAttributes);
-        foreach (var name in new[] { "kafka.producer.record_queue_time_avg", "kafka.producer.produce_throttle_time_avg", "kafka.producer.produce_throttle_time_max" })
+        foreach (var name in new[]
+        {
+            "kafka.producer.record_queue_time_avg",
+            "kafka.producer.produce_throttle_time_avg",
+            "kafka.producer.produce_throttle_time_max",
+        })
         {
             var instrument = Assert.IsType<ObservableGauge<double>>(listener.Instruments[name]);
             Assert.Equal("ms", instrument.Unit);
@@ -145,7 +149,7 @@ public class KafkaProducerStatisticsTests
     }
 
     [Fact]
-    public void DuplicateClientIdsAggregateIndependentlyAndDisposalDoesNotSubtractCounters()
+    public void DuplicateClientIdsAggregateIndependentlyAndDisposalRemovesObservations()
     {
         using var listener = new MetricsListener();
         using var first = new KafkaProducerMetricsRegistration();
@@ -153,20 +157,21 @@ public class KafkaProducerStatisticsTests
         first.Update(ReadFixture("active"));
         second.Update(ReadFixture("active"));
         listener.Collect();
-        Assert.Equal(20, listener.Total("kafka.producer.record_send_total"));
-        Assert.Equal(2000, listener.Total("kafka.producer.byte_total"));
         Assert.Equal(6, listener.Gauge("kafka.producer.requests_in_flight"));
         Assert.Equal(2000, listener.Gauge("kafka.producer.buffer_total_bytes"));
+        Assert.Equal(1800, listener.Gauge("kafka.producer.buffer_available_bytes"));
 
         first.Dispose();
         listener.Collect();
         Assert.Equal(3, listener.Gauge("kafka.producer.requests_in_flight"));
-        Assert.Equal(20, listener.Total("kafka.producer.record_send_total"));
+        Assert.Equal(1000, listener.Gauge("kafka.producer.buffer_total_bytes"));
+        Assert.Equal(900, listener.Gauge("kafka.producer.buffer_available_bytes"));
 
         second.Dispose();
         listener.Collect();
         Assert.Null(listener.Gauge("kafka.producer.requests_in_flight"));
-        Assert.Equal(20, listener.Total("kafka.producer.record_send_total"));
+        Assert.Null(listener.Gauge("kafka.producer.buffer_total_bytes"));
+        Assert.Null(listener.Gauge("kafka.producer.buffer_available_bytes"));
     }
 
     [Fact]
@@ -186,63 +191,21 @@ public class KafkaProducerStatisticsTests
     }
 
     [Fact]
-    public void CountersHandleRepeatedSnapshotsMissingFieldsResetsAndRecreation()
-    {
-        using var listener = new MetricsListener();
-        using (var registration = new KafkaProducerMetricsRegistration())
-        {
-            registration.Update(PartitionSnapshot(1, 10, 100));
-            registration.Update(PartitionSnapshot(2, 10, 100));
-            registration.Update("{\"type\":\"producer\"}");
-            registration.Update(PartitionSnapshot(3, 15));
-            registration.Update(PartitionSnapshot(4, 15, 150));
-            registration.Update(PartitionSnapshot(5, 2, 20));
-            registration.Update(PartitionSnapshot(6, 4, 40));
-        }
-
-        using var recreated = new KafkaProducerMetricsRegistration();
-        recreated.Update(PartitionSnapshot(1, 3, 30));
-        Assert.Equal(22, listener.Total("kafka.producer.record_send_total"));
-        Assert.Equal(220, listener.Total("kafka.producer.byte_total"));
-    }
-
-    [Theory]
-    [InlineData(60)]
-    [InlineData(160)]
-    public void PartitionDisappearanceDoesNotHideGrowthOrRecountSurvivingPartitions(int survivingRecords)
-    {
-        using var listener = new MetricsListener();
-        using var registration = new KafkaProducerMetricsRegistration();
-        registration.Update("""
-            {
-              "type":"producer","ts":1,"txmsgs":150,"txmsg_bytes":1500,
-              "topics":{"other":{"partitions":{"0":{"txmsgs":100,"txbytes":1000}}},
-                        "example":{"partitions":{"0":{"txmsgs":50,"txbytes":500}}}}
-            }
-            """);
-        registration.Update(PartitionSnapshot(2, survivingRecords, survivingRecords * 10));
-        Assert.Equal(100 + survivingRecords, listener.Total("kafka.producer.record_send_total"));
-        Assert.Equal(1000 + (survivingRecords * 10), listener.Total("kafka.producer.byte_total"));
-
-        registration.Update("""
-            {
-              "type":"producer","ts":3,
-              "topics":{"other":{"partitions":{"0":{"txmsgs":105,"txbytes":1050}}}}
-            }
-            """);
-        Assert.Equal(105 + survivingRecords, listener.Total("kafka.producer.record_send_total"));
-        Assert.Equal(1050 + (survivingRecords * 10), listener.Total("kafka.producer.byte_total"));
-    }
-
-    [Fact]
     public void TimestampRejectsStaleSnapshots()
     {
         using var listener = new MetricsListener();
         using var registration = new KafkaProducerMetricsRegistration();
-        registration.Update(PartitionSnapshot(2, 10));
-        registration.Update(PartitionSnapshot(1, 3));
-        registration.Update(PartitionSnapshot(3, 12));
-        Assert.Equal(12, listener.Total("kafka.producer.record_send_total"));
+        registration.Update(BufferSnapshot(2, 100));
+        listener.Collect();
+        Assert.Equal(900, listener.Gauge("kafka.producer.buffer_available_bytes"));
+
+        registration.Update(BufferSnapshot(1, 700));
+        listener.Collect();
+        Assert.Equal(900, listener.Gauge("kafka.producer.buffer_available_bytes"));
+
+        registration.Update(BufferSnapshot(3, 300));
+        listener.Collect();
+        Assert.Equal(700, listener.Gauge("kafka.producer.buffer_available_bytes"));
     }
 
     [Fact]
@@ -265,13 +228,13 @@ public class KafkaProducerStatisticsTests
         listener.Collect();
         Assert.Null(registration.Snapshot);
         Assert.Null(listener.Gauge("kafka.producer.buffer_total_bytes"));
-        var total = listener.Total("kafka.producer.record_send_total");
         registration.Update(json);
-        Assert.Equal(total, listener.Total("kafka.producer.record_send_total"));
+        listener.Collect();
+        Assert.Null(listener.Gauge("kafka.producer.buffer_total_bytes"));
     }
 
     [Fact]
-    public async Task CountersCatchUpAfterQueueOverflow()
+    public async Task GaugesReflectLatestSnapshotAfterQueueOverflow()
     {
         using var listener = new MetricsListener();
         using var registration = new KafkaProducerMetricsRegistration();
@@ -279,10 +242,10 @@ public class KafkaProducerStatisticsTests
         var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var processed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var caughtUp = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var first = PartitionSnapshot(1, 10);
-        var second = PartitionSnapshot(2, 20);
-        var dropped = PartitionSnapshot(3, 30);
-        var latest = PartitionSnapshot(4, 40);
+        var first = BufferSnapshot(1, 100);
+        var second = BufferSnapshot(2, 200);
+        var dropped = BufferSnapshot(3, 300);
+        var latest = BufferSnapshot(4, 400);
         Action<string> update = json =>
         {
             if (json == first)
@@ -313,7 +276,8 @@ public class KafkaProducerStatisticsTests
             await KafkaProducerStatisticsProcessorTests.WaitForAsync(processed.Task);
             Assert.True(processor.TryEnqueue(latest));
             await KafkaProducerStatisticsProcessorTests.WaitForAsync(caughtUp.Task);
-            Assert.Equal(40, listener.Total("kafka.producer.record_send_total"));
+            listener.Collect();
+            Assert.Equal(600, listener.Gauge("kafka.producer.buffer_available_bytes"));
         }
         finally
         {
@@ -332,18 +296,13 @@ public class KafkaProducerStatisticsTests
         return reader.ReadToEnd();
     }
 
-    private static string PartitionSnapshot(int timestamp, int records, int? bytes = null) =>
+    private static string BufferSnapshot(int timestamp, int queuedBytes) =>
         JsonSerializer.Serialize(new
         {
             type = "producer",
             ts = timestamp,
-            topics = new
-            {
-                example = new
-                {
-                    partitions = new Dictionary<string, object> { ["0"] = new { txmsgs = records, txbytes = bytes } },
-                },
-            },
+            msg_size = queuedBytes,
+            msg_size_max = 1000,
         });
 
     private sealed class MetricsListener : IDisposable
@@ -356,7 +315,8 @@ public class KafkaProducerStatisticsTests
         {
             this.listener.InstrumentPublished = (instrument, meterListener) =>
             {
-                if (instrument.Meter.Name == ConfluentKafkaCommon.Meter.Name && instrument.Name.StartsWith("kafka.producer.", StringComparison.Ordinal))
+                if (instrument.Meter.Name == ConfluentKafkaCommon.Meter.Name
+                    && instrument.Name.StartsWith("kafka.producer.", StringComparison.Ordinal))
                 {
                     this.Instruments[instrument.Name] = instrument;
                     meterListener.EnableMeasurementEvents(instrument);
@@ -371,20 +331,15 @@ public class KafkaProducerStatisticsTests
 
         public bool HasAttributes => Volatile.Read(ref this.hasAttributes) != 0;
 
-        public double Total(string name) => this.measurements.TryGetValue(name, out var values) ? values.Sum() : 0;
-
         public double? Gauge(string name) => this.measurements.TryGetValue(name, out var values) && !values.IsEmpty ? values.Last() : null;
 
         public void Collect()
         {
             foreach (var pair in this.measurements)
             {
-                if (this.Instruments[pair.Key] is not Counter<long>)
+                while (pair.Value.TryDequeue(out _))
                 {
-                    while (pair.Value.TryDequeue(out _))
-                    {
-                        // Drain previous gauge observations before collecting again.
-                    }
+                    // Drain previous gauge observations before collecting again.
                 }
             }
 

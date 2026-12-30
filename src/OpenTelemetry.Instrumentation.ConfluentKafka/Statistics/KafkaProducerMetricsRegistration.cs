@@ -5,10 +5,10 @@ namespace OpenTelemetry.Instrumentation.ConfluentKafka;
 
 internal sealed class KafkaProducerMetricsRegistration : IDisposable
 {
-    private static readonly State DisposedState = new(null, null);
+    private static readonly State DisposedState = new(null);
 
     private readonly KafkaProducerStatisticsProcessor processor;
-    private State state = new(null, new());
+    private State state = new(null);
 
     public KafkaProducerMetricsRegistration()
     {
@@ -26,41 +26,15 @@ internal sealed class KafkaProducerMetricsRegistration : IDisposable
     {
         var snapshot = KafkaProducerStatisticsParser.Parse(json);
         var previous = Volatile.Read(ref this.state);
-        if (previous.Baselines is not { } baselines
+        if (ReferenceEquals(previous, DisposedState)
             || (snapshot.Timestamp.HasValue && previous.Snapshot?.Timestamp is { } timestamp && snapshot.Timestamp.Value <= timestamp))
         {
             return;
         }
 
-        // Only the channel reader updates baselines. Disposal swaps out the state without waiting.
-        var next = new State(snapshot, baselines);
-        if (!ReferenceEquals(Interlocked.CompareExchange(ref this.state, next, previous), previous))
-        {
-            return;
-        }
-
-        long? records = null;
-        long? bytes = null;
-        foreach (var partition in snapshot.Partitions)
-        {
-            var key = (partition.Topic, partition.Partition);
-            baselines.TryGetValue(key, out var baseline);
-            AddDelta(ref records, partition.Records, baseline.Records);
-            AddDelta(ref bytes, partition.Bytes, baseline.Bytes);
-
-            // Retain baselines even if a partition or field is missing from a later snapshot.
-            baselines[key] = (partition.Records ?? baseline.Records, partition.Bytes ?? baseline.Bytes);
-        }
-
-        if (records.HasValue)
-        {
-            KafkaProducerMetrics.Records.Add(records.Value);
-        }
-
-        if (bytes.HasValue)
-        {
-            KafkaProducerMetrics.Bytes.Add(bytes.Value);
-        }
+        // Only the channel reader updates the snapshot. Disposal swaps in DisposedState without waiting.
+        var next = new State(snapshot);
+        Interlocked.CompareExchange(ref this.state, next, previous);
     }
 
     public void Dispose()
@@ -70,28 +44,13 @@ internal sealed class KafkaProducerMetricsRegistration : IDisposable
         KafkaProducerMetrics.Unregister(this);
     }
 
-    private static void AddDelta(ref long? total, long? current, long? previous)
-    {
-        if (current.HasValue)
-        {
-            // The first observation or a decrease starts a new epoch for this partition counter.
-            var delta = previous is { } baseline && current.Value >= baseline ? current.Value - baseline : current.Value;
-            total = checked((total ?? 0) + delta);
-        }
-    }
-
     private sealed class State
     {
-        public State(
-            KafkaProducerStatistics? snapshot,
-            Dictionary<(string Topic, int Partition), (long? Records, long? Bytes)>? baselines)
+        public State(KafkaProducerStatistics? snapshot)
         {
             this.Snapshot = snapshot;
-            this.Baselines = baselines;
         }
 
         public KafkaProducerStatistics? Snapshot { get; }
-
-        public Dictionary<(string Topic, int Partition), (long? Records, long? Bytes)>? Baselines { get; }
     }
 }

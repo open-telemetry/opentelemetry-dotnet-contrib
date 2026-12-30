@@ -16,12 +16,14 @@ public sealed class ConfluentKafkaInstrumentedProducerBuilderOptions
 
     /// <summary>
     /// Gets or sets a value indicating whether native producer client metrics should be enabled.
+    /// <para/>
     /// These metrics are aggregated across enabled producers in the process and are independent of <see cref="EnableMetrics"/>.
     /// </summary>
     public bool EnableClientMetrics { get; set; }
 
     /// <summary>
     /// Gets or sets the statistics interval. The default is ten seconds.
+    /// <para/>
     /// An explicitly configured <c>statistics.interval.ms</c>, including zero, takes precedence.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The interval is less than one millisecond or exceeds one day.</exception>

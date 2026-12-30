@@ -171,25 +171,21 @@ statistics callbacks. An existing application statistics handler is preserved.
 Instrumentation failures are reported through EventSource; application callback
 failures follow Confluent.Kafka's normal error-handler behavior.
 
-Statistics JSON is processed asynchronously using a bounded channel, adapting
-the approach from [Aspire's Kafka integration][aspire-kafka-metrics]. Each opted-in
-producer owns one background reader and a queue of up to 16 pending payloads;
-no application host or hosted service is required. The instrumentation callback
-only attempts to enqueue the payload, then invokes the application's statistics
-handler on the original callback thread without waiting for metrics processing.
-Applications must still avoid blocking their own handler.
+Statistics JSON is processed asynchronously using a bounded channel so parsing
+runs off the native callback thread. Each opted-in producer owns one background
+reader and a queue of up to 16 pending payloads; no application host or hosted
+service is required. The instrumentation callback only attempts to enqueue the
+payload, then invokes the application's statistics handler on the original
+callback thread without waiting for metrics processing. Applications must still
+avoid blocking their own handler.
 
 If the queue is full, the new payload is dropped and an EventSource warning is
-reported without logging its contents. A later cumulative snapshot can recover
-counter increments for partitions still reported, provided their native counters
-have not reset and the producer has not been disposed. Dropped timing windows
-cannot be recovered.
-Metric observations may lag the native callback while accepted payloads are
-processed in order.
+reported without logging its contents. Dropped timing windows cannot be
+recovered, while subsequent snapshots update gauge values as normal. Metric
+observations may lag the native callback while accepted payloads are processed
+in order.
 
-[aspire-kafka-metrics]: https://github.com/dotnet/aspire/tree/020bf8c8c58f879abd0beb92517454332429e21b/src/Components/Aspire.Confluent.Kafka
-
-The following names follow the Java Kafka client instrumentation. All eight
+The following names follow the Java Kafka client instrumentation. All six
 metrics are **process aggregates across opted-in producers**, including producers
 connected to different clusters. They have no client, topic, partition, or broker
 attributes. Neither `client.id` nor librdkafka's generated handle name identifies
@@ -197,8 +193,6 @@ a metric series. Existing `messaging.client.*` metrics are unchanged.
 
 | Name | Instrument type | Unit | librdkafka source |
 | --- | --- | --- | --- |
-| `kafka.producer.record_send_total` | Counter | `{record}` | Sum of partition `txmsgs` deltas |
-| `kafka.producer.byte_total` | Counter | `By` | Sum of partition `txbytes` deltas |
 | `kafka.producer.requests_in_flight` | Observable gauge | `{request}` | Sum of broker `waitresp_cnt` |
 | `kafka.producer.buffer_total_bytes` | Observable gauge | `By` | Sum of producer `msg_size_max` |
 | `kafka.producer.buffer_available_bytes` | Observable gauge | `By` | Sum of producer `max(0, msg_size_max - msg_size)` |
@@ -206,23 +200,11 @@ a metric series. Existing `messaging.client.*` metrics are unchanged.
 | `kafka.producer.produce_throttle_time_avg` | Observable gauge | `ms` | Sample-weighted broker `throttle.sum / cnt` (already milliseconds) |
 | `kafka.producer.produce_throttle_time_max` | Observable gauge | `ms` | Maximum sampled broker `throttle.max` |
 
-Transmitted records are native client transmissions, not application send
-attempts or guaranteed successful deliveries. Transmitted message bytes include
-message and batch framing, so they are not strictly equivalent to Java's record
-byte measurements. The top-level transmission totals and the unassigned
-partition are not used. Bootstrap broker requests are included in process totals.
-
-Each producer retains a baseline per observed topic partition for its lifetime.
-An absent partition contributes nothing; its baseline is reused if it returns.
-The first observation or a decrease contributes the reported value. If a
-partition is recreated and its counters already exceed the old baseline by the
-next snapshot, the reset cannot be detected and the delta can undercount.
-Duplicate `client.id` values do not require special handling. Disposing a producer
-removes its gauge observations without subtracting previously recorded counter values.
-Disposal closes the queue and discards pending payloads without waiting for the
-background reader. An update already being processed may finish recording its
-counters, but cannot restore disposed gauge observations. Counter rates can be
-calculated by the metrics backend.
+Bootstrap broker requests are included in process totals. Duplicate `client.id`
+values do not require special handling. Disposing a producer removes its gauge
+observations, closes its queue, and discards pending payloads without waiting
+for the background reader; an in-flight update cannot restore disposed gauge
+observations.
 
 Gauges use each producer's latest valid statistics snapshot. Timing averages are
 weighted by sample counts across brokers and producers, rather than averaging
@@ -232,9 +214,10 @@ Unknown JSON fields are ignored. Missing or invalid fields are unavailable, not
 zero; aggregates use the available contributions. Malformed JSON retains the
 previous snapshot until a valid update or producer disposal.
 
-Consumer, topic-, partition-, and broker-labelled metrics are deferred. Retry
-metrics are also deferred because librdkafka reports request retries rather than
-record retries. No rate gauges or per-client identity options are included.
+Producer transmission counters, consumer metrics, and topic-, partition-, and
+broker-labelled metrics are deferred. Retry metrics are also deferred because
+librdkafka reports request retries rather than record retries. No rate gauges
+or per-client identity options are included.
 
 ## Runnable example
 

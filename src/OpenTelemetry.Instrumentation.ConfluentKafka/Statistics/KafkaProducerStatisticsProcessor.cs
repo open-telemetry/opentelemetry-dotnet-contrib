@@ -1,10 +1,6 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Adapted from Aspire.Confluent.Kafka's MetricsChannel and MetricsService.
-// Copyright (c) .NET Foundation and Contributors. Licensed under the MIT license.
-// See THIRD-PARTY-NOTICES.TXT for the original license and source attribution.
-
 using System.Threading.Channels;
 
 namespace OpenTelemetry.Instrumentation.ConfluentKafka;

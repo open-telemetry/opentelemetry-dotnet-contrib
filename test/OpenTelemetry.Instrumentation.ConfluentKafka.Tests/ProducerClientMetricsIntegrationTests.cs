@@ -43,7 +43,10 @@ public class ProducerClientMetricsIntegrationTests(KafkaFixture fixture)
         {
             metrics.Clear();
             provider.ForceFlush();
-            if (GetCounter(metrics, "kafka.producer.record_send_total") >= MessageCount)
+            if (Volatile.Read(ref callbacks) > 0
+                && GetGaugeLong(metrics, "kafka.producer.buffer_total_bytes") is > 0
+                && GetGaugeLong(metrics, "kafka.producer.buffer_available_bytes") is > 0
+                && GetGaugeLong(metrics, "kafka.producer.requests_in_flight") is >= 0)
             {
                 break;
             }
@@ -52,11 +55,11 @@ public class ProducerClientMetricsIntegrationTests(KafkaFixture fixture)
         }
 
         Assert.True(Volatile.Read(ref callbacks) > 0);
-        Assert.Equal(MessageCount, GetCounter(metrics, "kafka.producer.record_send_total"));
-        Assert.True(GetCounter(metrics, "kafka.producer.byte_total") > 0);
         Assert.Equal(MessageCount, GetCounter(metrics, SemanticConventions.MetricMessagingClientSentMessages));
         Assert.Contains(metrics, metric => metric.Name == SemanticConventions.MetricMessagingClientOperationDuration);
-        Assert.Contains(metrics, metric => metric.Name == "kafka.producer.buffer_total_bytes");
+        Assert.True(GetGaugeLong(metrics, "kafka.producer.buffer_total_bytes") is > 0);
+        Assert.True(GetGaugeLong(metrics, "kafka.producer.buffer_available_bytes") is > 0);
+        Assert.True(GetGaugeLong(metrics, "kafka.producer.requests_in_flight") is >= 0);
         Assert.All(metrics.Where(metric => metric.Name.StartsWith("kafka.producer.", StringComparison.Ordinal)), metric =>
         {
             foreach (ref readonly var point in metric.GetMetricPoints())
@@ -78,5 +81,19 @@ public class ProducerClientMetricsIntegrationTests(KafkaFixture fixture)
         }
 
         return total;
+    }
+
+    private static long? GetGaugeLong(IEnumerable<Metric> metrics, string name)
+    {
+        long? latest = null;
+        foreach (var metric in metrics.Where(metric => metric.Name == name))
+        {
+            foreach (ref readonly var point in metric.GetMetricPoints())
+            {
+                latest = point.GetGaugeLastValueLong();
+            }
+        }
+
+        return latest;
     }
 }
