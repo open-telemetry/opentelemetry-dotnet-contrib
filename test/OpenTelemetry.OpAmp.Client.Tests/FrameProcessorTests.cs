@@ -77,6 +77,33 @@ public class FrameProcessorTests
     }
 
     [Fact]
+    public void FrameProcessor_SubscriptionChangesInCallbackTakeEffectOnNextDispatch()
+    {
+        var callbacks = new List<string>();
+        var processor = new FrameProcessor();
+        var frame = new ArraySegment<byte>(new ServerToAgent().ToByteArray()).ToSequence();
+        var first = new RecordingListener<ServerToAgentMessage>("first", callbacks);
+        var second = new RecordingListener<ServerToAgentMessage>("second", callbacks);
+        var third = new RecordingListener<ServerToAgentMessage>("third", callbacks);
+
+        first.OnMessage = () =>
+        {
+            processor.Unsubscribe(second);
+            processor.Subscribe(third);
+        };
+
+        processor.Subscribe(first);
+        processor.Subscribe(second);
+        processor.OnServerFrame(frame);
+        Assert.Equal(["first", "second"], callbacks);
+
+        callbacks.Clear();
+        first.OnMessage = null;
+        processor.OnServerFrame(frame);
+        Assert.Equal(["first", "third"], callbacks);
+    }
+
+    [Fact]
     public void FrameProcessor_DispatchesCapabilitiesBeforeFlags_FromSameFrame()
     {
         var callbacks = new List<string>();
@@ -231,7 +258,13 @@ public class FrameProcessorTests
             this.callbacks = callbacks;
         }
 
-        public void HandleMessage(T message) => this.callbacks.Add(this.marker);
+        public Action? OnMessage { get; set; }
+
+        public void HandleMessage(T message)
+        {
+            this.callbacks.Add(this.marker);
+            this.OnMessage?.Invoke();
+        }
     }
 
     private sealed class CountingCustomMessageListener : IOpAmpListener<CustomMessageMessage>
