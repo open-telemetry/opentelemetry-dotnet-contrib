@@ -4,6 +4,7 @@
 #if NETFRAMEWORK
 using System.Net.Http;
 #endif
+using OpenTelemetry.Resources.AWS.Models;
 
 namespace OpenTelemetry.Resources.AWS.Tests;
 
@@ -86,6 +87,64 @@ public class AWSEC2DetectorTests
         Assert.Equal("Test image id", resourceAttributes[ExpectedSemanticConventions.AttributeHostImageId]);
         Assert.Equal("Test aws region", resourceAttributes[ExpectedSemanticConventions.AttributeCloudRegion]);
         Assert.Equal("Test host name", resourceAttributes[ExpectedSemanticConventions.AttributeHostName]);
+        Assert.Equal("arn:aws:ec2:Test aws region:Test account id:instance/Test instance id", resourceAttributes[ExpectedSemanticConventions.AttributeCloudResourceId]);
+    }
+
+    [Theory]
+    [InlineData("us-east-1", "aws")]
+    [InlineData("eu-west-2", "aws")]
+    [InlineData("cn-north-1", "aws-cn")]
+    [InlineData("us-gov-west-1", "aws-us-gov")]
+    [InlineData("us-iso-east-1", "aws-iso")]
+    [InlineData("us-isob-east-1", "aws-iso-b")]
+    [InlineData("eu-isoe-west-1", "aws-iso-e")]
+    [InlineData("us-isof-south-1", "aws-iso-f")]
+    [InlineData("eusc-de-east-1", "aws-eusc")]
+    public void TestExtractResourceAttributesSetsInstanceArnForPartition(string region, string partition)
+    {
+        var awsEC2Detector = new AWSEC2Detector(new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest));
+        var identity = new AWSEC2IdentityDocumentModel()
+        {
+            AccountId = "123456789012",
+            InstanceId = "i-0123456789abcdef0",
+            Region = region,
+        };
+
+        var resourceAttributes = awsEC2Detector.ExtractResourceAttributes(identity, "Test host name").ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal($"arn:{partition}:ec2:{region}:123456789012:instance/i-0123456789abcdef0", resourceAttributes[ExpectedSemanticConventions.AttributeCloudResourceId]);
+    }
+
+    [Theory]
+    [InlineData(null, "123456789012", "i-0123456789abcdef0")]
+    [InlineData("", "123456789012", "i-0123456789abcdef0")]
+    [InlineData("us-east-1", null, "i-0123456789abcdef0")]
+    [InlineData("us-east-1", "", "i-0123456789abcdef0")]
+    [InlineData("us-east-1", "123456789012", null)]
+    [InlineData("us-east-1", "123456789012", "")]
+    public void TestExtractResourceAttributesOmitsInstanceArnWhenPartMissing(string? region, string? accountId, string? instanceId)
+    {
+        var awsEC2Detector = new AWSEC2Detector(new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest));
+        var identity = new AWSEC2IdentityDocumentModel()
+        {
+            AccountId = accountId,
+            InstanceId = instanceId,
+            Region = region,
+        };
+
+        var resourceAttributes = awsEC2Detector.ExtractResourceAttributes(identity, "Test host name").ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.DoesNotContain(ExpectedSemanticConventions.AttributeCloudResourceId, resourceAttributes.Keys);
+    }
+
+    [Fact]
+    public void TestExtractResourceAttributesOmitsInstanceArnWithoutIdentity()
+    {
+        var awsEC2Detector = new AWSEC2Detector(new OpenTelemetry.AWS.AWSSemanticConventions(SemanticConventionVersion.Latest));
+
+        var resourceAttributes = awsEC2Detector.ExtractResourceAttributes(null, "Test host name").ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.DoesNotContain(ExpectedSemanticConventions.AttributeCloudResourceId, resourceAttributes.Keys);
     }
 
     [Fact]
@@ -111,6 +170,7 @@ public class AWSEC2DetectorTests
         public const string AttributeCloudAccountID = "cloud.account.id";
         public const string AttributeCloudAvailabilityZone = "cloud.availability_zone";
         public const string AttributeCloudRegion = "cloud.region";
+        public const string AttributeCloudResourceId = "cloud.resource_id";
         public const string AttributeHostID = "host.id";
         public const string AttributeHostImageId = "host.image.id";
         public const string AttributeHostType = "host.type";

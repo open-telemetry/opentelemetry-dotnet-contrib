@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+* Add `SemanticConventionVersion.V1_46_0`, which
+  `SemanticConventionVersion.Latest` now maps to. Selecting this version does not
+  change the attributes emitted by the resource detectors.
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
+
+* `AWSEC2Detector` also sets the `cloud.resource_id` resource attribute to the
+  ARN of the EC2 instance.
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
+
 * `AWSEKSDetector` now looks for the Kubernetes service account token and CA
   certificate at the Windows mount path (`C:\var\run\secrets\kubernetes.io\serviceaccount`,
   or under `CONTAINER_SANDBOX_MOUNT_POINT` for HostProcess containers), and
