@@ -85,6 +85,10 @@ public class AWSECSDetectorTests
             """{"Cluster":"default","TaskARN":"arn:aws:ecs:us-east-2:012345678910:task/9781c248-0edd-4cdb-9a93-f63cb662a5d3","Family":"app","Revision":"5","AvailabilityZone":"us-east-2b"}""");
         using var cgroupFile = new TempFile("0::/");
 
+        // Windows has no cgroup file at all, so reading it throws instead of
+        // returning no container id. Detection must carry on to the v3 endpoint.
+        File.Delete(cgroupFile.FilePath);
+
         using (EnvironmentVariableScope.Create(
             (AWSECSMetadataURLKey, metadataEndpoint.Address.ToString()),
             (AWSECSMetadataURLV4Key, null)))
