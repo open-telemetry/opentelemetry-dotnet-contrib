@@ -239,6 +239,7 @@ internal class AWSLambdaUtils
                 .AddAttributeFaasName(GetFunctionName(context))
                 .AddAttributeFaasExecution(context.AwsRequestId)
                 .AddAttributeFaasID(GetFaasId(functionArn))
+                .AddAttributeAWSLambdaInvokedArn(functionArn)
                 .AddAttributeFaasInstance(GetFunctionInstance(context))
                 .AddAttributeFaasMaxMemory(GetFunctionMemorySize(context))
                 .AddAttributeCloudAccountID(GetAccountId(functionArn))

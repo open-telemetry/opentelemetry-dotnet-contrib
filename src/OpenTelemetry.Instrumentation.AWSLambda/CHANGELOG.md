@@ -34,6 +34,11 @@ Released 2026-Dec-18
   `AWS_LAMBDA_LOG_GROUP_NAME` environment variable.
   ([#6088](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6088))
 
+* Added the `aws.lambda.invoked_arn` span attribute for all
+  `SemanticConventionVersion` values. It holds
+  `ILambdaContext.InvokedFunctionArn`, including any alias or version qualifier.
+  ([#6236](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6236))
+
 ## 1.21.0
 
 Released 2026-Nov-11
