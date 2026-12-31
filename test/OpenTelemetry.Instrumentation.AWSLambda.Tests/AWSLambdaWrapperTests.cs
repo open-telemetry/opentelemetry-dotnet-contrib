@@ -7,6 +7,8 @@ using Amazon.Lambda.ApplicationLoadBalancerEvents;
 using Amazon.Lambda.Core;
 using Amazon.Lambda.SNSEvents;
 using Amazon.Lambda.SQSEvents;
+using OpenTelemetry.AWS;
+using OpenTelemetry.Instrumentation.AWSLambda.Implementation;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
@@ -77,6 +79,7 @@ public class AWSLambdaWrapperTests : IDisposable
     [InlineData(SemanticConventionVersion.V1_29_0, "faas.invocation_id")]
     [InlineData(SemanticConventionVersion.V1_40_0, "faas.invocation_id")]
     [InlineData(SemanticConventionVersion.V1_45_0, "faas.invocation.id")]
+    [InlineData(SemanticConventionVersion.V1_46_0, "faas.invocation.id")]
     [InlineData(SemanticConventionVersion.Latest, "faas.invocation.id")]
     public void TraceSetsInvocationIdAttributeForSemanticConventionVersion(SemanticConventionVersion version, string expectedName)
     {
@@ -96,6 +99,50 @@ public class AWSLambdaWrapperTests : IDisposable
 
         var unexpectedName = expectedName == "faas.invocation.id" ? "faas.invocation_id" : "faas.invocation.id";
         Assert.Null(activity.GetTagValue(unexpectedName));
+    }
+
+    [Theory]
+    [InlineData(SemanticConventionVersion.V1_28_0, "faas.coldstart", "faas.instance", "1.28.0")]
+    [InlineData(SemanticConventionVersion.V1_29_0, "faas.coldstart", "faas.instance", "1.29.0")]
+    [InlineData(SemanticConventionVersion.V1_40_0, "faas.coldstart", "faas.instance", "1.40.0")]
+    [InlineData(SemanticConventionVersion.V1_45_0, "faas.coldstart", "faas.instance", "1.45.0")]
+    [InlineData(SemanticConventionVersion.V1_46_0, "faas.invocation.cold_start", "faas.instance.id", "1.46.0")]
+    [InlineData(SemanticConventionVersion.Latest, "faas.invocation.cold_start", "faas.instance.id", "1.46.0")]
+    public void TraceSetsColdStartAndInstanceAttributesForSemanticConventionVersion(
+        SemanticConventionVersion version,
+        string expectedColdStartName,
+        string expectedInstanceName,
+        string expectedSchemaVersion)
+    {
+        AWSLambdaWrapper.ResetColdStart();
+
+        var exportedItems = new List<Activity>();
+
+        using (var tracerProvider = Sdk.CreateTracerProviderBuilder()
+                   .AddAWSLambdaConfigurations(opt => opt.SemanticConventionVersion = version)
+                   .AddInMemoryExporter(exportedItems)
+                   .Build()!)
+        {
+            AWSLambdaWrapper.Trace(tracerProvider, this.sampleHandlers.SampleHandlerSyncInputAndReturn, "TestStream", this.sampleLambdaContext, default);
+        }
+
+        var activity = Assert.Single(exportedItems);
+
+        var coldStart = Assert.IsType<bool>(activity.GetTagItem(expectedColdStartName));
+        Assert.True(coldStart);
+        Assert.Equal(this.sampleLambdaContext.LogStreamName, activity.GetTagValue(expectedInstanceName));
+
+        var unexpectedColdStartName = expectedColdStartName == "faas.coldstart" ? "faas.invocation.cold_start" : "faas.coldstart";
+        var unexpectedInstanceName = expectedInstanceName == "faas.instance" ? "faas.instance.id" : "faas.instance";
+        Assert.Null(activity.GetTagValue(unexpectedColdStartName));
+        Assert.Null(activity.GetTagValue(unexpectedInstanceName));
+
+        var resource = new AWSLambdaResourceDetector(new AWSSemanticConventions(version)).Detect();
+        var resourceAttributes = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal("2025/07/21/[$LATEST]7b176c212e954e62adfb9b5451cb5374", resourceAttributes[expectedInstanceName]);
+        Assert.DoesNotContain(unexpectedInstanceName, resourceAttributes.Keys);
+        Assert.Equal($"https://opentelemetry.io/schemas/{expectedSchemaVersion}", resource.SchemaUrl);
     }
 
     [Theory]
@@ -1147,7 +1194,7 @@ public class AWSLambdaWrapperTests : IDisposable
         public const string AttributeFaasID = "cloud.resource_id";
         public const string AttributeFaasTrigger = "faas.trigger";
         public const string AttributeFaasVersion = "faas.version";
-        public const string AttributeFaasInstance = "faas.instance";
+        public const string AttributeFaasInstance = "faas.instance.id";
         public const string AttributeFaasMaxMemory = "faas.max_memory";
         public const string AttributeLogGroupNames = "aws.log.group.names";
     }

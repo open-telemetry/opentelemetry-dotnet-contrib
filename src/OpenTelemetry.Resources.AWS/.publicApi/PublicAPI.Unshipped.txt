@@ -1,0 +1,1 @@
+OpenTelemetry.Resources.AWS.SemanticConventionVersion.V1_46_0 = 5 -> OpenTelemetry.Resources.AWS.SemanticConventionVersion
