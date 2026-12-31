@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* `AddAWSLambdaConfigurations()` now excludes `HttpClient` calls to the AWS
+  Lambda Runtime API (`AWS_LAMBDA_RUNTIME_API`) from HTTP client tracing by
+  default. Set `AWSLambdaInstrumentationOptions.DisableRuntimeApiFilter` to
+  `true` to record those spans.
+  ([#6195](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6195))
+
 ## 1.22.0
 
 Released 2026-Dec-18

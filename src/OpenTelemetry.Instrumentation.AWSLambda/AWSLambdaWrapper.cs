@@ -21,6 +21,8 @@ public static class AWSLambdaWrapper
 
     internal const string DisableUrlQueryRedactionEnvVarName = "OTEL_DOTNET_EXPERIMENTAL_AWS_LAMBDA_DISABLE_URL_QUERY_REDACTION";
 
+    internal const string RuntimeApiEnvVarName = "AWS_LAMBDA_RUNTIME_API";
+
     private const string BaggageSlotName = "otel.baggage";
 
     private const string ErrorTypeAttributeName = "error.type";
