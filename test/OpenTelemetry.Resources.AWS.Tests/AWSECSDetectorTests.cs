@@ -14,6 +14,10 @@ using Microsoft.Extensions.Hosting;
 
 namespace OpenTelemetry.Resources.AWS.Tests;
 
+// These tests mutate the process-wide ECS_CONTAINER_METADATA_URI[_V4]
+// variables, so they share the non-parallel collection with the metadata
+// timeout tests that set the same variables.
+[Collection(nameof(MetadataEndpointTimeoutTests))]
 public class AWSECSDetectorTests
 {
     private const string AWSECSMetadataFilePath = "SampleMetadataFiles/testcgroup";
