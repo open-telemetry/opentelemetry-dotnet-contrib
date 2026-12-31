@@ -39,6 +39,14 @@ public class TelemetryEndpointBehaviorTests
 
 #if NETFRAMEWORK
     [Fact]
+    public void AddTracingErrorHandler_WithNullChannelDispatcher_ThrowsArgumentNullException()
+    {
+        var exception = Assert.Throws<ArgumentNullException>(() => TelemetryEndpointBehavior.AddTracingErrorHandler(null!));
+
+        Assert.Equal("channelDispatcher", exception.ParamName);
+    }
+
+    [Fact]
     public void ApplyDispatchBehavior_OverlappingBehaviorsAddSingleTracingErrorHandler()
     {
         var address = new Uri($"net.tcp://localhost:{TcpPortProvider.GetOpenPort()}/");

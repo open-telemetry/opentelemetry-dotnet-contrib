@@ -98,6 +98,8 @@ public class TelemetryEndpointBehavior : IEndpointBehavior
 #if NETFRAMEWORK
     internal static void AddTracingErrorHandler(ChannelDispatcher channelDispatcher)
     {
+        Guard.ThrowIfNull(channelDispatcher);
+
         if (!channelDispatcher.ErrorHandlers.Any(errorHandler => errorHandler is TracingErrorHandler))
         {
             channelDispatcher.ErrorHandlers.Add(new TracingErrorHandler());
