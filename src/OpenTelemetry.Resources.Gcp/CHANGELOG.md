@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Fix Google Cloud Run service and job detection to prefer `instance.region`
+  metadata (falling back to the zone-derived region) for `cloud.region` and
+  `cloud.resource_id`, and populate `faas.instance.id` from `instance.id`
+  metadata on Cloud Run jobs.
+  ([#6253](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6253))
+
 ## 1.0.0-alpha.11
 
 Released 2026-Dec-18

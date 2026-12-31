@@ -8,6 +8,7 @@ using Greet;
 using Grpc.Net.Client;
 using Microsoft.Extensions.DependencyInjection;
 #if !NETFRAMEWORK
+using Grpc.Net.Client.Balancer;
 using OpenTelemetry.Context.Propagation;
 #endif
 using OpenTelemetry.Instrumentation.Grpc.Tests.GrpcTestHelpers;
@@ -83,7 +84,9 @@ public partial class GrpcTests(WeaverFixture weaver, ITestOutputHelper outputHel
         Assert.Equal("grpc", activity.GetTagValue(SemanticConventions.AttributeRpcSystemName));
         Assert.Equal("greet.Greeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
 
-        Assert.Equal(uri.Host, activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        var expectedServerAddress = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.Substring(1, uri.Host.Length - 2) : uri.Host;
+
+        Assert.Equal(expectedServerAddress, activity.GetTagValue(SemanticConventions.AttributeServerAddress));
         Assert.Equal(uri.Port, activity.GetTagValue(SemanticConventions.AttributeServerPort));
         Assert.Equal(ActivityStatusCode.Unset, activity.Status);
 
@@ -758,6 +761,61 @@ public partial class GrpcTests(WeaverFixture weaver, ITestOutputHelper outputHel
                 new BaggagePropagator(),
             ]));
         }
+    }
+
+    [Fact]
+    public void GrpcClientCallToDnsTargetSetsServerTagsFromTarget()
+    {
+        var exportedItems = new List<Activity>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                .SetSampler(new AlwaysOnSampler())
+                .AddGrpcClientInstrumentation()
+                .AddInMemoryExporter(exportedItems)
+                .Build())
+        {
+            using var channel = GrpcChannel.ForAddress($"dns:///localhost:{this.server.Address.Port}", new GrpcChannelOptions
+            {
+                Credentials = global::Grpc.Core.ChannelCredentials.Insecure,
+            });
+            var client = new Greeter.GreeterClient(channel);
+            _ = client.SayHello(new HelloRequest(), cancellationToken: TestContext.Current.CancellationToken);
+        }
+
+        var activity = Assert.Single(exportedItems);
+        Assert.Equal("OK", activity.GetTagValue(SemanticConventions.AttributeRpcStatusCode));
+        Assert.Equal("localhost", activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Equal(this.server.Address.Port, activity.GetTagValue(SemanticConventions.AttributeServerPort));
+    }
+
+    [Fact]
+    public void GrpcClientCallToStaticTargetDoesNotSetServerTags()
+    {
+        var exportedItems = new List<Activity>();
+
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<ResolverFactory>(new StaticResolverFactory(_ => [new BalancerAddress("127.0.0.1", this.server.Address.Port)]))
+            .BuildServiceProvider();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                .SetSampler(new AlwaysOnSampler())
+                .AddGrpcClientInstrumentation()
+                .AddInMemoryExporter(exportedItems)
+                .Build())
+        {
+            using var channel = GrpcChannel.ForAddress("static:///backend", new GrpcChannelOptions
+            {
+                Credentials = global::Grpc.Core.ChannelCredentials.Insecure,
+                ServiceProvider = serviceProvider,
+            });
+            var client = new Greeter.GreeterClient(channel);
+            _ = client.SayHello(new HelloRequest(), cancellationToken: TestContext.Current.CancellationToken);
+        }
+
+        var activity = Assert.Single(exportedItems);
+        Assert.Equal("OK", activity.GetTagValue(SemanticConventions.AttributeRpcStatusCode));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerAddress));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeServerPort));
     }
 #endif
 

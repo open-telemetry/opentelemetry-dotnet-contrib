@@ -47,7 +47,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -96,7 +96,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         DeliveryResult<TKey, TValue> result;
@@ -142,7 +142,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topic, message);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         string? errorType = null;
@@ -185,7 +185,7 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         using var activity = this.StartPublishActivity(start, topicPartition.Topic, message, topicPartition.Partition);
         if (activity != null)
         {
-            this.InjectActivity(activity, message);
+            message = this.CreateMessageWithTraceContext(activity, message);
         }
 
         string? errorType = null;
@@ -321,6 +321,37 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         ConfluentKafkaCommon.OperationDurationHistogram.Record(duration.TotalSeconds, in tags);
     }
 
+    private static void InjectTraceContext(Headers headers, string key, string value)
+    {
+        RemoveHeader(headers, key);
+        headers.Add(key, Encoding.UTF8.GetBytes(value));
+    }
+
+    private static void RemoveHeader(Headers headers, string key)
+    {
+        // Headers.Remove allocates on every call, so it only runs when the key is present.
+        if (headers.TryGetLastBytes(key, out _))
+        {
+            headers.Remove(key);
+        }
+    }
+
+    private static Headers CreateHeaders(int capacity)
+    {
+        // Headers has no capacity constructor, so its backing list is sized to avoid regrowing it while copying.
+        var headers = new Headers();
+        if (headers.BackingList is List<IHeader> list)
+        {
+            list.Capacity = capacity;
+        }
+
+        return headers;
+    }
+
+    // Confluent.Kafka 2.4.0 has Headers.Add(Header) but no Headers.Add(IHeader).
+    private static void AddHeader(Headers headers, IHeader header)
+        => headers.Add(header as Header ?? new Header(header.Key, header.GetValueBytes()));
+
     private Activity? StartPublishActivity(DateTimeOffset start, string topic, Message<TKey, TValue> message, int? partition = null)
     {
         if (!this.options.Traces)
@@ -390,12 +421,76 @@ internal sealed class InstrumentedProducer<TKey, TValue> : IProducer<TKey, TValu
         return activity;
     }
 
-    private void InjectActivity(Activity? activity, Message<TKey, TValue> message) =>
-        this.propagator.Inject(new PropagationContext(activity?.Context ?? default, Baggage.Current), message, this.InjectTraceContext);
-
-    private void InjectTraceContext(Message<TKey, TValue> message, string key, string value)
+    /// <summary>
+    /// Returns a copy of <paramref name="message"/> carrying the trace context of
+    /// <paramref name="activity"/> for the wrapped producer. When the copy has headers,
+    /// a copy of them is assigned to <paramref name="message"/>.
+    /// </summary>
+    private Message<TKey, TValue> CreateMessageWithTraceContext(Activity activity, Message<TKey, TValue> message)
     {
-        message.Headers ??= [];
-        message.Headers.Add(key, Encoding.UTF8.GetBytes(value));
+        // The application's Headers instance may be shared with other messages or
+        // threads, so it is never modified and this send gets a new collection. A
+        // propagator's Fields lists only the keys it may write, and its getter can throw, so the
+        // headers it wrote are collected first and replace existing headers with the
+        // same keys.
+        var headers = new Headers();
+        this.propagator.Inject(new PropagationContext(activity.Context, Baggage.Current), headers, InjectTraceContext);
+
+        // Another send of the same message can assign message.Headers at any time.
+        var existing = message.Headers;
+        if (existing != null)
+        {
+            var injected = headers;
+            headers = CreateHeaders(existing.Count + injected.Count);
+
+            // A tracestate belongs to the traceparent it was sent with, and the propagator
+            // writes one only when the new context has one.
+            var injectsTraceParent = injected.TryGetLastBytes("traceparent", out _);
+
+            // Indexing avoids the enumerator that foreach allocates on every send.
+            for (var i = 0; i < existing.Count; i++)
+            {
+                var header = existing[i];
+                if (injected.TryGetLastBytes(header.Key, out _)
+                    || (injectsTraceParent && string.Equals(header.Key, "tracestate", StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                AddHeader(headers, header);
+            }
+
+            for (var i = 0; i < injected.Count; i++)
+            {
+                AddHeader(headers, injected[i]);
+            }
+        }
+
+        if (existing == null && headers.Count == 0)
+        {
+            return new Message<TKey, TValue>
+            {
+                Key = message.Key,
+                Value = message.Value,
+                Timestamp = message.Timestamp,
+            };
+        }
+
+        // A concurrent send can replace message.Headers and a serializer can add headers,
+        // so the caller and the inner producer each get their own collection.
+        var callerHeaders = CreateHeaders(headers.Count);
+        for (var i = 0; i < headers.Count; i++)
+        {
+            AddHeader(callerHeaders, headers[i]);
+        }
+
+        message.Headers = callerHeaders;
+        return new Message<TKey, TValue>
+        {
+            Key = message.Key,
+            Value = message.Value,
+            Timestamp = message.Timestamp,
+            Headers = headers,
+        };
     }
 }
