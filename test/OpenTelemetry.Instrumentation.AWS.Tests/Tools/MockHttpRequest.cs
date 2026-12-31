@@ -29,6 +29,8 @@ internal class MockHttpRequest : IHttpRequest<Stream>
 
     public bool IsSetRequestHeadersCalled { get; set; }
 
+    public IDictionary<string, string>? RequestHeaders { get; private set; }
+
     public bool IsGetRequestContentCalled { get; set; }
 
     public string? Method { get; set; }
@@ -43,7 +45,11 @@ internal class MockHttpRequest : IHttpRequest<Stream>
 
     public void ConfigureRequest(IRequestContext requestContext) => this.IsConfigureRequestCalled = true;
 
-    public void SetRequestHeaders(IDictionary<string, string> headers) => this.IsSetRequestHeadersCalled = true;
+    public void SetRequestHeaders(IDictionary<string, string> headers)
+    {
+        this.IsSetRequestHeadersCalled = true;
+        this.RequestHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+    }
 
     public Stream GetRequestContent()
     {
@@ -122,6 +128,8 @@ internal class MockHttpRequest : IHttpRequest<HttpContent>
 
     public bool IsSetRequestHeadersCalled { get; set; }
 
+    public IDictionary<string, string>? RequestHeaders { get; private set; }
+
     public bool IsGetRequestContentCalled { get; set; }
 
     public string? Method { get; set; }
@@ -170,7 +178,11 @@ internal class MockHttpRequest : IHttpRequest<HttpContent>
         return Task.FromResult(CustomWebResponse.GenerateWebResponse(response));
     }
 
-    public void SetRequestHeaders(IDictionary<string, string> headers) => this.IsSetRequestHeadersCalled = true;
+    public void SetRequestHeaders(IDictionary<string, string> headers)
+    {
+        this.IsSetRequestHeadersCalled = true;
+        this.RequestHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+    }
 
     public IHttpRequestStreamHandle SetupHttpRequestStreamPublisher(IDictionary<string, string> contentHeaders, IHttpRequestStreamPublisher publisher) => throw new NotImplementedException();
 
