@@ -25,15 +25,16 @@ public sealed class FuzzedSql(int seed)
     /// Renders the statement.
     /// </summary>
     /// <param name="contentSeed">The seed of the content of the literals and the comments.</param>
+    /// <param name="useStableMySqlQuotes">Whether to use MySQL literal boundaries that agree in both backslash modes.</param>
     /// <returns>The statement and the secrets in the literals and the comments of it.</returns>
-    public (string Sql, IReadOnlyList<string> Secrets) Render(int contentSeed)
+    public (string Sql, IReadOnlyList<string> Secrets) Render(int contentSeed, bool useStableMySqlQuotes = false)
     {
-        var builder = new Builder(new Random(this.Seed), new Random(contentSeed), this.UseBackslashEscapes);
+        var builder = new Builder(new Random(this.Seed), new Random(contentSeed), this.UseBackslashEscapes, useStableMySqlQuotes);
 
         return (builder.BuildStatements(), builder.Secrets);
     }
 
-    private sealed class Builder(Random structure, Random content, bool backslash)
+    private sealed class Builder(Random structure, Random content, bool backslash, bool useStableMySqlQuotes)
     {
         private static readonly string[] BodyFragments =
         [
@@ -59,6 +60,8 @@ public sealed class FuzzedSql(int seed)
         {
             "single-backslash" => fragment == "\\" ? "\\\\" : fragment == "'" ? "\\'" : fragment,
             "double-backslash" => fragment == "\\" ? "\\\\" : fragment == "\"" ? "\\\"" : fragment,
+            "single-stable" => fragment.Replace("\\", "\\\\").Replace("'", "''"),
+            "double-stable" => fragment.Replace("\\", "\\\\").Replace("\"", "\"\""),
             "dollar" => fragment == "$$" ? "$x" : fragment,
             _ => fragment,
         };
@@ -226,8 +229,8 @@ public sealed class FuzzedSql(int seed)
             {
                 return kind switch
                 {
-                    0 or 1 => $"'{this.Body("single-backslash")}'",
-                    2 or 3 => $"\"{this.Body("double-backslash")}\"",
+                    0 or 1 => $"'{this.Body(useStableMySqlQuotes ? "single-stable" : "single-backslash")}'",
+                    2 or 3 => $"\"{this.Body(useStableMySqlQuotes ? "double-stable" : "double-backslash")}\"",
                     4 => this.Number(),
                     5 => this.Number("0x"),
                     _ => "''",

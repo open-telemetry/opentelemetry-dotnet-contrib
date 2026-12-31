@@ -48,10 +48,20 @@ internal static class EntityFrameworkQueryTextProcessor
     {
         if (!EntityFrameworkProviderInfo.IsSqlLikeProvider(context.ProviderName))
         {
-            return DbQueryTextSanitizationResult.NotSanitized;
+            // Unknown providers may execute SQL with dialect-specific quoting. Without a known dialect,
+            // emitting the original text would bypass sanitization. Known non-SQL providers retain theirs.
+            var (_, dbSystemName) = EntityFrameworkProviderInfo.GetDbSystemNames(context.ProviderName);
+            return dbSystemName == DbSystemNames.OtherSql
+                ? DbQueryTextSanitizationResult.Suppress
+                : DbQueryTextSanitizationResult.NotSanitized;
         }
 
         var sqlStatementInfo = SqlProcessor.GetSanitizedSql(context.QueryText, EntityFrameworkProviderInfo.GetSqlDialect(context.ProviderName));
+
+        if (sqlStatementInfo.SuppressQueryText)
+        {
+            return DbQueryTextSanitizationResult.Suppress;
+        }
 
         return DbQueryTextSanitizationResult.Sanitized(sqlStatementInfo.SanitizedSql, sqlStatementInfo.DbQuerySummary);
     }

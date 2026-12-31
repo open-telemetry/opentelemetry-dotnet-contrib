@@ -7,6 +7,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
 using OpenTelemetry.Instrumentation.EntityFrameworkCore.Implementation;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
@@ -53,6 +54,9 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         names =
         [
             "IBM.EntityFrameworkCore",
+            "IBM.Data.DB2.Core.DB2Command",
+            "IBM.Data.DB2.DB2Command",
+            "IBM.Data.Db2.DB2Command",
             "IBM.EntityFrameworkCore-lnx",
             "IBM.EntityFrameworkCore-osx",
         ];
@@ -79,6 +83,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Microsoft.Data.SqlClient.SqlCommand",
             "Microsoft.EntityFrameworkCore.SqlServer",
+            "System.Data.SqlClient.SqlCommand",
         ];
 
         foreach (var name in names)
@@ -91,6 +96,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Devart.Data.MySql.Entity.EFCore",
             "Devart.Data.MySql.MySqlCommand",
+            "MySqlConnector.MySqlCommand",
             "MySql.Data.EntityFrameworkCore",
             "MySql.Data.MySqlClient.MySqlCommand",
             "MySql.EntityFrameworkCore",
@@ -134,6 +140,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         names =
         [
             "Devart.Data.SQLite.Entity.EFCore",
+            "Devart.Data.SQLite.SQLiteCommand",
             "Microsoft.Data.Sqlite.SqliteCommand",
             "Microsoft.EntityFrameworkCore.Sqlite",
         ];
@@ -196,6 +203,8 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
                 "gcp.spanner" => SqlProcessor.SqlDialect.GoogleSql,
                 "microsoft.sql_server" => SqlProcessor.SqlDialect.SqlServer,
                 "sqlite" => SqlProcessor.SqlDialect.Sqlite,
+                "postgresql" => SqlProcessor.SqlDialect.PostgreSql,
+                "ibm.db2" => SqlProcessor.SqlDialect.Db2,
                 "oracle.db" => SqlProcessor.SqlDialect.Oracle,
                 "firebirdsql" => SqlProcessor.SqlDialect.Firebird,
                 "teradata" => SqlProcessor.SqlDialect.Teradata,
@@ -218,16 +227,21 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         [
             "Devart.Data.MySql.Entity.EFCore",
             "Devart.Data.MySql.MySqlCommand",
+            "MySqlConnector.MySqlCommand",
             "Devart.Data.Oracle.Entity.EFCore",
             "Devart.Data.Oracle.OracleCommand",
             "Devart.Data.PostgreSql.Entity.EFCore",
             "Devart.Data.PostgreSql.PgSqlCommand",
             "Devart.Data.SQLite.Entity.EFCore",
+            "Devart.Data.SQLite.SQLiteCommand",
             "FirebirdSql.Data.FirebirdClient.FbCommand",
             "FirebirdSql.EntityFrameworkCore.Firebird",
             "Google.Cloud.EntityFrameworkCore.Spanner",
             "Google.Cloud.Spanner.Data.SpannerCommand",
             "IBM.EntityFrameworkCore",
+            "IBM.Data.DB2.Core.DB2Command",
+            "IBM.Data.DB2.DB2Command",
+            "IBM.Data.Db2.DB2Command",
             "IBM.EntityFrameworkCore-lnx",
             "IBM.EntityFrameworkCore-osx",
             "Microsoft.Data.SqlClient.SqlCommand",
@@ -242,6 +256,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
             "Oracle.EntityFrameworkCore",
             "Oracle.ManagedDataAccess.Client.OracleCommand",
             "Pomelo.EntityFrameworkCore.MySql",
+            "System.Data.SqlClient.SqlCommand",
             "Teradata.Client.Provider.TdCommand",
             "Teradata.EntityFrameworkCore",
         ];
@@ -290,7 +305,7 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
     }
 
     [Theory]
-    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandCreated, true)]
+    [InlineData("Microsoft.EntityFrameworkCore.Database.Command.CommandCreated", false)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, true)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted, true)]
     [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandCanceled, true)]
@@ -678,6 +693,312 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         Assert.DoesNotContain(eventListener.Events, e => e.EventId == 2);
     }
 
+    [Fact]
+    public void ConnectionOpenFailuresPreserveCallerActivity()
+    {
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite("Data Source=:memory:")
+            .AddInterceptors(new ConnectionOpenFailureInterceptor())
+            .Options;
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+
+        for (var i = 0; i < 3; i++)
+        {
+            using var context = new ItemsContext(contextOptions);
+            Assert.Throws<InvalidOperationException>(() => context.Database.ExecuteSqlRaw("select 1"));
+            Assert.Same(caller, Activity.Current);
+        }
+
+        Assert.Empty(exportedItems);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SampledNestedCommandCompletesOnlyItsOwnActivity(bool innerCommandFails)
+    {
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .SetSampler(new AlwaysOnSampler())
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var innerCommandText = innerCommandFails ? "select * from no_table" : "select 1";
+        var interceptor = new NestedCommandInterceptor(this.contextOptions, innerCommandText);
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite(this.connection)
+            .AddInterceptors(interceptor)
+            .Options;
+
+        using var context = new ItemsContext(contextOptions);
+        _ = context.Set<Item>().OrderBy(e => e.Name).ToList();
+
+        Assert.Equal(EntityFrameworkDiagnosticListener.ActivitySource.Name, interceptor.SourceAfterInnerCommand);
+        Assert.False(interceptor.StoppedAfterInnerCommand);
+        Assert.Equal(2, exportedItems.Count);
+        Assert.Same(exportedItems[1], exportedItems[0].Parent);
+        Assert.Equal(innerCommandFails ? ActivityStatusCode.Error : ActivityStatusCode.Unset, exportedItems[0].Status);
+        Assert.Equal(ActivityStatusCode.Unset, exportedItems[1].Status);
+    }
+
+    [Fact]
+    public void MultipleTracerProvidersUnwindCommandActivitiesInReverseOrder()
+    {
+        var exportedItems = new List<Activity>();
+        using var first = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation(options =>
+                options.EnrichWithIDbCommand = (activity, _) => activity.SetTag("test.provider", "first"))
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+        using var second = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation(options =>
+                options.EnrichWithIDbCommand = (activity, _) => activity.SetTag("test.provider", "second"))
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var context = new ItemsContext(this.contextOptions);
+
+        context.Database.ExecuteSqlRaw("select 1");
+
+        Assert.Same(caller, Activity.Current);
+        Assert.Equal(2, exportedItems.Count);
+        Assert.Same(exportedItems[1], exportedItems[0].Parent);
+        Assert.Same(caller, exportedItems[1].Parent);
+        Assert.Contains(exportedItems, activity => Equals(activity.GetTagItem("test.provider"), "first"));
+        Assert.Contains(exportedItems, activity => Equals(activity.GetTagItem("test.provider"), "second"));
+    }
+
+    [Theory]
+    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted)]
+    [InlineData(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandError)]
+    public void CompletionOnlyConsumesTheMatchingExecution(string completionEvent)
+    {
+        using var source = new DiagnosticListener(EntityFrameworkDiagnosticListener.DiagnosticSourceName);
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var command = this.connection.CreateCommand();
+        command.CommandText = "select 1";
+
+        var execution = new { Command = command, CommandId = Guid.NewGuid() };
+        source.Write(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuting, execution);
+
+        var activity = Activity.Current;
+        Assert.NotNull(activity);
+        Assert.Same(caller, activity.Parent);
+        source.Write(completionEvent, new { Command = command, CommandId = Guid.NewGuid() });
+        Assert.Same(activity, Activity.Current);
+        Assert.False(activity.IsStopped);
+        Assert.Empty(exportedItems);
+
+        source.Write(completionEvent, execution);
+        Assert.Same(activity, Assert.Single(exportedItems));
+        Assert.Same(caller, Activity.Current);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CommandActivityCompletesAfterProviderDisposal(bool detachedCompletion, bool explicitCompletionParent)
+    {
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .Build();
+
+        using var parent = new Activity("parent").SetIdFormat(ActivityIdFormat.W3C).Start();
+        parent.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var interceptor = new DisposeProviderInterceptor(provider, parent, detachedCompletion, explicitCompletionParent);
+        var contextOptions = new DbContextOptionsBuilder<ItemsContext>()
+            .UseSqlite(this.connection)
+            .AddInterceptors(interceptor)
+            .Options;
+
+        using var context = new ItemsContext(contextOptions);
+        var diagnosticSource = context.GetService<DiagnosticSource>();
+
+        context.Database.ExecuteSqlRaw("SELECT 1");
+
+        Assert.NotNull(interceptor.CommandActivity);
+        Assert.True(interceptor.CommandActivity.IsStopped);
+        Assert.Same(interceptor.CompletionActivity ?? parent, Activity.Current);
+        Assert.False(diagnosticSource.IsEnabled(EntityFrameworkDiagnosticListener.EntityFrameworkCoreCommandExecuted));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DetachedStopPreservesSuppressedExecutionContext(bool throwOnStop)
+    {
+        using var source = new ActivitySource(new ActivitySourceOptions("EntityFrameworkCore.Tests.DetachedStop"));
+        var ambientValue = new AsyncLocal<int>();
+        var syncContext = new SynchronizationContext();
+        var observerCalled = false;
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = activitySource => ReferenceEquals(activitySource, source),
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ =>
+            {
+                observerCalled = true;
+                ambientValue.Value = 2;
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                if (throwOnStop)
+                {
+                    throw new InvalidOperationException("The listener failed.");
+                }
+            },
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        using var caller = new Activity("caller").Start();
+        using var command = source.StartActivity("command");
+        Assert.NotNull(command);
+        Activity.Current = caller;
+
+        using var completion = new Activity("completion").Start();
+        ambientValue.Value = 1;
+        var completionContext = ExecutionContext.Capture()!;
+        completion.Stop();
+
+        ExecutionContext.Run(
+            completionContext,
+            _ =>
+            {
+                var previousContext = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(syncContext);
+                try
+                {
+                    using var flow = ExecutionContext.SuppressFlow();
+                    if (throwOnStop)
+                    {
+                        Assert.Throws<InvalidOperationException>(() => DeferredCommandActivity.Stop(command));
+                    }
+                    else
+                    {
+                        DeferredCommandActivity.Stop(command);
+                    }
+
+                    Assert.True(ExecutionContext.IsFlowSuppressed());
+                    Assert.Same(completion, Activity.Current);
+                    Assert.Equal(1, ambientValue.Value);
+                    Assert.Same(syncContext, SynchronizationContext.Current);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(previousContext);
+                }
+            },
+            null);
+
+        Assert.True(observerCalled);
+        Assert.True(command.IsStopped);
+        Assert.Same(caller, Activity.Current);
+    }
+
+    [Fact]
+    public void StopRestoresLiveAncestorIfParentStopsDuringAssignment()
+    {
+        using var source = new ActivitySource(new ActivitySourceOptions("EntityFrameworkCore.Tests.ParentStop"));
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = candidate => ReferenceEquals(candidate, source),
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStopped = _ => throw new InvalidOperationException("The listener failed."),
+        };
+        ActivitySource.AddActivityListener(listener);
+
+        using var ancestor = new Activity("ancestor").Start();
+        var ancestorContext = ExecutionContext.Capture()!;
+        using var parent = new Activity("parent").Start();
+        using var command = source.StartActivity("command");
+        Assert.NotNull(command);
+
+        Activity.CurrentChanged += StopParentWhenRestored;
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => DeferredCommandActivity.Stop(command));
+            Assert.True(parent.IsStopped);
+            Assert.Same(ancestor, Activity.Current);
+        }
+        finally
+        {
+            Activity.CurrentChanged -= StopParentWhenRestored;
+        }
+
+        void StopParentWhenRestored(object? sender, ActivityChangedEventArgs args)
+        {
+            if (ReferenceEquals(args.Previous, command) && ReferenceEquals(args.Current, parent))
+            {
+                ExecutionContext.Run(ancestorContext, static state => ((Activity)state!).Stop(), parent);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThrowingActivityObserverPreservesCaller(bool throwOnStart)
+    {
+        var activitySource = EntityFrameworkDiagnosticListener.ActivitySource;
+        var observerCalls = 0;
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == activitySource.Name,
+            Sample = (ref _) => ActivitySamplingResult.AllData,
+            ActivityStarted = _ => ThrowIf(throwOnStart),
+            ActivityStopped = _ => ThrowIf(!throwOnStart),
+        };
+
+        ActivitySource.AddActivityListener(activityListener);
+
+        var exportedItems = new List<Activity>();
+        using var provider = Sdk.CreateTracerProviderBuilder()
+            .AddEntityFrameworkCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        using var caller = new Activity("caller").SetIdFormat(ActivityIdFormat.W3C).Start();
+        caller.ActivityTraceFlags = ActivityTraceFlags.Recorded;
+        using var context = new ItemsContext(this.contextOptions);
+
+        for (var i = 0; i < 3; i++)
+        {
+            context.Database.ExecuteSqlRaw("select 1");
+            Assert.Same(caller, Activity.Current);
+        }
+
+        Assert.Equal(3, observerCalls);
+        if (throwOnStart)
+        {
+            Assert.Empty(exportedItems);
+        }
+
+        void ThrowIf(bool stop)
+        {
+            if (stop)
+            {
+                observerCalls++;
+                throw new InvalidOperationException("The listener failed.");
+            }
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -852,6 +1173,59 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ShouldSanitizeQueryTextWithoutDbContext(bool emitOldAttributes, bool emitNewAttributes)
+    {
+        var exported = new List<Activity>();
+        var filteredProviders = new List<string?>();
+
+        using (Sdk.CreateTracerProviderBuilder()
+                  .AddInMemoryExporter(exported)
+                  .AddEntityFrameworkCoreInstrumentation(options =>
+                  {
+                      options.EmitOldAttributes = emitOldAttributes;
+                      options.EmitNewAttributes = emitNewAttributes;
+                      options.Filter = (provider, _) =>
+                      {
+                          filteredProviders.Add(provider);
+                          return true;
+                      };
+                  })
+                  .Build())
+        {
+            using var context = new ItemsContext(this.contextOptions);
+            var command = context.GetService<IRawSqlCommandBuilder>()
+                .Build("select * from Items where Name = 'ItemOne'");
+            var parameters = new RelationalCommandParameterObject(
+                context.GetService<IRelationalConnection>(),
+                parameterValues: null,
+                readerColumns: null,
+                context: null,
+                context.GetService<IRelationalCommandDiagnosticsLogger>());
+
+            command.ExecuteNonQuery(parameters);
+        }
+
+        var activity = Assert.Single(exported);
+        const string Expected = "select * from Items where Name = ?";
+
+        if (emitOldAttributes)
+        {
+            Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        }
+
+        if (emitNewAttributes)
+        {
+            Assert.Equal(Expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+            Assert.Equal("select Items", activity.GetTagValue(SemanticConventions.AttributeDbQuerySummary));
+        }
+
+        Assert.Null(Assert.Single(filteredProviders));
+    }
+
     private static SqliteConnection CreateInMemoryDatabase()
     {
         var connection = new SqliteConnection("Filename=:memory:");
@@ -967,6 +1341,53 @@ public class EntityFrameworkDiagnosticListenerTests : IDisposable
         context.AddRange(one, two, three);
 
         context.SaveChanges();
+    }
+
+    private sealed class ConnectionOpenFailureInterceptor : DbConnectionInterceptor
+    {
+        public override InterceptionResult ConnectionOpening(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result) => throw new InvalidOperationException("Connection could not be opened.");
+    }
+
+    private sealed class DisposeProviderInterceptor(
+        TracerProvider provider,
+        Activity parent,
+        bool detachedCompletion,
+        bool explicitCompletionParent) : DbCommandInterceptor, IDisposable
+    {
+        public Activity? CommandActivity { get; private set; }
+
+        public Activity? CompletionActivity { get; private set; }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result)
+        {
+            this.CommandActivity = Activity.Current;
+            provider.Dispose();
+
+            if (detachedCompletion)
+            {
+                Activity.Current = parent;
+                var completionActivity = new Activity("completion");
+                if (explicitCompletionParent)
+                {
+                    completionActivity.SetParentId(parent.TraceId, parent.SpanId, parent.ActivityTraceFlags);
+                }
+
+                this.CompletionActivity = completionActivity.Start();
+            }
+
+            return result;
+        }
+
+        public void Dispose()
+        {
+            this.CompletionActivity?.Dispose();
+        }
     }
 
     /// <summary>

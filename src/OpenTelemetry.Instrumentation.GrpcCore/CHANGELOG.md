@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+## 1.0.0-beta.22
+
+Released 2026-Dec-18
+
+* Isolated new inbound RPCs from ambient activity and baggage, including
+  ThreadLocal baggage across awaits. With no valid incoming trace context, a
+  span created at the inbound boundary starts a new trace. The propagation
+  activity source includes the gRPC schema URL.
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
+
+* Replaced caller-supplied propagation fields when creating a client span and
+  fixed propagation through repeated metadata and reused headers. Existing
+  propagation metadata takes precedence when a client span is dropped or the
+  GrpcCore source has no listeners.
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
+
+* Fixed async client calls leaving their span as the current `Activity` when the
+  caller's activity had already stopped, which could make later calls children
+  of the previous call. Disposed calls that fail before handoff, recorded final
+  client and server statuses, kept canceled responses canceled, and forwarded
+  cancellable stream writes on supported runtimes. Finished client spans when a
+  disposed call's response never settles and kept late request events off those
+  spans. Preserved RPC outcomes when message sizing or activity completion
+  observers fail.
+  ([#6340](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6340))
+
+## 1.0.0-beta.21
+
+Released 2026-Dec-18
+
 * **Breaking Change**: Update to version
   [1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md)
   of the Semantic Conventions for gRPC. The `rpc.response.status_code`

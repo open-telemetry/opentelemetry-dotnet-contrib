@@ -1,1 +1,1 @@
-FROM mcr.microsoft.com/azuredataexplorer/kustainer-linux:latest@sha256:cab47819a7ecc473777d1fdc7f0e98fb49784daf08489182fa290e81245d5ab9
+FROM mcr.microsoft.com/azuredataexplorer/kustainer-linux:latest@sha256:58fe7f78be6cc40e2dd8dfb2fe51aaed4eebd1ea21c056cae11704c25cdac97e

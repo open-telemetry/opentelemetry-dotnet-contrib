@@ -16,7 +16,7 @@ internal class FakeDbConnection : IDbConnection
 
     public virtual string Database => "master";
 
-    public ConnectionState State => ConnectionState.Closed;
+    public virtual ConnectionState State => ConnectionState.Closed;
 
     public IDbTransaction BeginTransaction() => throw new NotImplementedException();
 
@@ -26,7 +26,7 @@ internal class FakeDbConnection : IDbConnection
 
     public void Close() => throw new NotImplementedException();
 
-    public IDbCommand CreateCommand() => throw new NotImplementedException();
+    public virtual IDbCommand CreateCommand() => throw new NotImplementedException();
 
     public void Dispose()
     {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 1.22.0
+
+Released 2026-Dec-18
+
 * Non-finite floating-point attribute values are serialized as JSON `null`.
   ([#6146](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6146))
 

@@ -54,6 +54,128 @@ public class DbQueryTextSanitizationTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AmbiguousSqliteAttachDoesNotEmitQueryAttributes(bool emitOldAttributes, bool emitNewAttributes)
+    {
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(
+            activity,
+            "ATTACH DATABASE 'other.db' AS (SELECT 'reports') KEY opaquevalue",
+            providerName: "Microsoft.EntityFrameworkCore.Sqlite",
+            emitOldAttributes,
+            emitNewAttributes);
+
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbStatement);
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbQueryText);
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbQuerySummary);
+        Assert.Equal("original", activity.DisplayName);
+    }
+
+    [Theory]
+    [InlineData("\uFEFFPRAGMA key = example", "\uFEFFPRAGMA key = ?")]
+    [InlineData("ATTACH DATABASE ':memory:' AS (key)", "ATTACH DATABASE ? AS (key)")]
+    public void SqliteEmitsSanitizedQueryTextInBothAttributeModes(string sql, string expected)
+    {
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(
+            activity,
+            sql,
+            providerName: "Microsoft.EntityFrameworkCore.Sqlite",
+            emitOldAttributes: true,
+            emitNewAttributes: true);
+
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(expected, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void CommentOnlySqlEmitsEmptyQueryText(bool emitOldAttributes, bool emitNewAttributes)
+    {
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(
+            activity,
+            "-- application comment",
+            providerName: "Microsoft.EntityFrameworkCore.Sqlite",
+            emitOldAttributes,
+            emitNewAttributes);
+
+        Assert.Equal(emitOldAttributes ? string.Empty : null, activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal(emitNewAttributes ? string.Empty : null, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeDbQuerySummary));
+        Assert.Equal("original", activity.DisplayName);
+    }
+
+    [Fact]
+    public void EmptyOriginalSqlIsNotParserSuppression()
+    {
+        var result = EntityFrameworkQueryTextProcessor.SanitizeQueryText(
+            new DbQueryTextSanitizationContext("Microsoft.EntityFrameworkCore.Sqlite", string.Empty, null));
+
+        Assert.True(result.IsSanitized);
+        Assert.False(result.SuppressQueryText);
+        Assert.Equal(string.Empty, result.QueryText);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Contoso.Data.CustomCommand")]
+    public void UnknownProviderDoesNotEmitRawQueryText(string? providerName)
+    {
+        const string queryText = "SELECT * FROM items WHERE token = 'opaquevalue'";
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(activity, queryText, providerName, emitOldAttributes: true, emitNewAttributes: true);
+
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbStatement);
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbQueryText);
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Key == SemanticConventions.AttributeDbQuerySummary);
+        Assert.Equal("original", activity.DisplayName);
+    }
+
+    [Theory]
+    [InlineData("Microsoft.EntityFrameworkCore.Sqlite")]
+    [InlineData("FirebirdSql.EntityFrameworkCore.Firebird")]
+    [InlineData("IBM.EntityFrameworkCore")]
+    [InlineData("IBM.Data.DB2.DB2Command")]
+    [InlineData("IBM.Data.Db2.DB2Command")]
+    public void SessionSensitiveDoubleQuotedLiteralIsRedactedFromOldAndNewQueryText(string providerName)
+    {
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(
+            activity,
+            "SELECT \"opaquevalue\"",
+            providerName,
+            emitOldAttributes: true,
+            emitNewAttributes: true);
+
+        Assert.Equal("SELECT ?", activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Equal("SELECT ?", activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+        Assert.DoesNotContain("opaquevalue", activity.DisplayName, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Microsoft.EntityFrameworkCore.Cosmos")]
+    [InlineData("MongoDB.EntityFrameworkCore")]
+    public void KnownNonSqlProviderPreservesQueryText(string providerName)
+    {
+        const string queryText = "find({name: 'opaquevalue'})";
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(activity, queryText, providerName, emitOldAttributes: false, emitNewAttributes: true);
+
+        Assert.Equal(queryText, activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
     [InlineData(null, null)]
     [InlineData("provider", null)]
     [InlineData(null, "SELECT ?")]

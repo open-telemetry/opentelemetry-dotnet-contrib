@@ -31,26 +31,201 @@ public class GcpResourceDetectorTests
             metadataJson: "json",
             projectId: "projectId",
             clusterName: "clusterName",
-            location: "location",
+            location: "europe-west1-b",
             hostName: "hostName",
             instanceId: "instanceId",
-            zone: "us-central1-a",
+            zone: "projects/12345/zones/europe-west1-b",
             namespaceId: "namespaceId",
             podId: "podId",
             containerName: "containerName",
-            clusterLocation: "clusterLocation");
+            clusterLocation: "us-central1-c");
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(8, attrs.Count);
+        Assert.Equal(9, attrs.Count);
         Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, attrs[ResourceSemanticConventions.AttributeCloudProvider]);
         Assert.Equal("projectId", attrs[ResourceSemanticConventions.AttributeCloudAccount]);
         Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, attrs[ResourceSemanticConventions.AttributeCloudPlatform]);
-        Assert.Equal("us-central1-a", attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal("us-central1-c", attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal("us-central1", attrs[ResourceSemanticConventions.AttributeCloudRegion]);
         Assert.Equal("instanceId", attrs[ResourceSemanticConventions.AttributeHostId]);
         Assert.Equal("clusterName", attrs[ResourceSemanticConventions.AttributeK8sCluster]);
         Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
         Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1-c", "us-central1")]
+    [InlineData("europe-west3-c", "europe-west3")]
+    [InlineData("northamerica-northeast2-b", "northamerica-northeast2")]
+    [InlineData("us-west4-ai2b", "us-west4")]
+    public void TestExtractGkeResourceAttributesZonalCluster(string clusterLocation, string expectedRegion)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(9, attrs.Count);
+        Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        Assert.Equal(expectedRegion, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1")]
+    [InlineData("europe-west3")]
+    [InlineData("northamerica-northeast2")]
+    public void TestExtractGkeResourceAttributesRegionalCluster(string clusterLocation)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(8, attrs.Count);
+        Assert.Equal(clusterLocation, attrs[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("us")]
+    [InlineData("uscentral1c")]
+    [InlineData("-")]
+    [InlineData("-central1")]
+    [InlineData("us-")]
+    [InlineData("-central1-c")]
+    [InlineData("us-central1-")]
+    [InlineData("us--c")]
+    [InlineData("us--central1-c")]
+    [InlineData("us-central1-c-extra")]
+    [InlineData("projects/12345/zones/us-central1-a")]
+    [InlineData("us-central1 ")]
+    [InlineData(" us-central1")]
+    [InlineData("us-central1!")]
+    [InlineData("us-central1-?")]
+    [InlineData("US-CENTRAL1")]
+    public void TestExtractGkeResourceAttributesMalformedClusterLocation(string clusterLocation)
+    {
+        var details = new GkePlatformDetails(
+            metadataJson: "json",
+            projectId: "projectId",
+            clusterName: "clusterName",
+            location: "europe-west1-b",
+            hostName: "hostName",
+            instanceId: "instanceId",
+            zone: "projects/12345/zones/europe-west1-b",
+            namespaceId: "namespaceId",
+            podId: "podId",
+            containerName: "containerName",
+            clusterLocation: clusterLocation);
+        var platform = new Platform(details);
+
+        var attrs = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(7, attrs.Count);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, attrs.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudRegion, attrs.Keys);
+        Assert.Equal("instanceId", attrs[ResourceSemanticConventions.AttributeHostId]);
+        Assert.Equal("clusterName", attrs[ResourceSemanticConventions.AttributeK8sCluster]);
+        Assert.Equal("namespaceId", attrs[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("hostName", attrs[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Theory]
+    [InlineData("us-central1", null, "us-central1")]
+    [InlineData("us-central1-c", "us-central1-c", "us-central1")]
+    [InlineData("us-west4-ai2b", "us-west4-ai2b", "us-west4")]
+    public void DetectGkePlatformFromMetadataJsonSetsClusterLocationAttributes(
+        string clusterLocation,
+        string? expectedZone,
+        string expectedRegion)
+    {
+        var metadataJson = $$"""
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "1472385723456792345",
+                    "zone": "projects/1234567890/zones/europe-west1-b",
+                    "attributes": {
+                        "cluster-name": "my-cluster",
+                        "cluster-location": "{{clusterLocation}}"
+                    }
+                }
+            }
+            """;
+        var kubernetesData = new GkePlatformDetails.KubernetesData
+        {
+            PodName = "my-pod",
+            NamespaceName = "my-namespace",
+        };
+        var details = GkePlatformDetails.TryLoad(metadataJson, kubernetesData);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+
+        Assert.NotNull(resource);
+        Assert.NotNull(resource.SchemaUrl);
+
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+        Assert.Equal(expectedZone != null ? 9 : 8, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal(expectedRegion, actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        if (expectedZone != null)
+        {
+            Assert.Equal(expectedZone, actual[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
+        }
+        else
+        {
+            Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, actual.Keys);
+        }
+
+        Assert.Equal("1472385723456792345", actual[ResourceSemanticConventions.AttributeHostId]);
+        Assert.Equal("my-cluster", actual[ResourceSemanticConventions.AttributeK8sCluster]);
+        Assert.Equal("my-namespace", actual[ResourceSemanticConventions.AttributeK8sNamespace]);
+        Assert.Equal("my-pod", actual[ResourceSemanticConventions.AttributeK8sPod]);
+    }
+
+    [Fact]
+    public void TestExtractGkeResourceAttributesWithoutGkeDetails()
+    {
+        var platform = new Platform(new CloudRunJobPlatformDetails("{}", "projectId", "us-central1-a", "jobName"));
+        Assert.Null(platform.GkeDetails);
+
+        var actual = GcpResourceDetector.ExtractGkeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(3, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("projectId", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpGkePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
     }
 
     [Fact]
@@ -127,26 +302,53 @@ public class GcpResourceDetectorTests
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, attrs.Keys);
     }
 
-    [Fact]
-    public void TestExtractCloudRunResourceAttributesWithInstanceId()
+    [Theory]
+    [InlineData("""{"instance":{"id":"0123456789abcdef"}}""", "0123456789abcdef")]
+    [InlineData("""{"instance":{"id":1234567890123456789}}""", "1234567890123456789")]
+    public void TestExtractCloudRunResourceAttributesWithInstanceId(string metadataJson, string expectedInstanceId)
     {
         var cloudRunDetails = new CloudRunPlatformDetails(
-            metadataJson: "json",
+            metadataJson: metadataJson,
             projectId: "projectId",
             zone: "us-central1-a",
             serviceName: "serviceName",
             revisionName: "revisionName",
             configurationName: "configurationName");
         var platform = new Platform(cloudRunDetails);
-        var gceDetails = new GcePlatformDetails(
-            metadataJson: "json",
+
+        // Google.Api.Gax only populates the details of the detected platform.
+        Assert.Null(platform.GceDetails);
+
+        var attrs = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(expectedInstanceId, attrs[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain("faas.instance", attrs.Keys);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("json")]
+    [InlineData("[]")]
+    [InlineData("""{"instance":"id"}""")]
+    [InlineData("""{"project":{"projectId":"projectId"}}""")]
+    [InlineData("""{"instance":{"name":"name"}}""")]
+    [InlineData("""{"instance":{"id":""}}""")]
+    [InlineData("""{"instance":{"id":null}}""")]
+    [InlineData("""{"instance":{"id":true}}""")]
+    public void TestExtractCloudRunResourceAttributesOmitsInstanceIdWhenUnavailable(string metadataJson)
+    {
+        var cloudRunDetails = new CloudRunPlatformDetails(
+            metadataJson: metadataJson,
             projectId: "projectId",
-            instanceId: "test-instance-id",
-            zoneName: "us-central1-a");
-        var attrs = CreateSampleCloudRunResourceAttributes(platform, gceDetails).ToDictionary(x => x.Key, x => x.Value);
-        Assert.NotNull(attrs);
-        Assert.Equal(8, attrs.Count);
-        Assert.Equal("test-instance-id", attrs[ResourceSemanticConventions.AttributeFaasInstance]);
+            zone: "us-central1-a",
+            serviceName: "serviceName",
+            revisionName: "revisionName",
+            configurationName: "configurationName");
+        var platform = new Platform(cloudRunDetails);
+
+        var attrs = GcpResourceDetector.ExtractCloudRunResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasInstanceId, attrs.Keys);
     }
 
     [Fact]
@@ -160,10 +362,28 @@ public class GcpResourceDetectorTests
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGaeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(3, attrs.Count);
+        Assert.Equal(4, attrs.Count);
         Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, attrs[ResourceSemanticConventions.AttributeCloudProvider]);
         Assert.Equal("gcloudProject", attrs[ResourceSemanticConventions.AttributeCloudAccount]);
         Assert.Equal(ResourceAttributeConstants.GcpGaePlatformValue, attrs[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("//appengine.googleapis.com/apps/gcloudProject/services/gaeService/versions/gaeVersion", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
+    }
+
+    [Theory]
+    [InlineData("", "gaeService", "gaeVersion")]
+    [InlineData("gcloudProject", "", "gaeVersion")]
+    [InlineData("gcloudProject", "gaeService", "")]
+    public void TestExtractGaeResourceAttributesOmitsCloudResourceIdWhenComponentMissing(string project, string service, string version)
+    {
+        var details = new GaePlatformDetails(
+            gcloudProject: project,
+            gaeInstance: "gaeInstance",
+            gaeService: service,
+            gaeVersion: version);
+        var platform = new Platform(details);
+        var attrs = GcpResourceDetector.ExtractGaeResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, attrs.Keys);
     }
 
     [Fact]
@@ -195,10 +415,11 @@ public class GcpResourceDetectorTests
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGceResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(8, attrs.Count);
+        Assert.Equal(9, attrs.Count);
         Assert.Equal("projects/12345/machineTypes/n1-standard-1", attrs[ResourceSemanticConventions.AttributeHostType]);
         Assert.Equal("imageName", attrs[ResourceSemanticConventions.AttributeHostImageName]);
         Assert.Equal("instanceName", attrs[ResourceAttributeConstants.AttributeGcpGceInstanceName]);
+        Assert.Equal("//compute.googleapis.com/projects/projectId/zones/us-central1-a/instances/instanceName", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
     }
 
     [Fact]
@@ -244,8 +465,9 @@ public class GcpResourceDetectorTests
         var platform = new Platform(details);
         var attrs = GcpResourceDetector.ExtractGceResourceAttributes(platform).ToDictionary(x => x.Key, x => x.Value);
         Assert.NotNull(attrs);
-        Assert.Equal(6, attrs.Count);
+        Assert.Equal(7, attrs.Count);
         Assert.Equal("instanceName", attrs[ResourceAttributeConstants.AttributeGcpGceInstanceName]);
+        Assert.Equal("//compute.googleapis.com/projects/projectId/zones/us-central1-a/instances/instanceName", attrs[ResourceSemanticConventions.AttributeCloudResourceId]);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeHostType, attrs.Keys);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeHostImageName, attrs.Keys);
     }
@@ -271,6 +493,7 @@ public class GcpResourceDetectorTests
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeHostType, attrs.Keys);
         Assert.DoesNotContain(ResourceSemanticConventions.AttributeHostImageName, attrs.Keys);
         Assert.DoesNotContain(ResourceAttributeConstants.AttributeGcpGceInstanceName, attrs.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, attrs.Keys);
     }
 
     [Fact]
@@ -413,28 +636,5 @@ public class GcpResourceDetectorTests
         Assert.Equal(5, attrs.Count);
 
         Assert.DoesNotContain(listener.Events, e => e.EventName == nameof(GcpResourcesEventSource.FailedToExtractResourceAttributes));
-    }
-
-    // Test method to extract Cloud Run resource attributes with sample GCE details
-    private static List<KeyValuePair<string, object>> CreateSampleCloudRunResourceAttributes(Platform platform, GcePlatformDetails gceDetails)
-    {
-        var attributeList = new List<KeyValuePair<string, object>>
-        {
-            new(ResourceSemanticConventions.AttributeCloudProvider, ResourceAttributeConstants.GcpCloudProviderValue),
-            new(ResourceSemanticConventions.AttributeCloudAccount, platform.ProjectId),
-            new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, platform.CloudRunDetails.Zone),
-            new(ResourceSemanticConventions.AttributeCloudPlatform, ResourceAttributeConstants.GcpCloudRunPlatformValue),
-            new(ResourceSemanticConventions.AttributeCloudRegion, platform.CloudRunDetails.Region),
-            new(ResourceSemanticConventions.AttributeFaasName, platform.CloudRunDetails.ServiceName),
-            new(ResourceSemanticConventions.AttributeFaasVersion, platform.CloudRunDetails.RevisionName),
-        };
-
-        // For faas.instance, use the GCE instance ID from the metadata service
-        if (gceDetails != null && !string.IsNullOrEmpty(gceDetails.InstanceId))
-        {
-            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstance, gceDetails.InstanceId));
-        }
-
-        return attributeList;
     }
 }
