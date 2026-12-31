@@ -227,7 +227,7 @@ jobs:
           # renovate: datasource=nuget depName=dotnet-validate
           DOTNET_VALIDATE_VERSION: '0.0.1-preview.582'
           # renovate: datasource=nuget depName=Meziantou.Framework.NuGetPackageValidation.Tool
-          MEZIANTOU_VALIDATE_NUGET_PACKAGE_VERSION: '2.0.13'
+          MEZIANTOU_VALIDATE_NUGET_PACKAGE_VERSION: '2.0.29'
         shell: pwsh
         run: |
           dotnet tool install --global dotnet-validate --version ${env:DOTNET_VALIDATE_VERSION} --allow-roll-forward
@@ -450,7 +450,7 @@ jobs:
 
     steps:
       - name: Generate GitHub App token
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         id: otelbot-token
         with:
           client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
@@ -524,7 +524,7 @@ jobs:
         shell: pwsh
         env:
           # renovate: datasource=nuget depName=MartinCostello.WaitForNuGetPackage
-          WAIT_FOR_NUGET_PACKAGE_VERSION: '1.3.2'
+          WAIT_FOR_NUGET_PACKAGE_VERSION: '1.4.1'
         run: |
           dotnet tool install --global MartinCostello.WaitForNuGetPackage --version ${env:WAIT_FOR_NUGET_PACKAGE_VERSION} --allow-roll-forward
 
@@ -553,7 +553,7 @@ jobs:
           "published=true" >> ${env:GITHUB_OUTPUT}
 
       - name: Generate GitHub App token
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         id: otelbot-token
         with:
           client-id: ${{ vars.OTELBOT_DOTNET_CONTRIB_CLIENT_ID }}
