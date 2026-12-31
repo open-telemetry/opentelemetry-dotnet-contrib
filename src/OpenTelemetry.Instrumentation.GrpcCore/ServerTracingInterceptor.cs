@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
 using Grpc.Core;
 using Grpc.Core.Interceptors;
 using OpenTelemetry.Context;
 using OpenTelemetry.Internal;
+using OpenTelemetry.Trace;
 
 namespace OpenTelemetry.Instrumentation.GrpcCore;
 
@@ -282,6 +285,42 @@ public class ServerTracingInterceptor : Interceptor
             }
 
             this.SetActivity(activity);
+
+            if (activity is { IsAllDataRequested: true } && context.Peer is { } peer)
+            {
+                // See https://github.com/grpc/grpc/blob/v1.76.0/doc/naming.md.
+                var portSeparator = peer.LastIndexOf(':');
+                string? address = null;
+
+                if (peer.StartsWith("ipv4:", StringComparison.Ordinal) && portSeparator > 5)
+                {
+                    address = peer.Substring(5, portSeparator - 5);
+                }
+                else if (peer.StartsWith("ipv6:[", StringComparison.Ordinal) && portSeparator > 6 && peer[portSeparator - 1] == ']')
+                {
+                    // Grpc.Core writes the IPv6 zone separator as "%25" (RFC 6874).
+#if NETSTANDARD2_1_OR_GREATER
+                    address = peer.Substring(6, portSeparator - 7).Replace("%25", "%", StringComparison.Ordinal);
+#else
+                    address = peer.Substring(6, portSeparator - 7).Replace("%25", "%");
+#endif
+                }
+
+                if (IPAddress.TryParse(address, out var ipAddress))
+                {
+                    activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, ipAddress.ToString());
+
+#if NETSTANDARD2_1_OR_GREATER
+                    var portText = peer.AsSpan(portSeparator + 1);
+#else
+                    var portText = peer.Substring(portSeparator + 1);
+#endif
+                    if (int.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port > 0)
+                    {
+                        activity.SetTag(SemanticConventions.AttributeNetworkPeerPort, PortTelemetryHelper.GetBoxedPort(port));
+                    }
+                }
+            }
 
             if (!nested)
             {

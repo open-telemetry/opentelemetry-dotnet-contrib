@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Added `network.peer.address` and `network.peer.port` to server spans for IPv4
+  and IPv6 peers.
+  ([#6344](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6344))
+
 ## 1.0.0-beta.22
 
 Released 2026-Dec-18

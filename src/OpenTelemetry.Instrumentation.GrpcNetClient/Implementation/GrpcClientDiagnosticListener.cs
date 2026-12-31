@@ -131,7 +131,7 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
 
                 if (IsIPAddress(requestUri))
                 {
-                    activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, requestUri.Host);
+                    activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, GetHostWithoutBrackets(requestUri));
                     activity.SetTag(SemanticConventions.AttributeNetworkPeerPort, boxedPort);
                 }
             }
@@ -198,7 +198,7 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
             {
                 if (IsIPAddress(requestUri))
                 {
-                    activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, requestUri.Host);
+                    activity.SetTag(SemanticConventions.AttributeNetworkPeerAddress, GetHostWithoutBrackets(requestUri));
                     activity.SetTag(SemanticConventions.AttributeNetworkPeerPort, PortTelemetryHelper.GetBoxedPort(requestUri.Port, cacheValue: true));
                 }
             }
@@ -252,6 +252,9 @@ internal sealed class GrpcClientDiagnosticListener : ListenerHandler
         return GrpcTagHelper.RemoveLeadingSlash(grpcMethod);
 #endif
     }
+
+    private static string GetHostWithoutBrackets(Uri uri)
+        => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host.Substring(1, uri.Host.Length - 2) : uri.Host;
 
 #if NET
     private static bool TryReserveCachedGrpcMethodSlot()

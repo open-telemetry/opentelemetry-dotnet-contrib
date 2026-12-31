@@ -112,6 +112,12 @@ instrumentation is also enabled, the downstream span is parented to the
 HttpClient span with the default propagator, and to the gRPC client span when
 the propagator is only `TraceContextPropagator`.
 
+### Network peer
+
+When the host of the request URI is an IP address, the instrumentation sets
+`network.peer.address` and `network.peer.port` from the URI. With a forward
+proxy, these attributes name the target server, not the proxy.
+
 ### Filter
 
 This instrumentation library provides a `Filter` option that can be used to
