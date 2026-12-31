@@ -8,6 +8,11 @@
   metadata on Cloud Run jobs.
   ([#6253](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6253))
 
+* Add detection for Google Cloud Run worker pools, Google Cloud Run instances,
+  and Google Cloud Functions (1st gen) with `faas.*`, `cloud.region`, and
+  `cloud.resource_id` resource attributes.
+  ([#6372](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6372))
+
 ## 1.0.0-alpha.11
 
 Released 2026-Dec-18
