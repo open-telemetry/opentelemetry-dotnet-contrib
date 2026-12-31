@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Add `SemanticConventionVersion.V1_46_0`, which
+  `SemanticConventionVersion.Latest` now maps to. There are no changes to the
+  attributes emitted by the instrumentation.
+  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
+
 ## 1.22.0
 
 Released 2026-Dec-18
@@ -29,11 +34,6 @@ Released 2026-Dec-18
 * An attribute taken from a request is no longer removed when the response
   omits the same value.
   ([#6113](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6113))
-
-* Add `SemanticConventionVersion.V1_46_0`, which
-  `SemanticConventionVersion.Latest` now maps to. There are no changes to the
-  attributes emitted by the instrumentation.
-  ([#6250](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6250))
 
 ## 1.21.0
 
