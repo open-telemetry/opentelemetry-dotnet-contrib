@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Added opt-in, process-aggregated native producer gauge metrics from
+  `librdkafka` statistics, covering buffer capacity, in-flight requests,
+  internal queue latency, and broker throttling.
+  ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
+
+* Fixed `InstrumentedProducerBuilder<TKey, TValue>.Build()` throwing
+  `InvalidCastException` when constructed with a non-`ClientConfig`
+  key-value collection.
+  ([#5508](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/5508))
+
 ## 0.7.0-alpha.1
 
 Released 2026-Dec-18
