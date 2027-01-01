@@ -41,7 +41,14 @@ internal class MockHttpRequest : IHttpRequest<Stream>
 
     public Version HttpProtocolVersion { get; set; }
 
-    public void ConfigureRequest(IRequestContext requestContext) => this.IsConfigureRequestCalled = true;
+    // The request the SDK marshals, which the instrumentation may have replaced with its own copy.
+    public AmazonWebServiceRequest? SentRequest { get; private set; }
+
+    public void ConfigureRequest(IRequestContext requestContext)
+    {
+        this.IsConfigureRequestCalled = true;
+        this.SentRequest = requestContext.OriginalRequest;
+    }
 
     public void SetRequestHeaders(IDictionary<string, string> headers) => this.IsSetRequestHeadersCalled = true;
 
@@ -134,9 +141,16 @@ internal class MockHttpRequest : IHttpRequest<HttpContent>
 
     public Version HttpProtocolVersion { get; set; }
 
+    // The request the SDK marshals, which the instrumentation may have replaced with its own copy.
+    public AmazonWebServiceRequest? SentRequest { get; private set; }
+
     public void Abort() => this.IsAborted = true;
 
-    public void ConfigureRequest(IRequestContext requestContext) => this.IsConfigureRequestCalled = true;
+    public void ConfigureRequest(IRequestContext requestContext)
+    {
+        this.IsConfigureRequestCalled = true;
+        this.SentRequest = requestContext.OriginalRequest;
+    }
 
     public void Dispose() => this.IsDisposed = true;
 

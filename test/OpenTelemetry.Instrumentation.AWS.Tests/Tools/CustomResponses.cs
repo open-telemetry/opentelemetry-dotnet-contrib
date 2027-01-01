@@ -36,7 +36,7 @@ internal static class CustomResponses
         pipeline?.ReplaceHandler<HttpHandler<Stream>>(httpHandler);
     }
 
-    private static Func<MockHttpRequest, HttpWebResponse?> Create(
+    internal static Func<MockHttpRequest, HttpWebResponse?> Create(
         string? content,
         string requestId,
         string extendedRequestId,
@@ -82,7 +82,7 @@ internal static class CustomResponses
         pipeline?.ReplaceHandler<HttpHandler<HttpContent>>(httpHandler);
     }
 
-    private static Func<MockHttpRequest, HttpResponseMessage> Create(
+    internal static Func<MockHttpRequest, HttpResponseMessage> Create(
         string? content,
         string requestId,
         string extendedRequestId,

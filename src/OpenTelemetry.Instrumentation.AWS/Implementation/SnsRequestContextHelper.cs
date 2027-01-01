@@ -13,6 +13,8 @@ internal class SnsRequestContextHelper
     // https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html
     private const int MaxMessageAttributes = 10;
 
+    private static readonly Dictionary<string, string> NoAttributes = [];
+
     internal static bool IsInjectedByInstrumentation(MessageAttributeValue value)
         => value is InjectedMessageAttributeValue { IsUnchanged: true };
 
@@ -51,16 +53,100 @@ internal class SnsRequestContextHelper
         return retained + attributes.Count <= MaxMessageAttributes;
     }
 
-    // Adds the specified propagation attributes to the request, replacing any added by an earlier send
+    // Adds the specified propagation attributes to each message of the request, replacing any added by an earlier send
     // of the same request. An empty set of attributes only removes attributes added by an earlier send.
-    internal static void AddAttributes(IRequestContext context, IReadOnlyDictionary<string, string> attributes)
+    // If canInjectMessages is specified, only the messages at the indexes it marks take the attributes.
+    internal static void AddAttributes(
+        IRequestContext context,
+        IReadOnlyDictionary<string, string> attributes,
+        IReadOnlyList<bool>? canInjectMessages = null)
     {
-        if (context.OriginalRequest is not PublishRequest originalRequest)
+        switch (context.OriginalRequest)
         {
-            return;
+            case PublishRequest request:
+                // Read once: assigning unchanged attributes back could overwrite those of a concurrent send.
+                var existingAttributes = request.MessageAttributes;
+                var sentAttributes = AddAttributes(existingAttributes, AttributesFor(0));
+                if (!ReferenceEquals(sentAttributes, existingAttributes))
+                {
+                    request.MessageAttributes = sentAttributes;
+                }
+
+                break;
+            case PublishBatchRequest { PublishBatchRequestEntries: { } entries } batchRequest:
+                // The application can share the entries or refill the list before resending the request, so the
+                // call gets its own list with a copy of each entry that changes.
+                List<PublishBatchRequestEntry>? requestEntries = null;
+                for (var i = 0; i < entries.Count; i++)
+                {
+                    var entry = entries[i];
+                    if (entry == null)
+                    {
+                        continue;
+                    }
+
+                    var messageAttributes = AddAttributes(entry.MessageAttributes, AttributesFor(i));
+                    if (!ReferenceEquals(messageAttributes, entry.MessageAttributes))
+                    {
+                        requestEntries ??= [.. entries];
+                        var copy = AWSMessagingUtils.ShallowCopy(entry);
+                        copy.MessageAttributes = messageAttributes;
+                        requestEntries[i] = copy;
+                    }
+                }
+
+                if (requestEntries != null)
+                {
+                    // The SDK marshals this copy and validates the response against it, so an overlapping resend
+                    // of the application's request cannot change what this call sent.
+                    var sentRequest = AWSMessagingUtils.ShallowCopy(batchRequest);
+                    sentRequest.PublishBatchRequestEntries = requestEntries;
+                    context.OriginalRequest = sentRequest;
+                }
+
+                break;
         }
 
-        var existing = originalRequest.MessageAttributes;
+        IReadOnlyDictionary<string, string> AttributesFor(int index)
+            => canInjectMessages is null || (index < canInjectMessages.Count && canInjectMessages[index])
+                ? attributes
+                : NoAttributes;
+    }
+
+    // Gets the size of a message as SNS counts it: the body, and the name, data type and value of each
+    // message attribute.
+    // Values injected by an earlier send of the same request are not counted, as they are replaced.
+    internal static long GetSize(string? body, Dictionary<string, MessageAttributeValue>? attributes)
+    {
+        var size = AWSMessagingUtils.GetByteCount(body);
+        if (attributes != null)
+        {
+            foreach (var attribute in attributes)
+            {
+                if (attribute.Value is { } value && !IsInjectedByInstrumentation(value))
+                {
+                    size += AWSMessagingUtils.GetByteCount(attribute.Key)
+                        + AWSMessagingUtils.GetByteCount(value.DataType)
+                        + AWSMessagingUtils.GetByteCount(value.StringValue)
+                        + (value.BinaryValue?.Length ?? 0);
+                }
+            }
+        }
+
+        return size;
+    }
+
+    // Returns the existing attributes if nothing changes, otherwise a copy with the propagation attributes added.
+    private static Dictionary<string, MessageAttributeValue>? AddAttributes(
+        Dictionary<string, MessageAttributeValue>? existing,
+        IReadOnlyDictionary<string, string> attributes)
+    {
+        if (attributes.Count == 0 && (existing == null || !existing.Values.Any(IsInjectedByInstrumentation)))
+        {
+            // Nothing to inject or remove. Copying calls the application's comparer, which may be what
+            // failed when the message was inspected.
+            return existing;
+        }
 
         // Never write into the dictionary assigned by the application: it may be shared between
         // requests (or threads), and anything left in it would be sent again with later messages.
@@ -88,10 +174,10 @@ internal class SnsRequestContextHelper
         else if (messageAttributes.Count == (existing?.Count ?? 0))
         {
             // Nothing to inject and nothing stale to remove.
-            return;
+            return existing;
         }
 
-        originalRequest.MessageAttributes = messageAttributes;
+        return messageAttributes;
     }
 
     private static bool CanInject(Dictionary<string, MessageAttributeValue> messageAttributes, IReadOnlyDictionary<string, string> attributes)

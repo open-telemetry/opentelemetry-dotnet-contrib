@@ -20,8 +20,8 @@ internal sealed class AWSTracer : Tracer
     /// <param name="activitySource">The ActivitySource used for creating and tracking the activities.</param>
     /// <param name="recordException">Whether the exception of a failed call is recorded on the span.</param>
     /// <param name="useProducerKindForMessageSend">
-    /// Whether spans for sending a single message to AWS SNS or AWS SQS are created with <see cref="ActivityKind.Producer"/>
-    /// when their context is injected into the message as its creation context, as described by the semantic conventions
+    /// Whether spans for sending messages to AWS SNS or AWS SQS are created with <see cref="ActivityKind.Producer"/>
+    /// when their context is injected into a message as its creation context, as described by the semantic conventions
     /// for AWS SNS and AWS SQS since v1.44.0.
     /// </param>
     public AWSTracer(ActivitySource activitySource, bool recordException, bool useProducerKindForMessageSend = false)
@@ -49,16 +49,15 @@ internal sealed class AWSTracer : Tracer
         if (this.useProducerKindForMessageSend && activityKind == ActivityKind.Client && IsMessageSend(name))
         {
             var sendContext = AWSMessageContextPipelineHandler.SendContext;
-            if (sendContext.CreationContext != default)
+            if (sendContext.CreationContexts.Count > 0)
             {
-                // A separate creation context is preserved in the message; this span describes only its transport.
-                links = [new ActivityLink(sendContext.CreationContext)];
+                // Messages keep the creation contexts the application supplied, so the span links to them.
+                links = [.. sendContext.CreationContexts.Select(static context => new ActivityLink(context))];
             }
-            else if (sendContext.CanInjectContext)
+
+            if (sendContext.CanInjectContext)
             {
-                // The context of this span becomes the creation context of the message, which is what makes it a producer span.
-                // If it cannot be injected, such as when the message already has the maximum number of attributes, the span
-                // is not the creation context of the message so remains a client span.
+                // A producer span must be the creation context of at least one message.
                 activityKind = ActivityKind.Producer;
             }
         }
@@ -79,13 +78,14 @@ internal sealed class AWSTracer : Tracer
         base.Dispose(disposing);
     }
 
-    // Only spans for sending a single message are considered as the context of the span is only injected into
-    // the message when a single message is sent, which the "Send span (producer)" of the semantic conventions requires.
+    // The "Send span (producer)" of the semantic conventions covers sending one message or a batch.
     // See https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/sqs.md#send-span-producer
     // and https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/messaging/sns.md#send-span-producer.
     private static bool IsMessageSend(string name)
         => string.Equals(name, "SQS.SendMessage", StringComparison.Ordinal) ||
-           string.Equals(name, "SNS.Publish", StringComparison.Ordinal);
+           string.Equals(name, "SQS.SendMessageBatch", StringComparison.Ordinal) ||
+           string.Equals(name, "SNS.Publish", StringComparison.Ordinal) ||
+           string.Equals(name, "SNS.PublishBatch", StringComparison.Ordinal);
 
     private static ActivityContext ConvertToActivityContext(SpanContext? parentContext)
     {
