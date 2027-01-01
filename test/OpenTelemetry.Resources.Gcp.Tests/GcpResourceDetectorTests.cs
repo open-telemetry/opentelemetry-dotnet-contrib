@@ -16,6 +16,10 @@ public class GcpResourceDetectorTests
     private const string CloudRunJobEnvVar = "CLOUD_RUN_JOB";
     private const string ExecutionEnvVar = "CLOUD_RUN_EXECUTION";
     private const string TaskIndexEnvVar = "CLOUD_RUN_TASK_INDEX";
+    private const string CloudRunWorkerPoolEnvVar = "CLOUD_RUN_WORKER_POOL";
+    private const string CloudRunWorkerPoolRevisionEnvVar = "CLOUD_RUN_REVISION";
+    private const string CloudRunInstanceEnvVar = "CLOUD_RUN_INSTANCE";
+    private const string CloudFunctionsTargetEnvVar = "FUNCTION_TARGET";
 
     [Fact]
     public void GcpResourceDetectorHandlesFailure()
@@ -1010,5 +1014,323 @@ public class GcpResourceDetectorTests
         Assert.Equal(5, attrs.Count);
 
         Assert.DoesNotContain(listener.Events, e => e.EventName == nameof(GcpResourcesEventSource.FailedToExtractResourceAttributes));
+    }
+
+    [Fact]
+    public void DetectCloudRunWorkerPoolFromGceDetailsSetsAttributes()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, "my-worker-pool"),
+            (CloudRunWorkerPoolRevisionEnvVar, "my-worker-pool-00001-abc"),
+            (CloudRunInstanceEnvVar, null));
+
+        var metadataJson = """
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "00bf4bf02da2388a1234567890abcdef",
+                    "region": "projects/1234567890/regions/europe-west4",
+                    "zone": "projects/1234567890/zones/us-central1-1"
+                }
+            }
+            """;
+        var details = GcePlatformDetails.TryLoad(metadataJson);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+
+        Assert.NotNull(resource);
+        Assert.Equal("https://opentelemetry.io/schemas/1.46.0", resource.SchemaUrl);
+
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+        Assert.Equal(8, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("europe-west4", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//run.googleapis.com/projects/my-project/locations/europe-west4/workerPools/my-worker-pool",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-worker-pool", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("my-worker-pool-00001-abc", actual[ResourceSemanticConventions.AttributeFaasVersion]);
+        Assert.Equal("00bf4bf02da2388a1234567890abcdef", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeHostId, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectCloudRunWorkerPoolWithoutRevisionAndMetadataRegionFallsBackToZone()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, "my-worker-pool"),
+            (CloudRunWorkerPoolRevisionEnvVar, null),
+            (CloudRunInstanceEnvVar, null));
+
+        var details = new GcePlatformDetails(
+            metadataJson: "{}",
+            projectId: "my-project",
+            instanceId: "inst-123",
+            zoneName: "projects/1234567890/zones/northamerica-northeast2-1");
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(7, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("northamerica-northeast2", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//run.googleapis.com/projects/my-project/locations/northamerica-northeast2/workerPools/my-worker-pool",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-worker-pool", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("inst-123", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasVersion, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectCloudRunInstanceFromGceDetailsSetsAttributes()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, null),
+            (CloudRunWorkerPoolRevisionEnvVar, "should-be-ignored"),
+            (CloudRunRevisionEnvVar, "also-ignored"),
+            (CloudRunInstanceEnvVar, "my-instance"));
+
+        var metadataJson = """
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "00bf4bf02da2388a1234567890abcdef",
+                    "region": "/projects/1234567890/regions/us-central1",
+                    "zone": "projects/1234567890/zones/us-central1-1"
+                }
+            }
+            """;
+        var details = GcePlatformDetails.TryLoad(metadataJson);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+
+        Assert.NotNull(resource);
+        Assert.Equal("https://opentelemetry.io/schemas/1.46.0", resource.SchemaUrl);
+
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+        Assert.Equal(7, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("us-central1", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//run.googleapis.com/projects/my-project/locations/us-central1/instances/my-instance",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-instance", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("00bf4bf02da2388a1234567890abcdef", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasVersion, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectCloudFunctionsFirstGenFromGceDetailsSetsAttributes()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, "HelloWorld"),
+            (CloudRunServiceEnvVar, "my-function"),
+            (CloudRunRevisionEnvVar, "3"),
+            (CloudRunWorkerPoolEnvVar, null),
+            (CloudRunInstanceEnvVar, null));
+
+        var metadataJson = """
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "00bf4bf02da2388a1234567890abcdef",
+                    "region": "projects/1234567890/regions/us-east1",
+                    "zone": "projects/1234567890/zones/us-east1-1"
+                }
+            }
+            """;
+        var details = GcePlatformDetails.TryLoad(metadataJson);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+
+        Assert.NotNull(resource);
+        Assert.Equal("https://opentelemetry.io/schemas/1.46.0", resource.SchemaUrl);
+
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+        Assert.Equal(8, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudProviderValue, actual[ResourceSemanticConventions.AttributeCloudProvider]);
+        Assert.Equal("my-project", actual[ResourceSemanticConventions.AttributeCloudAccount]);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudFunctionsPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("us-east1", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//cloudfunctions.googleapis.com/projects/my-project/locations/us-east1/functions/my-function",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-function", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("3", actual[ResourceSemanticConventions.AttributeFaasVersion]);
+        Assert.Equal("00bf4bf02da2388a1234567890abcdef", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudAvailabilityZone, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectCloudFunctionsFirstGenWithoutServiceNameOmitsFaasNameAndResourceId()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, "HelloWorld"),
+            (CloudRunServiceEnvVar, null),
+            (CloudRunRevisionEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, null),
+            (CloudRunInstanceEnvVar, null));
+
+        var details = new GcePlatformDetails(
+            metadataJson: """{"instance":{"id":"inst-1","region":"projects/12345/regions/us-east1"}}""",
+            projectId: "my-project",
+            instanceId: "inst-1",
+            zoneName: "projects/12345/zones/us-east1-1");
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(5, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudFunctionsPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("us-east1", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal("inst-1", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasName, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasVersion, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectChecksKConfigurationBeforeFunctionTargetForCloudRunFunctionsSecondGen()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, "my-fn-config"),
+            (CloudFunctionsTargetEnvVar, "HelloWorld"),
+            (CloudRunServiceEnvVar, "my-fn"),
+            (CloudRunRevisionEnvVar, "my-fn-00001-abc"),
+            (CloudRunWorkerPoolEnvVar, null),
+            (CloudRunInstanceEnvVar, null));
+
+        var metadataJson = """
+            {
+                "project": { "projectId": "my-project" },
+                "instance": {
+                    "id": "00bf4bf02da2388a1234567890abcdef",
+                    "region": "projects/1234567890/regions/us-central1",
+                    "zone": "projects/1234567890/zones/us-central1-1"
+                }
+            }
+            """;
+        var details = GcePlatformDetails.TryLoad(metadataJson);
+        Assert.NotNull(details);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(8, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("us-central1", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//run.googleapis.com/projects/my-project/locations/us-central1/services/my-fn",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-fn", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("my-fn-00001-abc", actual[ResourceSemanticConventions.AttributeFaasVersion]);
+        Assert.Equal("00bf4bf02da2388a1234567890abcdef", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("projects/12345/zones/invalid")]
+    [InlineData("projects/12345/zones/us-central1")]
+    [InlineData("projects/12345/regions/us-central1")]
+    [InlineData("not-a-zone")]
+    public void DetectServerlessWithMalformedZoneAndNoMetadataRegionOmitsRegionAndResourceId(string zoneName)
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, "my-worker-pool"),
+            (CloudRunWorkerPoolRevisionEnvVar, null),
+            (CloudRunInstanceEnvVar, null));
+
+        var details = new GcePlatformDetails(
+            metadataJson: "{}",
+            projectId: "my-project",
+            instanceId: string.Empty,
+            zoneName: zoneName);
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(4, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("my-worker-pool", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudRegion, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeCloudResourceId, actual.Keys);
+        Assert.DoesNotContain(ResourceSemanticConventions.AttributeFaasInstanceId, actual.Keys);
+    }
+
+    [Fact]
+    public void DetectServerlessLogsMalformedMetadataAndFallsBackToGceDetails()
+    {
+        using var listener = new InMemoryEventListener(GcpResourcesEventSource.Log);
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, null),
+            (CloudFunctionsTargetEnvVar, null),
+            (CloudRunWorkerPoolEnvVar, null),
+            (CloudRunInstanceEnvVar, "my-instance"));
+
+        var details = new GcePlatformDetails(
+            metadataJson: "json",
+            projectId: "my-project",
+            instanceId: "inst-fallback",
+            zoneName: "projects/12345/zones/us-west4-ai2b");
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(7, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpCloudRunPlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("us-west4", actual[ResourceSemanticConventions.AttributeCloudRegion]);
+        Assert.Equal(
+            "//run.googleapis.com/projects/my-project/locations/us-west4/instances/my-instance",
+            actual[ResourceSemanticConventions.AttributeCloudResourceId]);
+        Assert.Equal("my-instance", actual[ResourceSemanticConventions.AttributeFaasName]);
+        Assert.Equal("inst-fallback", actual[ResourceSemanticConventions.AttributeFaasInstanceId]);
+
+        var failed = Assert.Single(listener.Events, e => e.EventName == nameof(GcpResourcesEventSource.FailedToExtractResourceAttributes));
+        Assert.Equal(EventLevel.Warning, failed.Level);
+        Assert.Contains(nameof(GcpResourceDetector), failed.Payload!);
+    }
+
+    [Fact]
+    public void DetectGceWhenServerlessEnvVarsAreEmpty()
+    {
+        using var scope = EnvironmentVariableScope.Create(
+            (CloudRunConfigurationEnvVar, string.Empty),
+            (CloudFunctionsTargetEnvVar, string.Empty),
+            (CloudRunWorkerPoolEnvVar, string.Empty),
+            (CloudRunInstanceEnvVar, string.Empty));
+
+        var details = new GcePlatformDetails(
+            metadataJson: "{}",
+            projectId: "my-project",
+            instanceId: "instanceId",
+            zoneName: "projects/12345/zones/us-central1-a");
+
+        var resource = GcpResourceDetector.Detect(new Platform(details));
+        var actual = resource.Attributes.ToDictionary(x => x.Key, x => x.Value);
+
+        Assert.Equal(5, actual.Count);
+        Assert.Equal(ResourceAttributeConstants.GcpGcePlatformValue, actual[ResourceSemanticConventions.AttributeCloudPlatform]);
+        Assert.Equal("instanceId", actual[ResourceSemanticConventions.AttributeHostId]);
+        Assert.Equal("us-central1-a", actual[ResourceSemanticConventions.AttributeCloudAvailabilityZone]);
     }
 }
