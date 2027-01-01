@@ -20,24 +20,34 @@ internal static class RequestTelemetryStateTracker
     private static long currentTimerDueAt = Timeout.Infinite;
     private static long nextRegistrationOrder;
 
-    public static void PushTelemetryState(Message request, RequestTelemetryState telemetryState, TimeSpan timeout, Action<RequestTelemetryState> timeoutCallback)
+    public static bool TryPushTelemetryState(Message request, RequestTelemetryState telemetryState, TimeSpan timeout, Action<RequestTelemetryState> timeoutCallback)
     {
         var messageId = request?.Headers.MessageId?.ToString();
-        if (messageId != null)
+        if (messageId == null)
         {
-            telemetryState.MessageId = messageId;
-            var key = new CorrelationKey(telemetryState.ReplyCorrelationScope, messageId);
-            var expiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)timeout.TotalMilliseconds;
-            lock (Sync)
-            {
-                var timeoutProps = new EntryTimeoutProperties(key, expiresAt, nextRegistrationOrder++, timeoutCallback);
-                var entry = new Entry(telemetryState, timeoutProps);
-                OutstandingRequestStates.Add(key, entry);
-                TimeoutQueue.Add(timeoutProps);
-                AddToOwnerIndex(key, telemetryState.Owner);
-                SetTimerEarlierIfNeeded(expiresAt);
-            }
+            return false;
         }
+
+        var key = new CorrelationKey(telemetryState.ReplyCorrelationScope, messageId);
+        var expiresAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)timeout.TotalMilliseconds;
+        lock (Sync)
+        {
+            // Keep the first request's correlation, even if it has no recorded activity.
+            if (OutstandingRequestStates.ContainsKey(key))
+            {
+                return false;
+            }
+
+            telemetryState.MessageId = messageId;
+            var timeoutProps = new EntryTimeoutProperties(key, expiresAt, nextRegistrationOrder++, timeoutCallback);
+            var entry = new Entry(telemetryState, timeoutProps);
+            OutstandingRequestStates.Add(key, entry);
+            TimeoutQueue.Add(timeoutProps);
+            AddToOwnerIndex(key, telemetryState.Owner);
+            SetTimerEarlierIfNeeded(expiresAt);
+        }
+
+        return true;
     }
 
     public static RequestTelemetryState? PopTelemetryState(Message reply, object replyCorrelationScope)
