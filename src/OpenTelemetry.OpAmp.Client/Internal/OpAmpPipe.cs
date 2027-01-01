@@ -20,6 +20,7 @@ internal sealed class OpAmpPipe : IDisposable
     private readonly FrameProcessor processor;
     private readonly int maxPendingCustomMessages;
     private readonly int maxPendingMessageBytes;
+    private readonly bool retriesHttpFailures;
     private readonly Lock frameLock = new();
     private readonly CancellationTokenSource tokenSource = new();
     private readonly ServerFrameHandler frameHandler;
@@ -35,11 +36,15 @@ internal sealed class OpAmpPipe : IDisposable
     private bool isDisposed;
     private bool isStopped;
     private bool hasAccumulatedData;
+    private bool retryReady;
     private long pendingMessageBytes;
     private ByteString? assignedInstanceUid;
     private Task? flushTask;
     private long framesBuilt;
     private long framesCompleted;
+    private AgentToServer? retryMessage;
+    private TimeSpan retryDelay = OpAmpClientDefaults.HttpRetryInitialDelay;
+    private Timer? retryTimer;
 
     public OpAmpPipe(OpAmpClientSettings settings, FrameProcessor processor)
         : this(settings, processor, ConstructTransport(settings, processor))
@@ -53,6 +58,10 @@ internal sealed class OpAmpPipe : IDisposable
         this.currentFrame = new FrameBuilder(settings);
         this.maxPendingCustomMessages = settings.MaxPendingCustomMessages;
         this.maxPendingMessageBytes = settings.MaxPendingMessageBytes;
+
+        // Only the plain HTTP transport reports failures that allow the frame to be retried.
+        // A failed WebSocket send means the connection is gone; that transport handles its lifecycle.
+        this.retriesHttpFailures = transport is PlainHttpTransport;
 
         this.frameHandler = new(this.OnServerFrameReceived);
         this.processor.Subscribe(this.frameHandler);
@@ -80,6 +89,11 @@ internal sealed class OpAmpPipe : IDisposable
         lock (this.frameLock)
         {
             this.isStopped = true;
+
+            // Attempt a retained frame as part of draining instead of waiting for its backoff
+            // delay. An attempt that fails during shutdown is not retried again.
+            this.retryReady = true;
+            this.retryTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
 
         // Drain all accumulated data.
@@ -175,6 +189,7 @@ internal sealed class OpAmpPipe : IDisposable
 
     public void Dispose()
     {
+        Timer? retryTimer;
         lock (this.frameLock)
         {
             if (this.isDisposed)
@@ -183,13 +198,17 @@ internal sealed class OpAmpPipe : IDisposable
             }
 
             this.isDisposed = true;
+            this.retryMessage = null;
             this.pendingFrames.Clear();
             this.pendingMessageBytes = 0;
             this.CompleteFlushWaitersLocked();
+            retryTimer = this.retryTimer;
+            this.retryTimer = null;
         }
 
         this.tokenSource.Cancel();
         this.tokenSource.Dispose();
+        retryTimer?.Dispose();
 
         this.processor.Unsubscribe(this.frameHandler);
 
@@ -205,6 +224,78 @@ internal sealed class OpAmpPipe : IDisposable
         ConnectionType.Http => new PlainHttpTransport(settings, processor),
         _ => throw new NotSupportedException("Unsupported transport type"),
     };
+
+    // Overlays the fields of a newer frame onto a retained frame so the retry carries the latest
+    // state of each kind while keeping the data only the failed frame had.
+    private static void MergeAccumulatedState(AgentToServer target, AgentToServer newer)
+    {
+        if (newer.AgentDescription is not null)
+        {
+            target.AgentDescription = newer.AgentDescription;
+        }
+
+        if (newer.Health is not null)
+        {
+            target.Health = newer.Health;
+        }
+
+        if (newer.EffectiveConfig is not null)
+        {
+            target.EffectiveConfig = newer.EffectiveConfig;
+        }
+
+        if (newer.RemoteConfigStatus is not null)
+        {
+            target.RemoteConfigStatus = newer.RemoteConfigStatus;
+        }
+
+        if (newer.PackageStatuses is not null)
+        {
+            target.PackageStatuses = newer.PackageStatuses;
+        }
+
+        if (newer.AgentDisconnect is not null)
+        {
+            target.AgentDisconnect = newer.AgentDisconnect;
+        }
+
+        if (newer.CustomCapabilities is not null)
+        {
+            target.CustomCapabilities = newer.CustomCapabilities;
+        }
+
+        if (newer.CustomMessage is not null)
+        {
+            target.CustomMessage = newer.CustomMessage;
+        }
+
+        if (newer.ConnectionSettingsRequest is not null)
+        {
+            target.ConnectionSettingsRequest = newer.ConnectionSettingsRequest;
+        }
+
+        if (newer.AvailableComponents is not null)
+        {
+            target.AvailableComponents = newer.AvailableComponents;
+        }
+
+        if (newer.ConnectionSettingsStatus is not null)
+        {
+            target.ConnectionSettingsStatus = newer.ConnectionSettingsStatus;
+        }
+
+        if (newer.Capabilities != 0)
+        {
+            target.Capabilities = newer.Capabilities;
+        }
+
+        if (newer.Flags != 0)
+        {
+            target.Flags = newer.Flags;
+        }
+
+        target.SequenceNum = newer.SequenceNum;
+    }
 
     private async Task WaitForFlushAsync(LinkedListNode<FlushWaiter> waiterNode, CancellationToken token)
     {
@@ -257,8 +348,11 @@ internal sealed class OpAmpPipe : IDisposable
             }
 
             // Snapshot: everything built so far plus the frame that will carry accumulated data.
+            // A retained frame counts as one future attempt because its retry was not started yet,
+            // and accumulated data rides along with that attempt instead of being sent separately.
             // Data appended after this point does not extend this flush.
-            var targetFrameCount = this.framesBuilt + (this.hasAccumulatedData ? 1 : 0);
+            var targetFrameCount = this.framesBuilt +
+                (this.hasAccumulatedData || this.retryMessage is not null ? 1 : 0);
 
             this.TryStartFlushLocked(token);
 
@@ -282,7 +376,7 @@ internal sealed class OpAmpPipe : IDisposable
     }
 
     private bool HasDataToSendLocked()
-        => this.hasAccumulatedData || this.pendingFrames.Count > 0;
+        => this.hasAccumulatedData || this.pendingFrames.Count > 0 || this.retryMessage is not null;
 
     private Task? TryStartFlushLocked(CancellationToken token)
     {
@@ -296,10 +390,33 @@ internal sealed class OpAmpPipe : IDisposable
             return null;
         }
 
+        // Hold sends while a retained frame waits for its retry. New data accumulates and is
+        // merged into the retried frame instead of racing ahead of it.
+        if (this.retryMessage is not null && !this.retryReady)
+        {
+            return null;
+        }
+
         this.isBusy = true;
 
         AgentToServer message;
-        if (this.pendingFrames.Count > 0)
+        if (this.retryMessage is { } retryMessage)
+        {
+            message = retryMessage;
+            this.retryMessage = null;
+            this.retryReady = false;
+
+            // The failed attempt was already counted as completed when the frame was retained,
+            // so the retry attempt counts as a new frame for flush waiters.
+            this.framesBuilt++;
+
+            if (this.hasAccumulatedData)
+            {
+                this.hasAccumulatedData = false;
+                MergeAccumulatedState(message, this.currentFrame.Build());
+            }
+        }
+        else if (this.pendingFrames.Count > 0)
         {
             var pending = this.pendingFrames.Dequeue();
             message = pending.Message;
@@ -340,10 +457,17 @@ internal sealed class OpAmpPipe : IDisposable
 
             await this.transport.SendAsync(message, token, this.applyAssignedInstanceUid)
                 .ConfigureAwait(false);
+
+            this.ResetRetryState();
         }
         catch (Exception ex)
         {
             OpAmpClientEventSource.Log.SendMessageException(ex);
+
+            if (this.retriesHttpFailures && ex is OpAmpHttpRequestException httpException)
+            {
+                this.RetainFailedFrame(message, httpException.RetryAfter);
+            }
         }
         finally
         {
@@ -351,6 +475,77 @@ internal sealed class OpAmpPipe : IDisposable
             // every listener has returned so later responses cannot overtake this one.
             this.ReleaseBusy();
             this.TryFlush(token);
+        }
+    }
+
+    // Keeps a frame whose HTTP request failed retryably so it can be sent again after a backoff
+    // delay. The frame replaces the failed one as the message of record, so a newer frame built
+    // from accumulated data is merged into it rather than losing the state it carried.
+    private void RetainFailedFrame(AgentToServer message, TimeSpan? retryAfter)
+    {
+        lock (this.frameLock)
+        {
+            if (this.isDisposed || this.isStopped || this.retryMessage is not null)
+            {
+                return;
+            }
+
+            var delay = this.retryDelay;
+            if (retryAfter is { } serverDelay && serverDelay > delay)
+            {
+                delay = serverDelay;
+            }
+
+            if (delay > OpAmpClientDefaults.HttpRetryMaxDelay)
+            {
+                delay = OpAmpClientDefaults.HttpRetryMaxDelay;
+            }
+
+            this.retryMessage = message;
+            this.retryReady = false;
+
+            OpAmpClientEventSource.Log.RetryingMessage((int)delay.TotalMilliseconds);
+
+            this.retryTimer ??= new Timer(
+                this.OnRetryTimer,
+                null,
+                Timeout.InfiniteTimeSpan,
+                Timeout.InfiniteTimeSpan);
+            this.retryTimer.Change(delay, Timeout.InfiniteTimeSpan);
+
+            // Back off exponentially for the next failure, up to the maximum delay.
+            var nextDelay = this.retryDelay.Ticks * 2;
+            var maxDelay = OpAmpClientDefaults.HttpRetryMaxDelay.Ticks;
+            this.retryDelay = TimeSpan.FromTicks(nextDelay < maxDelay ? nextDelay : maxDelay);
+        }
+    }
+
+    private void ResetRetryState()
+    {
+        if (!this.retriesHttpFailures)
+        {
+            return;
+        }
+
+        lock (this.frameLock)
+        {
+            this.retryReady = false;
+            this.retryDelay = OpAmpClientDefaults.HttpRetryInitialDelay;
+            this.retryTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void OnRetryTimer(object? state)
+    {
+        lock (this.frameLock)
+        {
+            if (this.isDisposed || this.isStopped || this.retryMessage is null)
+            {
+                return;
+            }
+
+            this.retryReady = true;
+            this.TryStartFlushLocked(this.tokenSource.Token);
         }
     }
 
