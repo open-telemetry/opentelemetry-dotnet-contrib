@@ -36,6 +36,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="OpenTelemetry.OpAmp.Client.Benchmarks" PublicKey="$(StrongNamePublicKey)" />
     <InternalsVisibleTo Include="OpenTelemetry.OpAmp.Client.FuzzTests" PublicKey="$(StrongNamePublicKey)" />
   </ItemGroup>
 

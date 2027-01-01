@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Reduce allocations when subscribing and unsubscribing OpAMP message listeners.
+  ([#6345](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6345))
+
 ## 0.11.0-alpha.1
 
 Released 2026-Nov-11
