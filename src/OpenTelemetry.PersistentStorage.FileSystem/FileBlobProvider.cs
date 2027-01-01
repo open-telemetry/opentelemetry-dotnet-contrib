@@ -153,29 +153,87 @@ public class FileBlobProvider : PersistentBlobProvider, IDisposable
 
     protected override IEnumerable<PersistentBlob> OnGetBlobs()
     {
-        // Blobs are replayed with the exporter's credentials, so none are read from a directory that is no longer trusted.
-        if (!this.IsDirectoryTrusted())
-        {
-            yield break;
-        }
+        var returned = new HashSet<string>(StringComparer.Ordinal);
 
-        var retentionDeadline = DateTime.UtcNow - TimeSpan.FromMilliseconds(this.retentionPeriodInMilliseconds);
+        var first = true;
+        bool more;
 
-        foreach (var file in Directory.EnumerateFiles(this.DirectoryPath, "*.blob", SearchOption.TopDirectoryOnly).OrderByDescending(f => f))
+        do
         {
-            // The storage directory can be shared with files that were not created by this component, which must not be
-            // leased, read and deleted as if they were blobs. On Windows, *.blob also matches differently cased extensions.
-            if (!PersistentStorageHelper.IsBlobFileName(Path.GetFileName(file)))
+            // Blobs are replayed with the exporter's credentials, so none are read from a directory that is
+            // no longer trusted, which is checked again for each batch, as the enumeration may be left for long
+            // enough for it to have changed.
+            if (!this.IsDirectoryTrusted())
             {
-                continue;
+                yield break;
             }
 
-            var fileDateTime = PersistentStorageHelper.GetBlobCreationTime(file);
-            if (fileDateTime > retentionDeadline)
+            // The leases of blobs that were being processed by a process that has since exited are released,
+            // rather than waiting for them to expire, so that the blobs can be processed by this process.
+            // A large number of them are released a few at a time, so that the first are available without
+            // waiting for all of them.
+            more = false;
+            string? boundary = null;
+
+            try
             {
-                yield return new FileBlob(file, this.directorySizeTracker, this.IsDirectoryTrusted);
+                more = PersistentStorageHelper.ReleaseAbandonedLeases(this.DirectoryPath, out boundary);
+            }
+            catch (Exception ex)
+            {
+                PersistentStorageEventSource.Log.PersistentStorageException(
+                    nameof(FileBlobProvider),
+                    "Could not release abandoned leases",
+                    ex);
+            }
+
+            var retentionDeadline = DateTime.UtcNow - TimeSpan.FromMilliseconds(this.retentionPeriodInMilliseconds);
+            List<string> files;
+
+            try
+            {
+                files =
+                [
+                    .. Directory
+                        .EnumerateFiles(this.DirectoryPath, "*.blob", SearchOption.TopDirectoryOnly)
+                        .OrderByDescending(f => f, StringComparer.Ordinal),
+                ];
+            }
+            catch (DirectoryNotFoundException) when (!first)
+            {
+                // The directory was removed since the blobs that were returned were listed, which is not an error
+                yield break;
+            }
+
+            first = false;
+
+            foreach (var file in files)
+            {
+                // The storage directory can be shared with files that were not created by this component, which
+                // must not be leased, read and deleted as if they were blobs. On Windows, *.blob also matches
+                // differently cased extensions.
+                var name = Path.GetFileName(file);
+
+                if (!PersistentStorageHelper.IsBlobFileName(name))
+                {
+                    continue;
+                }
+
+                // Blobs that are older than a lease that is yet to be released are returned after it, as the newest
+                // blobs are returned first
+                if (boundary != null && string.CompareOrdinal(name, boundary) < 0)
+                {
+                    continue;
+                }
+
+                var fileDateTime = PersistentStorageHelper.GetBlobCreationTime(file);
+                if (fileDateTime > retentionDeadline && returned.Add(file))
+                {
+                    yield return new FileBlob(file, this.directorySizeTracker, this.IsDirectoryTrusted);
+                }
             }
         }
+        while (more);
     }
 
     protected override bool OnTryCreateBlob(byte[] buffer, int leasePeriodMilliseconds, [NotNullWhen(true)] out PersistentBlob? blob)

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+* A lease on a blob, including one taken to delay a retry, is now also released
+  when the process that took it exits or is terminated, rather than only when
+  the lease period expires. This needs a file system that enforces file locks,
+  only applies to processes on the same machine, and uses `.process` and
+  `.owner` files in the storage directory.
+  ([#6242](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6242))
+
 ## 1.3.0
 
 Released 2026-Dec-07
