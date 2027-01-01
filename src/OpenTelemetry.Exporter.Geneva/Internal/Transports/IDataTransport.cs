@@ -7,5 +7,6 @@ internal interface IDataTransport
 {
     bool IsEnabled();
 
+    // The caller can reuse data as soon as Send returns.
     void Send(byte[] data, int size);
 }

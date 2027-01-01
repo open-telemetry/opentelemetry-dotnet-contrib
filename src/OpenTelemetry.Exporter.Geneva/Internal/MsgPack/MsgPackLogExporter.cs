@@ -19,17 +19,16 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 {
     public const int BUFFER_SIZE = 65360; // the maximum ETW payload (inclusive)
 
-    // This helps tests subscribe to the output of this class
+    // Tests may inspect the payload after the exporter has reused the buffer, so give the listener a copy.
     internal Action<ArraySegment<byte>>? DataTransportListener;
 
-    private static readonly Action<LogRecordScope, MsgPackLogExporter> ProcessScopeForIndividualColumnsAction = OnProcessScopeForIndividualColumns;
-    private static readonly Action<LogRecordScope, MsgPackLogExporter> ProcessScopeForEnvPropertiesAction = OnProcessScopeForEnvProperties;
     private static readonly string[] LogLevels =
     [
         "Trace", "Debug", "Information", "Warning", "Error", "Critical", "None",
     ];
 
-    private readonly ThreadLocal<byte[]> buffer = new();
+    private readonly Action<LogRecordScope, SerializationBuffer> processScopeForIndividualColumns;
+    private readonly Action<LogRecordScope, SerializationBuffer> processScopeForEnvProperties;
     private readonly bool shouldExportEventName;
     private readonly TableNameSerializer tableNameSerializer;
 
@@ -44,25 +43,18 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
     private readonly IEnumerable<string>? resourceFieldNames;
     private readonly byte[] bufferEpilogue;
     private readonly IDataTransport dataTransport;
-    private readonly Func<Resource> resourceProvider;
     private readonly int stringFieldSizeLimitCharCount; // the maximum string size limit for MsgPack strings
+    private readonly Lazy<KeyValuePair<string, object>[]> prepopulatedFields;
 
-    // This is used for Scopes
-    private readonly ThreadLocal<SerializationDataForScopes> serializationData = new();
-
-#if NET
-    private FrozenDictionary<string, object>? prepopulatedFields;
-#else
-    private Dictionary<string, object>? prepopulatedFields;
-#endif
-    private bool isDisposed;
+    private SerializationBuffer?[]? availableBuffers = new SerializationBuffer?[(2 * Environment.ProcessorCount) + 32];
 
     public MsgPackLogExporter(GenevaExporterOptions options, Func<Resource> resourceProvider)
     {
         Guard.ThrowIfNull(options);
         Guard.ThrowIfNull(resourceProvider);
 
-        this.resourceProvider = resourceProvider;
+        this.processScopeForIndividualColumns = this.OnProcessScopeForIndividualColumns;
+        this.processScopeForEnvProperties = this.OnProcessScopeForEnvProperties;
 
         this.tableNameSerializer = new(options, defaultTableName: "Log");
         this.exportExceptionStack = options.ExceptionStackExportMode;
@@ -118,20 +110,18 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
 
         this.userProvidedPrepopulatedFields = options.PrepopulatedFields != null && options.PrepopulatedFields.Count > 0;
+        var configuredFields = new Dictionary<string, object>(StringComparer.Ordinal);
         if (options.PrepopulatedFields != null)
         {
-            var tempPrepopulatedFields = new Dictionary<string, object>(options.PrepopulatedFields.Count, StringComparer.Ordinal);
             foreach (var kv in options.PrepopulatedFields)
             {
-                tempPrepopulatedFields[kv.Key] = kv.Value;
+                configuredFields[kv.Key] = kv.Value;
             }
-
-#if NET
-            this.prepopulatedFields = tempPrepopulatedFields.ToFrozenDictionary(StringComparer.Ordinal);
-#else
-            this.prepopulatedFields = tempPrepopulatedFields;
-#endif
         }
+
+        this.prepopulatedFields = new(
+            () => this.CreateResourceFields(resourceProvider(), configuredFields),
+            LazyThreadSafetyMode.PublicationOnly);
 
         // TODO: Validate custom fields (reserved name? etc).
         if (options.CustomFields != null)
@@ -151,8 +141,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 
         var buffer = new byte[BUFFER_SIZE];
         var cursor = MessagePackSerializer.Serialize(buffer, 0, new Dictionary<string, object> { { "TimeFormat", "DateTime" } });
-        this.bufferEpilogue = new byte[cursor - 0];
-        Buffer.BlockCopy(buffer, 0, this.bufferEpilogue, 0, cursor - 0);
+        this.bufferEpilogue = buffer.AsSpan(0, cursor).ToArray();
     }
 
     internal bool IsUsingUnixDomainSocket => this.dataTransport is UnixDomainSocketDataTransport;
@@ -160,24 +149,28 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
     public ExportResult Export(in Batch<LogRecord> batch)
     {
         var result = ExportResult.Success;
-
-        foreach (var logRecord in batch)
+        SerializationBuffer? state = null;
+        try
         {
-            try
+            foreach (var logRecord in batch)
             {
-                var data = this.SerializeLogRecord(logRecord);
-
-                this.DataTransportListener?.Invoke(data);
-
-#pragma warning disable IDE0370 // Suppression is unnecessary
-                this.dataTransport.Send(data.Array!, data.Count);
-#pragma warning restore IDE0370 // Suppression is unnecessary
+                try
+                {
+                    state ??= this.RentBuffer();
+                    var size = this.SerializeLogRecord(logRecord, state);
+                    this.DataTransportListener?.Invoke(new ArraySegment<byte>(state.Buffer.AsSpan(0, size).ToArray()));
+                    this.dataTransport.Send(state.Buffer, size);
+                }
+                catch (Exception ex)
+                {
+                    ExporterEventSource.Log.FailedToSendLogData(ex); // TODO: preallocate exception or no exception
+                    result = ExportResult.Failure;
+                }
             }
-            catch (Exception ex)
-            {
-                ExporterEventSource.Log.FailedToSendLogData(ex); // TODO: preallocate exception or no exception
-                result = ExportResult.Failure;
-            }
+        }
+        finally
+        {
+            state?.Return();
         }
 
         ExporterEventSource.Log.ExportCompleted(nameof(MsgPackLogExporter));
@@ -187,120 +180,67 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
 
     public void Dispose()
     {
-        if (this.isDisposed)
+        if (this.availableBuffers == null)
         {
             return;
         }
 
+        this.availableBuffers = null;
+
         try
         {
             (this.dataTransport as IDisposable)?.Dispose();
-            this.serializationData.Dispose();
-            this.buffer.Dispose();
         }
         catch (Exception ex)
         {
             ExporterEventSource.Log.ExporterException("MsgPackLogExporter Dispose failed.", ex);
         }
-
-        this.isDisposed = true;
     }
 
-    /// <summary>
-    /// Updates the prepopulatedFields field to include resource attributes only available at runtime.
-    /// This function needs to be idempotent in case it's accidentally called twice.
-    /// </summary>
-    internal void AddResourceAttributesToPrepopulated()
+    internal SerializationBuffer RentBuffer()
     {
-        var resourceAttributes = this.resourceProvider().Attributes;
-
-        var tempPrepopulatedFields = this.prepopulatedFields != null
-            ? new Dictionary<string, object>(this.prepopulatedFields, StringComparer.Ordinal)
-            : [with(StringComparer.Ordinal)];
-        foreach (var resourceAttribute in resourceAttributes)
+        var buffers = Volatile.Read(ref this.availableBuffers);
+#if NET
+        ObjectDisposedException.ThrowIf(buffers == null, this);
+#else
+        if (buffers == null)
         {
-            var key = resourceAttribute.Key;
-            var value = resourceAttribute.Value;
+            throw new ObjectDisposedException(nameof(MsgPackLogExporter));
+        }
+#endif
 
-            var isWantedAttribute = false;
-            if (this.resourceFieldNames != null)
+        // Search all slots before allocating so even callers on different threads can reuse a single buffer.
+        var slot = Environment.CurrentManagedThreadId % buffers.Length;
+        var empty = -1;
+        for (var i = 0; i < buffers.Length; i++)
+        {
+            var buffer = Volatile.Read(ref buffers[slot]);
+            if (buffer == null)
             {
-                // this might seem inefficient, but it's only run once and I don't expect there to be many resource attributes
-                foreach (var wantedAttribute in this.resourceFieldNames)
+                if (empty < 0)
                 {
-                    if (wantedAttribute == key)
-                    {
-                        switch (value)
-                        {
-                            case bool:
-                            case byte:
-                            case sbyte:
-                            case short:
-                            case ushort:
-                            case int:
-                            case uint:
-                            case long:
-                            case ulong:
-                            case float:
-                            case double:
-                            case string:
-                                break;
-                            case null:
-                                // This should be impossible because Resource attributes cannot have null values.
-                                // But just in case, turn it into something serializable to avoid crashing.
-                                value = "<NULL>";
-                                break;
-                            default:
-                                // Try to construct a value that communicates that the type is not supported.
-                                try
-                                {
-                                    var stringValue = Convert.ToString(value, CultureInfo.InvariantCulture);
-                                    value = stringValue == null ? "<Unsupported type>" : $"<Unsupported type: {stringValue}>";
-                                }
-                                catch
-                                {
-                                    value = "<Unsupported type>";
-                                }
-
-                                break;
-                        }
-
-                        isWantedAttribute = true;
-                        break;
-                    }
+                    empty = slot;
                 }
             }
-
-            if (!this.userProvidedPrepopulatedFields)
+            else if (buffer.TryRent())
             {
-                // it's only safe to add these special resource fields if we are sure the user didn't provide them as a PrepopulatedField already
-                if (key == "service.name")
-                {
-                    key = Schema.V40.PartA.Extensions.Cloud.Role;
-                    isWantedAttribute = true;
-                }
-
-                if (key == "service.instanceId")
-                {
-                    key = Schema.V40.PartA.Extensions.Cloud.RoleInstance;
-                    isWantedAttribute = true;
-                }
+                return buffer;
             }
 
-            if (isWantedAttribute)
-            {
-                tempPrepopulatedFields[key] = value;
-            }
+            slot = slot + 1 == buffers.Length ? 0 : slot + 1;
         }
 
-#if NET
-        this.prepopulatedFields = tempPrepopulatedFields.ToFrozenDictionary(StringComparer.Ordinal);
-#else
-        this.prepopulatedFields = tempPrepopulatedFields;
-#endif
+        var created = new SerializationBuffer();
+        if (empty >= 0)
+        {
+            // If callers race for the same slot, each keeps its own lease and only the last buffer is cached.
+            buffers[empty] = created;
+        }
+
+        return created;
     }
 
-    internal ArraySegment<byte> SerializeLogRecord(LogRecord logRecord)
+    internal int SerializeLogRecord(LogRecord logRecord, SerializationBuffer dataForScopes)
     {
         // `LogRecord.State` and `LogRecord.StateValues` were marked Obsolete in https://github.com/open-telemetry/opentelemetry-dotnet/pull/4334
 #pragma warning disable 0618
@@ -316,13 +256,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
 #pragma warning restore 0618
 
-        var buffer = this.buffer.Value;
-        if (buffer == null)
-        {
-            this.AddResourceAttributesToPrepopulated();
-            buffer = new byte[BUFFER_SIZE]; // TODO: handle OOM
-            this.buffer.Value = buffer;
-        }
+        var buffer = dataForScopes.Buffer;
 
         /* Fluentd Forward Mode:
         [
@@ -359,13 +293,10 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         ushort cntFields = 0;
         var idxMapSizePatch = cursor - 2;
 
-        if (this.prepopulatedFields != null)
+        foreach (var field in this.prepopulatedFields.Value)
         {
-            foreach (var field in this.prepopulatedFields)
-            {
-                cursor = AddPartAField(buffer, cursor, field.Key, field.Value);
-                cntFields += 1;
-            }
+            cursor = AddPartAField(buffer, cursor, field.Key, field.Value);
+            cntFields += 1;
         }
 
         // Part A - core envelope
@@ -486,13 +417,11 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
 
         // Prepare state for scopes
-        var dataForScopes = this.serializationData.Value ??= new(buffer);
-
         dataForScopes.Cursor = cursor;
         dataForScopes.FieldsCount = cntFields;
         dataForScopes.HasEnvProperties = hasEnvProperties;
 
-        logRecord.ForEachScope(ProcessScopeForIndividualColumnsAction, this);
+        logRecord.ForEachScope(this.processScopeForIndividualColumns, dataForScopes);
 
         // Update the variables that could have been modified in ProcessScopeForIndividualColumns
         hasEnvProperties = dataForScopes.HasEnvProperties;
@@ -526,7 +455,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             dataForScopes.Cursor = cursor;
             dataForScopes.EnvPropertiesCount = envPropertiesCount;
 
-            logRecord.ForEachScope(ProcessScopeForEnvPropertiesAction, this);
+            logRecord.ForEachScope(this.processScopeForEnvProperties, dataForScopes);
 
             // Update the variables that could have been modified in ProcessScopeForEnvProperties
             cursor = dataForScopes.Cursor;
@@ -583,7 +512,7 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         MessagePackSerializer.WriteUInt16(buffer, idxMapSizePatch, cntFields);
         Buffer.BlockCopy(this.bufferEpilogue, 0, buffer, cursor, this.bufferEpilogue.Length);
         cursor += this.bufferEpilogue.Length;
-        return new(buffer, 0, cursor);
+        return cursor;
     }
 
     // Maps the Ilogger LogLevel to OpenTelemetry logging level.
@@ -608,12 +537,91 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         _ => 1,
     };
 
-    private static void OnProcessScopeForIndividualColumns(LogRecordScope scope, MsgPackLogExporter state)
+    private KeyValuePair<string, object>[] CreateResourceFields(Resource resource, Dictionary<string, object> configuredFields)
     {
-#pragma warning disable IDE0370 // Suppression is unnecessary
-        var stateData = state.serializationData.Value!;
-#pragma warning restore IDE0370 // Suppression is unnecessary
-        var customFields = state.customFields;
+        var tempPrepopulatedFields = new Dictionary<string, object>(configuredFields, StringComparer.Ordinal);
+        foreach (var resourceAttribute in resource.Attributes)
+        {
+            var key = resourceAttribute.Key;
+            var value = resourceAttribute.Value;
+
+            var isWantedAttribute = false;
+            if (this.resourceFieldNames != null)
+            {
+                // this might seem inefficient, but it's only run once and I don't expect there to be many resource attributes
+                foreach (var wantedAttribute in this.resourceFieldNames)
+                {
+                    if (wantedAttribute == key)
+                    {
+                        switch (value)
+                        {
+                            case bool:
+                            case byte:
+                            case sbyte:
+                            case short:
+                            case ushort:
+                            case int:
+                            case uint:
+                            case long:
+                            case ulong:
+                            case float:
+                            case double:
+                            case string:
+                                break;
+                            case null:
+                                // This should be impossible because Resource attributes cannot have null values.
+                                // But just in case, turn it into something serializable to avoid crashing.
+                                value = "<NULL>";
+                                break;
+                            default:
+                                // Try to construct a value that communicates that the type is not supported.
+                                try
+                                {
+                                    var stringValue = Convert.ToString(value, CultureInfo.InvariantCulture);
+                                    value = stringValue == null ? "<Unsupported type>" : $"<Unsupported type: {stringValue}>";
+                                }
+                                catch
+                                {
+                                    value = "<Unsupported type>";
+                                }
+
+                                break;
+                        }
+
+                        isWantedAttribute = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!this.userProvidedPrepopulatedFields)
+            {
+                // it's only safe to add these special resource fields if we are sure the user didn't provide them as a PrepopulatedField already
+                if (key == "service.name")
+                {
+                    key = Schema.V40.PartA.Extensions.Cloud.Role;
+                    isWantedAttribute = true;
+                }
+
+                if (key == "service.instanceId")
+                {
+                    key = Schema.V40.PartA.Extensions.Cloud.RoleInstance;
+                    isWantedAttribute = true;
+                }
+            }
+
+            if (isWantedAttribute)
+            {
+                tempPrepopulatedFields[key] = value;
+            }
+        }
+
+        return tempPrepopulatedFields.ToArray();
+    }
+
+    private void OnProcessScopeForIndividualColumns(LogRecordScope scope, SerializationBuffer stateData)
+    {
+        var customFields = this.customFields;
 
         foreach (var scopeItem in scope)
         {
@@ -639,10 +647,9 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
         }
     }
 
-    private static void OnProcessScopeForEnvProperties(LogRecordScope scope, MsgPackLogExporter state)
+    private void OnProcessScopeForEnvProperties(LogRecordScope scope, SerializationBuffer stateData)
     {
-        var stateData = state.serializationData.Value!;
-        var customFields = state.customFields;
+        var customFields = this.customFields;
 
         foreach (var scopeItem in scope)
         {
@@ -666,17 +673,17 @@ internal sealed class MsgPackLogExporter : MsgPackExporter, IDisposable
             ? MessagePackSerializer.SerializeUnicodeString(buffer, cursor, stringValue, this.stringFieldSizeLimitCharCount)
             : MessagePackSerializer.Serialize(buffer, cursor, value);
 
-    private sealed class SerializationDataForScopes
+    internal sealed class SerializationBuffer
     {
-        public readonly byte[] Buffer;
+        public readonly byte[] Buffer = new byte[BUFFER_SIZE];
         public int Cursor;
         public ushort FieldsCount;
         public bool HasEnvProperties;
         public ushort EnvPropertiesCount;
+        private int inUse = 1;
 
-        public SerializationDataForScopes(byte[] buffer)
-        {
-            this.Buffer = buffer;
-        }
+        public bool TryRent() => Interlocked.CompareExchange(ref this.inUse, 1, 0) == 0;
+
+        public void Return() => Volatile.Write(ref this.inUse, 0);
     }
 }
