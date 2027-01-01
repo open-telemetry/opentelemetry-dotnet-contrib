@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Add the `rpc.server.call.duration` metric for gRPC requests when the
+  experimental gRPC support is on. Available on .NET 10.0+.
+  ([#6352](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6352))
+
 ## 1.22.0
 
 Released 2026-Dec-18

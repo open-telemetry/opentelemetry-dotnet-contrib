@@ -165,7 +165,8 @@ to achieve this.
 > [!NOTE]
 > There is no difference in features or emitted metrics when enabling metrics
 using `AddMeter()` or `AddAspNetCoreInstrumentation()` on .NET 10 and newer
-versions.
+versions. One exception is the metric of the
+[experimental support for gRPC requests](#experimental-support-for-grpc-requests).
 <!-- This comment is to make sure the two notes above and below are not merged -->
 > [!NOTE]
 > The `http.server.request.duration` metric is emitted in `seconds` as per the
@@ -461,6 +462,11 @@ The gRPC support follows the
 
 `rpc.method` and `rpc.system.name` are set when the request ends, so samplers
 cannot use them.
+
+When the flag is `true`, `AddAspNetCoreInstrumentation()` on `MeterProviderBuilder`
+also emits the
+[`rpc.server.call.duration`](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md#metric-rpcservercallduration-grpc)
+metric. It is supported on .NET 10 and later.
 
 ## Starting new root spans
 

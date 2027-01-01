@@ -13,6 +13,7 @@ using OpenTelemetry.Context.Propagation;
 using OpenTelemetry.Instrumentation.Grpc.Services.Tests;
 using OpenTelemetry.Instrumentation.Grpc.Tests.GrpcTestHelpers;
 using OpenTelemetry.Instrumentation.GrpcNetClient.Implementation;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Tests;
 using OpenTelemetry.Trace;
 
@@ -376,6 +377,277 @@ public partial class GrpcTests : IAsyncLifetime
         Assert.Equal("grpc", activity.DisplayName);
         Assert.Equal("_OTHER", activity.GetTagValue(SemanticConventions.AttributeRpcMethod));
         Assert.Equal("greet.SecondGreeter/SayHello", activity.GetTagValue(SemanticConventions.AttributeRpcMethodOriginal));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("true")]
+    [InlineData("false")]
+    [InlineData("True")]
+    [InlineData("False")]
+    public async Task GrpcAspNetCoreInstrumentationRecordsRpcServerCallDuration(string? enableGrpcAspNetCoreSupport)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = enableGrpcAspNetCoreSupport,
+            })
+            .Build();
+
+        var exportedItems = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        var traceId = ActivityTraceId.CreateRandom();
+        var activityStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var activityListener = StartHttpRequestInStoppedListener(traceId, activityStopped);
+        var headers = new Metadata { { "traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01" } };
+
+        using var channel = GrpcChannel.ForAddress(this.server.Address);
+        var client = new Greeter.GreeterClient(channel);
+        client.SayHello(new HelloRequest(), headers, cancellationToken: TestContext.Current.CancellationToken);
+
+        await activityStopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        meterProvider.Dispose();
+
+        var metrics = exportedItems
+            .Where(metric => metric.Name == "rpc.server.call.duration")
+            .ToArray();
+
+        var aspNetCoreSupportEnabled =
+            enableGrpcAspNetCoreSupport != null &&
+            string.Equals(enableGrpcAspNetCoreSupport, "true", StringComparison.OrdinalIgnoreCase);
+
+        if (aspNetCoreSupportEnabled)
+        {
+            var expectedTags = new Dictionary<string, object?>
+            {
+                [SemanticConventions.AttributeRpcSystemName] = "grpc",
+                [SemanticConventions.AttributeRpcMethod] = "greet.Greeter/SayHello",
+                [SemanticConventions.AttributeRpcStatusCode] = "OK",
+            };
+
+            Assert.Equal(expectedTags, GetRpcServerCallDurationTags(exportedItems));
+
+            if (DockerHelper.IsAvailable(DockerPlatform.Linux))
+            {
+                await WeaverTelemetryVerifier.VerifyAsync(
+                    ([], metrics),
+                    GrpcClientDiagnosticListener.SemanticConventionsVersion,
+                    weaver,
+                    outputHelper,
+                    cancellationToken: TestContext.Current.CancellationToken);
+            }
+        }
+        else
+        {
+            Assert.Empty(metrics);
+        }
+    }
+
+    [Fact]
+    public async Task GrpcAspNetCoreInstrumentationRecordsRpcServerCallDurationOncePerMeterProvider()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = "true",
+            })
+            .Build();
+
+        var exportedItems1 = new List<Metric>();
+        using var meterProvider1 = Sdk.CreateMeterProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems1)
+            .Build();
+
+        var exportedItems2 = new List<Metric>();
+        using var meterProvider2 = Sdk.CreateMeterProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems2)
+            .Build();
+
+        var traceId = ActivityTraceId.CreateRandom();
+        var activityStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var activityListener = StartHttpRequestInStoppedListener(traceId, activityStopped);
+        var headers = new Metadata { { "traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01" } };
+
+        using var channel = GrpcChannel.ForAddress(this.server.Address);
+        var client = new Greeter.GreeterClient(channel);
+        client.SayHello(new HelloRequest(), headers, cancellationToken: TestContext.Current.CancellationToken);
+
+        await activityStopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        meterProvider1.Dispose();
+        meterProvider2.Dispose();
+
+        foreach (var exportedItems in new[] { exportedItems1, exportedItems2 })
+        {
+            var metric = Assert.Single(exportedItems, metric => metric.Name == "rpc.server.call.duration");
+
+            long count = 0;
+            foreach (var metricPoint in metric.GetMetricPoints())
+            {
+                count += metricPoint.GetHistogramCount();
+            }
+
+            Assert.Equal(1, count);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "/GREET.Greeter/sayhello")]
+    [InlineData("/{tenant}", "/t1/greet.Greeter/SayHello")]
+    public async Task GrpcAspNetCoreInstrumentationRecordsRpcServerCallDurationWithRpcMethodOfRoute(string? routeGroup, string path)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = "true",
+            })
+            .Build();
+
+        var exportedItems = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        await using var routeServer = new GrpcServer<GreeterService>(routeGroup: routeGroup);
+        await routeServer.StartAsync();
+
+        var traceId = ActivityTraceId.CreateRandom();
+        var activityStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var activityListener = StartHttpRequestInStoppedListener(traceId, activityStopped);
+        var headers = new Metadata { { "traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01" } };
+
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler());
+        var handler = TestHttpMessageHandler.Create((request, cancellationToken) =>
+        {
+            request.RequestUri = new Uri(routeServer.Address, path);
+            return invoker.SendAsync(request, cancellationToken);
+        });
+
+        using var channel = GrpcChannel.ForAddress(routeServer.Address, new GrpcChannelOptions { HttpHandler = handler });
+        var client = new Greeter.GreeterClient(channel);
+        client.SayHello(new HelloRequest(), headers, cancellationToken: TestContext.Current.CancellationToken);
+
+        await activityStopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        meterProvider.Dispose();
+
+        var expectedTags = new Dictionary<string, object?>
+        {
+            [SemanticConventions.AttributeRpcSystemName] = "grpc",
+            [SemanticConventions.AttributeRpcMethod] = "greet.Greeter/SayHello",
+            [SemanticConventions.AttributeRpcStatusCode] = "OK",
+        };
+
+        Assert.Equal(expectedTags, GetRpcServerCallDurationTags(exportedItems));
+    }
+
+    [Fact]
+    public async Task GrpcAspNetCoreInstrumentationRecordsRpcServerCallDurationForUnimplementedMethod()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION"] = "true",
+            })
+            .Build();
+
+        var exportedItems = new List<Metric>();
+        using var meterProvider = Sdk.CreateMeterProviderBuilder()
+            .ConfigureServices(services => services.AddSingleton<IConfiguration>(configuration))
+            .AddAspNetCoreInstrumentation()
+            .AddInMemoryExporter(exportedItems)
+            .Build();
+
+        await using var unimplementedServer = new GrpcServer<GreeterService>("/grpc");
+        await unimplementedServer.StartAsync();
+
+        var traceId = ActivityTraceId.CreateRandom();
+        var activityStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var activityListener = StartHttpRequestInStoppedListener(traceId, activityStopped);
+        var headers = new Metadata { { "traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01" } };
+
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler());
+        var handler = TestHttpMessageHandler.Create((request, cancellationToken) =>
+        {
+            request.RequestUri = new Uri(unimplementedServer.Address, "/grpc/greet.SecondGreeter/SayHello");
+            return invoker.SendAsync(request, cancellationToken);
+        });
+
+        using var channel = GrpcChannel.ForAddress(unimplementedServer.Address, new GrpcChannelOptions { HttpHandler = handler });
+        var client = new Greeter.GreeterClient(channel);
+        var exception = Assert.Throws<RpcException>(() => client.SayHello(new HelloRequest(), headers, cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Equal(global::Grpc.Core.StatusCode.Unimplemented, exception.StatusCode);
+
+        await activityStopped.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+
+        meterProvider.Dispose();
+
+        var expectedTags = new Dictionary<string, object?>
+        {
+            [SemanticConventions.AttributeRpcSystemName] = "grpc",
+            [SemanticConventions.AttributeRpcMethod] = "_OTHER",
+            [SemanticConventions.AttributeRpcStatusCode] = "UNIMPLEMENTED",
+            [SemanticConventions.AttributeErrorType] = "UNIMPLEMENTED",
+        };
+
+        Assert.Equal(expectedTags, GetRpcServerCallDurationTags(exportedItems));
+    }
+
+    private static ActivityListener StartHttpRequestInStoppedListener(ActivityTraceId traceId, TaskCompletionSource activityStopped)
+    {
+        // ASP.NET Core stops its Activity after it writes the Stop event, so the metric is recorded by then.
+        var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
+            Sample = (ref options) => ActivitySamplingResult.PropagationData,
+            ActivityStopped = activity =>
+            {
+                if (activity.TraceId == traceId)
+                {
+                    activityStopped.TrySetResult();
+                }
+            },
+        };
+
+        ActivitySource.AddActivityListener(listener);
+
+        return listener;
+    }
+
+    private static Dictionary<string, object?> GetRpcServerCallDurationTags(List<Metric> exportedItems)
+    {
+        var metric = Assert.Single(exportedItems, metric => metric.Name == "rpc.server.call.duration");
+
+        var metricPoints = new List<MetricPoint>();
+        foreach (var point in metric.GetMetricPoints())
+        {
+            metricPoints.Add(point);
+        }
+
+        var metricPoint = Assert.Single(metricPoints);
+        Assert.Equal(1, metricPoint.GetHistogramCount());
+        Assert.True(metricPoint.GetHistogramSum() > 0);
+
+        var tags = new Dictionary<string, object?>();
+        foreach (var tag in metricPoint.Tags)
+        {
+            tags.Add(tag.Key, tag.Value);
+        }
+
+        return tags;
     }
 
     private static void WaitForExporterToReceiveItems(List<Activity> itemsReceived, int itemCount)

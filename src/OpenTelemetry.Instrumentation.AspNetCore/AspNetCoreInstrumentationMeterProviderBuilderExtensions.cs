@@ -3,6 +3,7 @@
 
 #if NET
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 #else
@@ -36,6 +37,21 @@ public static class AspNetCoreInstrumentationMeterProviderBuilderExtensions
             // application's IServiceCollection (for example via AddOpenTelemetry().WithMetrics(...)).
             builder.ConfigureServices(services =>
                 services.TryAddEnumerable(ServiceDescriptor.Singleton<IStartupFilter, HttpServerErrorTypeStartupFilter>()));
+        }
+
+        if (builder is IDeferredMeterProviderBuilder deferredMeterProviderBuilder)
+        {
+            deferredMeterProviderBuilder.Configure((sp, builder) =>
+            {
+                if (sp.GetRequiredService<IConfiguration>().TryGetBoolValue(
+                    AspNetCoreInstrumentationEventSource.Log,
+                    "OTEL_DOTNET_EXPERIMENTAL_ASPNETCORE_ENABLE_GRPC_INSTRUMENTATION",
+                    out var enableGrpcInstrumentation) && enableGrpcInstrumentation)
+                {
+                    builder.AddInstrumentation(() => GrpcServerMetricsListener.HandleManager.AddMetricHandle());
+                    builder.AddMeter(GrpcServerMetricsListener.Meter.Name);
+                }
+            });
         }
 
         return builder.ConfigureMeters();

@@ -447,11 +447,10 @@ internal class HttpInListener : ListenerHandler
 
 #if NET
                     // grpc.method keeps a trailing '/' and any route group prefix, so prefer the literal route segments.
-                    if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern.PathSegments is
-                        [.., { Parts: [RoutePatternLiteralPart service] }, { Parts: [RoutePatternLiteralPart method] }])
+                    if (GetGrpcMethodFromRoutePattern(context) is { } routeMethod)
                     {
                         var requestedMethod = GetGrpcMethodPath(grpcMethod.AsSpan()).TrimEnd('/');
-                        grpcMethod = $"{service.Content}/{method.Content}";
+                        grpcMethod = routeMethod;
                         if (!requestedMethod.IsEmpty && !requestedMethod.SequenceEqual(grpcMethod.AsSpan()))
                         {
                             activity.SetTag(SemanticConventions.AttributeRpcMethodOriginal, requestedMethod.ToString());
@@ -469,13 +468,7 @@ internal class HttpInListener : ListenerHandler
             }
 #if NET
             else if (this.options.EnableGrpcAspNetCoreSupport &&
-                int.TryParse(
-                    response.Headers.GrpcStatus,
-                    NumberStyles.None,
-                    CultureInfo.InvariantCulture,
-                    out var grpcStatusCode) &&
-                context.Request.RouteValues.ContainsKey("unimplementedMethod") &&
-                (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.GetParameter("unimplementedMethod")?.ParameterPolicies is [{ Content: "grpcunimplemented" }])
+                TryGetGrpcStatusCodeOfUnimplementedMethod(context, out var grpcStatusCode))
             {
                 // Grpc.AspNetCore.Server answers a call to a method or service that it does not
                 // implement from this route, and does not add a grpc.method tag.
@@ -574,6 +567,26 @@ internal class HttpInListener : ListenerHandler
     }
 
 #if NET
+    internal static string? GetGrpcMethodFromRoutePattern(HttpContext context)
+    {
+        if ((context.GetEndpoint() as RouteEndpoint)?.RoutePattern.PathSegments is
+            [.., { Parts: [RoutePatternLiteralPart service] }, { Parts: [RoutePatternLiteralPart method] }])
+        {
+            return $"{service.Content}/{method.Content}";
+        }
+
+        return null;
+    }
+
+    internal static bool TryGetGrpcStatusCodeOfUnimplementedMethod(HttpContext context, out int grpcStatusCode)
+        => int.TryParse(
+                context.Response.Headers.GrpcStatus,
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out grpcStatusCode) &&
+            context.Request.RouteValues.ContainsKey("unimplementedMethod") &&
+            (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.GetParameter("unimplementedMethod")?.ParameterPolicies is [{ Content: "grpcunimplemented" }];
+
     private static ReadOnlySpan<char> GetGrpcMethodPath(ReadOnlySpan<char> path)
     {
         var methodSeparator = path.TrimEnd('/').LastIndexOf('/');
