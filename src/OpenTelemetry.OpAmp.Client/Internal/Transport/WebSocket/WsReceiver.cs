@@ -3,6 +3,7 @@
 
 using System.Buffers;
 using System.Net.WebSockets;
+using Google.Protobuf;
 using OpenTelemetry.Internal;
 using OpenTelemetry.OpAmp.Client.Internal.Utils;
 using SystemNetWebSocket = System.Net.WebSockets.WebSocket;
@@ -14,12 +15,16 @@ namespace OpenTelemetry.OpAmp.Client.Internal.Transport.WebSocket;
 /// </summary>
 internal sealed class WsReceiver : IDisposable
 {
+    internal static readonly TimeSpan DefaultOversizedDisconnectTimeout = TimeSpan.FromSeconds(2);
+
     private const int RentalBufferSize = 4 * 1024; // 4 KB
     private const int ReceiveBufferSize = 8 * 1024; // 8 KB
 
     private readonly SystemNetWebSocket ws;
     private readonly FrameProcessor processor;
     private readonly SemaphoreSlim sendLock;
+    private readonly Func<IMessage>? createDisconnectFrame;
+    private readonly TimeSpan oversizedDisconnectTimeout;
     private readonly CancellationTokenSource disposeTokenSource = new();
 
     private readonly byte[] receiveBuffer = new byte[ReceiveBufferSize];
@@ -28,7 +33,12 @@ internal sealed class WsReceiver : IDisposable
     private Task? receiveTask;
     private bool disposed;
 
-    public WsReceiver(SystemNetWebSocket ws, FrameProcessor processor, SemaphoreSlim sendLock)
+    public WsReceiver(
+        SystemNetWebSocket ws,
+        FrameProcessor processor,
+        SemaphoreSlim sendLock,
+        Func<IMessage>? createDisconnectFrame = null,
+        TimeSpan? oversizedDisconnectTimeout = null)
     {
         Guard.ThrowIfNull(ws, nameof(ws));
         Guard.ThrowIfNull(processor, nameof(processor));
@@ -37,7 +47,11 @@ internal sealed class WsReceiver : IDisposable
         this.ws = ws;
         this.processor = processor;
         this.sendLock = sendLock;
+        this.createDisconnectFrame = createDisconnectFrame;
+        this.oversizedDisconnectTimeout = oversizedDisconnectTimeout ?? DefaultOversizedDisconnectTimeout;
     }
+
+    public Task Completion => this.receiveTask ?? Task.CompletedTask;
 
     public void Start(CancellationToken token = default)
     {
@@ -72,7 +86,7 @@ internal sealed class WsReceiver : IDisposable
     /// <remarks>
     /// This method blocks until the background receive task has finished so pooled receive buffers
     /// are always returned and the <see cref="ClientWebSocket"/> is not used concurrently after
-    /// disposal. <see cref="WsTransport.Dispose"/> aborts the socket before calling this method, so
+    /// disposal. <see cref="WsConnection.Dispose"/> aborts the socket before calling this method, so
     /// the wait is usually brief. For cooperative shutdown without blocking here, cancel the token
     /// passed to <see cref="Start"/> and complete a graceful close on the transport before disposing.
     /// </remarks>
@@ -88,7 +102,7 @@ internal sealed class WsReceiver : IDisposable
 
         try
         {
-            // Synchronous wait: see remarks on this method. WsTransport.Dispose aborts the socket
+            // Synchronous wait: see remarks on this method. WsConnection.Dispose aborts the socket
             // before disposing the receiver, and the receive path uses ConfigureAwait(false).
             this.receiveTask?.GetAwaiter().GetResult();
         }
@@ -140,7 +154,7 @@ internal sealed class WsReceiver : IDisposable
     {
         var totalCount = 0;
         var workingCount = 0;
-        WebSocketReceiveResult result;
+        WebSocketReceiveResult? result = null;
         var workingBuffer = this.receiveBuffer;
 
         List<byte[]>? rentalBuffers = null;
@@ -176,7 +190,7 @@ internal sealed class WsReceiver : IDisposable
                     .ConfigureAwait(false);
 
                 continueRead = !result.EndOfMessage;
-                isClosed = result.CloseStatus != null;
+                isClosed = result.CloseStatus != null || result.MessageType == WebSocketMessageType.Close;
                 workingCount += result.Count;
                 totalCount += result.Count;
             }
@@ -189,34 +203,19 @@ internal sealed class WsReceiver : IDisposable
                 StopReading(out continueRead, out isClosed);
             }
 
+            if (result?.MessageType == WebSocketMessageType.Close && this.ws.State == WebSocketState.CloseReceived)
+            {
+                await this.AcknowledgeServerCloseAsync().ConfigureAwait(false);
+                isClosed = true;
+                break;
+            }
+
             // Reject only after a receive pushes past the limit (see TransportConstants.MaxMessageSize remarks).
             if (totalCount > TransportConstants.MaxMessageSize)
             {
                 OpAmpClientEventSource.Log.OversizedWebSocketMessageReceived(totalCount, TransportConstants.MaxMessageSize);
 
-                // Message too large, abort the connection. Take the send lock so the close frame does
-                // not race a concurrent data send (WsTransmitter) on the socket: ClientWebSocket rejects
-                // concurrent sends with InvalidOperationException, which would otherwise fault this loop
-                // and leave the close frame unsent. Use the dispose token so a shutdown does not block here.
-                try
-                {
-                    await this.sendLock.WaitAsync(this.disposeTokenSource.Token).ConfigureAwait(false);
-
-                    try
-                    {
-                        await this.ws
-                            .CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", CancellationToken.None)
-                            .ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        this.sendLock.Release();
-                    }
-                }
-                catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException)
-                {
-                    OpAmpClientEventSource.Log.TransportCloseException(ex);
-                }
+                await this.DisconnectOnOversizedMessageAsync().ConfigureAwait(false);
 
                 isClosed = true;
                 break;
@@ -245,6 +244,103 @@ internal sealed class WsReceiver : IDisposable
         finally
         {
             ReturnRentalBuffers(rentalBuffers);
+        }
+    }
+
+    private Task AcknowledgeServerCloseAsync()
+        => this.RunWithSendLockTimeoutAsync(
+            async timeoutToken =>
+            {
+                if (this.ws.State == WebSocketState.CloseReceived)
+                {
+                    await this.ws
+                        .CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Acknowledge close", timeoutToken)
+                        .ConfigureAwait(false);
+                }
+            },
+            abortOnFailure: false);
+
+    private Task DisconnectOnOversizedMessageAsync()
+    {
+        // Before closing the connection over an oversized message, send AgentDisconnect within a
+        // short timeout, send the MessageTooBig close frame, and drain the peer close reply so the
+        // connection can close cleanly before the supervisor disposes the socket and reconnects.
+        return this.RunWithSendLockTimeoutAsync(
+            async timeoutToken =>
+            {
+                if (this.ws.State == WebSocketState.Open)
+                {
+                    if (this.createDisconnectFrame is not null)
+                    {
+                        var disconnectMessage = this.createDisconnectFrame();
+                        var messageSize = disconnectMessage.CalculateSize();
+                        var disconnectBuffer = new byte[16 + messageSize];
+                        var headerSize = OpAmpWsHeaderHelper.WriteHeader(new ArraySegment<byte>(disconnectBuffer));
+                        disconnectMessage.WriteTo(new ArraySegment<byte>(disconnectBuffer, headerSize, messageSize));
+
+                        await this.ws
+                            .SendAsync(
+                                new ArraySegment<byte>(disconnectBuffer, 0, headerSize + messageSize),
+                                WebSocketMessageType.Binary,
+                                endOfMessage: true,
+                                timeoutToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    await this.ws
+                        .CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", timeoutToken)
+                        .ConfigureAwait(false);
+                }
+
+                while (this.ws.State == WebSocketState.CloseSent)
+                {
+                    var drainResult = await this.ws
+                        .ReceiveAsync(new ArraySegment<byte>(this.receiveBuffer), timeoutToken)
+                        .ConfigureAwait(false);
+                    if (drainResult.MessageType == WebSocketMessageType.Close)
+                    {
+                        break;
+                    }
+                }
+            },
+            abortOnFailure: true);
+    }
+
+    private async Task RunWithSendLockTimeoutAsync(Func<CancellationToken, Task> action, bool abortOnFailure)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(this.disposeTokenSource.Token);
+        timeoutCts.CancelAfter(this.oversizedDisconnectTimeout);
+
+        try
+        {
+            await this.sendLock.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+            try
+            {
+                await action(timeoutCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                this.sendLock.Release();
+            }
+        }
+        catch (Exception ex) when (ex is WebSocketException or ObjectDisposedException or OperationCanceledException)
+        {
+            if (ex is WebSocketException)
+            {
+                OpAmpClientEventSource.Log.TransportCloseException(ex);
+            }
+
+            if (abortOnFailure)
+            {
+                try
+                {
+                    this.ws.Abort();
+                }
+                catch
+                {
+                }
+            }
         }
     }
 }

@@ -57,7 +57,7 @@ public abstract class OpAmpPipeTests
             .Select(m => m.SequenceNum)
             .ToArray();
 
-        Assert.Equal([1UL, 2UL], sequenceNumbers);
+        Assert.Equal([0UL, 1UL], sequenceNumbers);
         Assert.All(messages, message => Assert.NotNull(message.AgentDescription));
     }
 
@@ -206,7 +206,7 @@ public abstract class OpAmpPipeTests
         await flushTask;
 
         var messages = transport.Messages.ToArray();
-        Assert.Equal([1UL, 2UL, 3UL, 4UL], [.. messages.Select(m => m.SequenceNum)]);
+        Assert.Equal([0UL, 1UL, 2UL, 3UL], [.. messages.Select(m => m.SequenceNum)]);
 
         for (var i = 0; i < customMessageCount; i++)
         {
@@ -289,7 +289,7 @@ public abstract class OpAmpPipeTests
         await transport.WaitForMessagesAsync(2);
 
         var firstCustomMessage = transport.Messages[1];
-        Assert.Equal(2UL, firstCustomMessage.SequenceNum);
+        Assert.Equal(1UL, firstCustomMessage.SequenceNum);
         Assert.Equal("type-0", firstCustomMessage.CustomMessage.Type);
 
         // Dequeueing a pending frame must make its payload-byte capacity available immediately.
@@ -674,7 +674,7 @@ public abstract class OpAmpPipeTests
         transport.CompleteNextSend();
 
         var messages = transport.Messages.ToArray();
-        Assert.Equal([1UL, 2UL], [.. messages.Select(m => m.SequenceNum)]);
+        Assert.Equal([0UL, 1UL], [.. messages.Select(m => m.SequenceNum)]);
         Assert.NotNull(messages[0].AgentDescription);
         Assert.NotNull(messages[1].Health);
     }
@@ -753,7 +753,7 @@ public abstract class OpAmpPipeTests
         await stopTask;
 
         var messages = transport.Messages.ToArray();
-        Assert.Equal([1UL, 2UL, 3UL], [.. messages.Select(m => m.SequenceNum)]);
+        Assert.Equal([0UL, 1UL, 2UL], [.. messages.Select(m => m.SequenceNum)]);
         Assert.NotNull(messages[0].AgentDescription);
         Assert.NotNull(messages[1].Health);
         Assert.NotNull(messages[2].AgentDisconnect);
@@ -804,7 +804,7 @@ public abstract class OpAmpPipeTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stopTask);
 
         var messages = transport.Messages.ToArray();
-        Assert.Equal([1UL, 2UL], [.. messages.Select(m => m.SequenceNum)]);
+        Assert.Equal([0UL, 1UL], [.. messages.Select(m => m.SequenceNum)]);
         Assert.NotNull(messages[1].AgentDisconnect);
     }
 

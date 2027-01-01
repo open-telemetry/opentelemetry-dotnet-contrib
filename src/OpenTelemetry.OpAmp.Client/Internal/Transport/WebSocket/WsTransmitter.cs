@@ -5,6 +5,7 @@ using System.Net.WebSockets;
 using Google.Protobuf;
 using OpenTelemetry.Internal;
 using OpenTelemetry.OpAmp.Client.Internal.Utils;
+using SystemNetWebSocket = System.Net.WebSockets.WebSocket;
 
 namespace OpenTelemetry.OpAmp.Client.Internal.Transport.WebSocket;
 
@@ -14,10 +15,10 @@ internal sealed class WsTransmitter
 
     private readonly byte[] buffer = new byte[BufferSize];
 
-    private readonly ClientWebSocket ws;
+    private readonly SystemNetWebSocket ws;
     private readonly SemaphoreSlim sendLock;
 
-    public WsTransmitter(ClientWebSocket ws, SemaphoreSlim sendLock)
+    public WsTransmitter(SystemNetWebSocket ws, SemaphoreSlim sendLock)
     {
         Guard.ThrowIfNull(ws, nameof(ws));
         Guard.ThrowIfNull(sendLock, nameof(sendLock));
@@ -28,13 +29,18 @@ internal sealed class WsTransmitter
 
     public async Task SendAsync(IMessage message, Action? beforeSerialize, CancellationToken token = default)
     {
-        // Serialize with the close frames sent by WsTransport/WsReceiver. ClientWebSocket forbids
+        // Serialize with the close frames sent by WsConnection/WsReceiver. ClientWebSocket forbids
         // concurrent sends, and a fragmented message must not be interleaved with another frame.
         // The lock also guards the reused header buffer against concurrent SendAsync calls.
         await this.sendLock.WaitAsync(token).ConfigureAwait(false);
 
         try
         {
+            if (this.ws.State != WebSocketState.Open)
+            {
+                throw WsConnectionUnavailable.CreateException("The WebSocket connection is not open.");
+            }
+
             beforeSerialize?.Invoke();
 
             var headerSize = OpAmpWsHeaderHelper.WriteHeader(new ArraySegment<byte>(this.buffer));

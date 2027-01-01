@@ -32,6 +32,8 @@ internal sealed class PlainHttpTransport : IOpAmpTransport, IDisposable
         this.httpClient = settings.HttpClientFactory();
     }
 
+    public bool IsConnected => true;
+
     public async Task SendAsync<T>(T message, CancellationToken token, Action<T>? beforeSerialize = null)
         where T : IMessage<T>
     {

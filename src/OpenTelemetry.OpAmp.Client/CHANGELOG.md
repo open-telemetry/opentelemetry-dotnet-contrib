@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Fixed the WebSocket client not reconnecting when an established connection
+  closes or drops, preserving queued messages and reporting agent status across
+  reconnections.
+  ([#6346](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6346))
+
 ## 0.11.0-alpha.1
 
 Released 2026-Nov-11

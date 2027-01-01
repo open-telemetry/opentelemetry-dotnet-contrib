@@ -99,7 +99,7 @@ public class OpAmpHttpPipeTests : OpAmpPipeTests
         var messages = transport.Messages.ToArray();
 
         // Both heartbeat updates accumulate until response dispatch finishes and share one frame.
-        Assert.Equal([1UL, 2UL], [.. messages.Select(m => m.SequenceNum)]);
+        Assert.Equal([0UL, 1UL], [.. messages.Select(m => m.SequenceNum)]);
         Assert.NotNull(messages[0].AgentDescription);
         Assert.NotNull(messages[1].Health);
     }

@@ -16,6 +16,8 @@ internal sealed class FrameProcessor
 {
     private readonly ConcurrentDictionary<Type, IReadOnlyList<object>> listeners = [];
 
+    internal event Action? ValidServerFrameReceived;
+
     public void Subscribe<T>(IOpAmpListener<T> listener)
         where T : OpAmpMessage
     {
@@ -99,6 +101,7 @@ internal sealed class FrameProcessor
     private void Deserialize(ReadOnlySequence<byte> sequence)
     {
         var message = ServerToAgent.Parser.ParseFrom(sequence);
+        this.ValidServerFrameReceived?.Invoke();
 
         if (this.TryGetListeners<ServerToAgentMessage>(out var listeners))
         {

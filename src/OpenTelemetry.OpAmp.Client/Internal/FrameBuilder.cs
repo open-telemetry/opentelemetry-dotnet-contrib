@@ -27,72 +27,14 @@ internal sealed class FrameBuilder : IFrameBuilder
 
     IFrameBuilder IFrameBuilder.AddAgentDescription()
     {
-        var resources = this.settings.Identification;
-        var description = new AgentDescription();
-
-        foreach (var resource in resources.IdentifyingResources)
-        {
-            description.IdentifyingAttributes.Add(new KeyValue()
-            {
-                Key = resource.Key,
-                Value = resource.Value.ToAnyValue(),
-            });
-        }
-
-        foreach (var resource in resources.NonIdentifyingResources)
-        {
-            description.NonIdentifyingAttributes.Add(new KeyValue()
-            {
-                Key = resource.Key,
-                Value = resource.Value.ToAnyValue(),
-            });
-        }
-
-        this.currentMessage.AgentDescription = description;
+        this.currentMessage.AgentDescription = this.CreateAgentDescription();
 
         return this;
     }
 
     IFrameBuilder IFrameBuilder.AddHealth(HealthReport health)
     {
-        this.currentMessage.Health = new ComponentHealth()
-        {
-            Healthy = health.IsHealthy,
-            StartTimeUnixNano = health.StartTime,
-            StatusTimeUnixNano = health.StatusTime,
-        };
-
-        if (health.Status != null)
-        {
-            this.currentMessage.Health.Status = health.Status;
-        }
-
-        if (health.LastError != null)
-        {
-            this.currentMessage.Health.LastError = health.LastError;
-        }
-
-        foreach (var item in health.Components)
-        {
-            var component = new ComponentHealth()
-            {
-                Healthy = item.IsHealthy,
-                StartTimeUnixNano = (ulong)item.StartTime.ToUnixTimeMilliseconds() * 1_000_000, // Convert to nanoseconds
-                StatusTimeUnixNano = (ulong)item.StatusTime.ToUnixTimeMilliseconds() * 1_000_000, // Convert to nanoseconds
-            };
-
-            if (health.Status != null)
-            {
-                component.Status = health.Status;
-            }
-
-            if (health.LastError != null)
-            {
-                component.LastError = health.LastError;
-            }
-
-            this.currentMessage.Health.ComponentHealthMap[item.ComponentName] = component;
-        }
+        this.currentMessage.Health = CreateComponentHealth(health);
 
         return this;
     }
@@ -173,6 +115,101 @@ internal sealed class FrameBuilder : IFrameBuilder
         return message;
     }
 
+    public void PopulateConnectionStatus(AgentToServer message, HealthReport? healthReport)
+    {
+        message.Capabilities = (ulong)this.GetCapabilities();
+        message.AgentDescription ??= this.CreateAgentDescription();
+
+        if (healthReport is not null && message.Health is null)
+        {
+            message.Health = CreateComponentHealth(healthReport);
+        }
+    }
+
+    public AgentToServer BuildDisconnectFrame(ByteString? overrideInstanceUid = null)
+    {
+        var disconnectSequenceNum = this.currentMessage.SequenceNum;
+        this.currentMessage.SequenceNum = this.sequenceNum++;
+
+        return new AgentToServer
+        {
+            InstanceUid = overrideInstanceUid ?? this.instanceUid,
+            SequenceNum = disconnectSequenceNum,
+            Capabilities = (ulong)this.GetCapabilities(),
+            AgentDisconnect = new AgentDisconnect(),
+        };
+    }
+
+    private static ComponentHealth CreateComponentHealth(HealthReport health)
+    {
+        var componentHealth = new ComponentHealth
+        {
+            Healthy = health.IsHealthy,
+            StartTimeUnixNano = health.StartTime,
+            StatusTimeUnixNano = health.StatusTime,
+        };
+
+        if (health.Status != null)
+        {
+            componentHealth.Status = health.Status;
+        }
+
+        if (health.LastError != null)
+        {
+            componentHealth.LastError = health.LastError;
+        }
+
+        foreach (var item in health.Components)
+        {
+            var component = new ComponentHealth
+            {
+                Healthy = item.IsHealthy,
+                StartTimeUnixNano = (ulong)item.StartTime.ToUnixTimeMilliseconds() * 1_000_000,
+                StatusTimeUnixNano = (ulong)item.StatusTime.ToUnixTimeMilliseconds() * 1_000_000,
+            };
+
+            if (health.Status != null)
+            {
+                component.Status = health.Status;
+            }
+
+            if (health.LastError != null)
+            {
+                component.LastError = health.LastError;
+            }
+
+            componentHealth.ComponentHealthMap[item.ComponentName] = component;
+        }
+
+        return componentHealth;
+    }
+
+    private AgentDescription CreateAgentDescription()
+    {
+        var resources = this.settings.Identification;
+        var description = new AgentDescription();
+
+        foreach (var resource in resources.IdentifyingResources)
+        {
+            description.IdentifyingAttributes.Add(new KeyValue
+            {
+                Key = resource.Key,
+                Value = resource.Value.ToAnyValue(),
+            });
+        }
+
+        foreach (var resource in resources.NonIdentifyingResources)
+        {
+            description.NonIdentifyingAttributes.Add(new KeyValue
+            {
+                Key = resource.Key,
+                Value = resource.Value.ToAnyValue(),
+            });
+        }
+
+        return description;
+    }
+
     private AgentCapabilities GetCapabilities()
     {
         var capabilities = AgentCapabilities.ReportsStatus;
@@ -205,7 +242,7 @@ internal sealed class FrameBuilder : IFrameBuilder
         var message = new AgentToServer()
         {
             InstanceUid = this.instanceUid,
-            SequenceNum = ++this.sequenceNum,
+            SequenceNum = this.sequenceNum++,
         };
 
         return message;

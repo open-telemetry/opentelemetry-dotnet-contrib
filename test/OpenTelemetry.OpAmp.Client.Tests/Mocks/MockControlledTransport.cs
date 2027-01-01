@@ -24,6 +24,8 @@ internal abstract class MockControlledTransport : IOpAmpTransport, IDisposable
         this.firstSendCallback = firstSendCallback;
     }
 
+    public virtual bool IsConnected => true;
+
     public ReadOnlyCollection<AgentToServer> Messages => this.messages.ToList().AsReadOnly();
 
     public Task SendAsync<T>(T message, CancellationToken token, Action<T>? beforeSerialize = null)
