@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Fixed an issue where WCF propagation injection failure could interrupt
+  requests. Failed injection now rolls back partially injected headers while
+  preserving application headers and restores the HTTP request.
+  ([#6349](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6349))
+
 ## 1.22.0-beta.1
 
 Released 2026-Dec-18

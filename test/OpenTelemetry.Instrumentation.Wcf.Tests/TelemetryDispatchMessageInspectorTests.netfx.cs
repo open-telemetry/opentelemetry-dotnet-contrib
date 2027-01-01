@@ -644,6 +644,56 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
         }
     }
 
+    [Fact]
+    public void ServerExtractionFailureContinuesWithoutReplacingCallerContext()
+    {
+        using var tracerProvider = Sdk.CreateTracerProviderBuilder().AddWcfInstrumentation().Build();
+        var client = new ServiceClient(new NetTcpBinding(), new EndpointAddress(new Uri(this.serviceBaseUri, "/Service")));
+        using var dispatcherActivity = new Activity("dispatcher").Start();
+        var previousPropagator = Propagators.DefaultTextMapPropagator;
+        var previousBaggage = Baggage.Current;
+        var dispatcherBaggage = default(Baggage).SetBaggage("dispatcher", "test");
+        var requestBaggage = default(Baggage).SetBaggage("request", "must-not-leak");
+        var request = Message.CreateMessage(MessageVersion.Soap11, "urn:test");
+        var reply = Message.CreateMessage(MessageVersion.Soap11, "urn:reply");
+        var inspector = new TelemetryDispatchMessageInspector(new Dictionary<string, ActionMetadata>());
+        object? correlationState = null;
+
+        try
+        {
+            Sdk.SetDefaultTextMapPropagator(new ThrowingExtractPropagator(requestBaggage));
+            Baggage.Current = dispatcherBaggage;
+            using var operationScope = new OperationContextScope(client.InnerChannel);
+            correlationState = inspector.AfterReceiveRequest(ref request, client.InnerChannel, instanceContext: null!);
+
+            Assert.NotNull(correlationState);
+            Assert.Same(dispatcherActivity, Activity.Current);
+            Assert.Equal(dispatcherBaggage, Baggage.Current);
+            var context = Assert.IsType<WcfOperationContext>(correlationState);
+            var invocationState = ((ICallContextInitializer)inspector).BeforeInvoke(null!, client.InnerChannel, request);
+            try
+            {
+                Assert.NotNull(context.Activity);
+                Assert.NotEqual(dispatcherActivity.TraceId, context.Activity.TraceId);
+                Assert.Equal(0, Baggage.Current.Count);
+            }
+            finally
+            {
+                ((ICallContextInitializer)inspector).AfterInvoke(invocationState);
+            }
+        }
+        finally
+        {
+            inspector.BeforeSendReply(ref reply, correlationState);
+            request.Close();
+            reply.Close();
+            Sdk.SetDefaultTextMapPropagator(previousPropagator);
+            Baggage.Current = previousBaggage;
+            client.AbortOrClose();
+            WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -828,6 +878,21 @@ public class TelemetryDispatchMessageInspectorTests : IClassFixture<WeaverFixtur
             secondClient.Abort();
             service.OnExecuteAsync = null;
             WcfInstrumentationActivitySource.Options = null;
+        }
+    }
+
+    private sealed class ThrowingExtractPropagator(Baggage requestBaggage) : TextMapPropagator
+    {
+        public override ISet<string>? Fields => null;
+
+        public override PropagationContext Extract<T>(PropagationContext context, T carrier, Func<T, string, IEnumerable<string>?> getter)
+        {
+            Baggage.Current = requestBaggage;
+            throw new InvalidOperationException("Extraction failed.");
+        }
+
+        public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter)
+        {
         }
     }
 }

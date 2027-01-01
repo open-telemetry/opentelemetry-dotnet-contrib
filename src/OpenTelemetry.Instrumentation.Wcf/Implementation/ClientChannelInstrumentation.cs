@@ -64,14 +64,44 @@ internal static class ClientChannelInstrumentation
                 activity.DisplayName = action;
             }
 
-            // Write the HTTP headers into a copy owned by this message, never into
-            // an HttpRequestMessageProperty that the application may share between calls.
-            TelemetryPropagationWriter.PrepareHttpRequestProperty(request);
+            var activityBeforePropagation = Activity.Current;
+            var baggageBeforePropagation = Baggage.Current;
+            var rollbackHttpProperty = state.SuppressDownstreamInstrumentation && HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled;
+            object? originalHttpProperty = null;
+            var hadHttpProperty = rollbackHttpProperty && request.Properties.TryGetValue(HttpRequestMessagePropertyWrapper.Name, out originalHttpProperty);
+            try
+            {
+                // Write HTTP headers into a copy owned by this message.
+                TelemetryPropagationWriter.PrepareHttpRequestProperty(request);
 
-            Propagators.DefaultTextMapPropagator.Inject(
-                new PropagationContext(activity.Context, Baggage.Current),
-                request,
-                WcfInstrumentationActivitySource.MessageHeaderValueSetter);
+                Propagators.DefaultTextMapPropagator.Inject(
+                    new PropagationContext(activity.Context, Baggage.Current),
+                    request,
+                    WcfInstrumentationActivitySource.MessageHeaderValueSetter);
+            }
+            catch (Exception ex)
+            {
+                for (var headerIndex = request.Headers.Count - 1; headerIndex >= 0; headerIndex--)
+                {
+                    if (request.Headers[headerIndex] is TelemetryMessageHeader)
+                    {
+                        request.Headers.RemoveAt(headerIndex);
+                    }
+                }
+
+                if (rollbackHttpProperty && hadHttpProperty)
+                {
+                    request.Properties[HttpRequestMessagePropertyWrapper.Name] = originalHttpProperty!;
+                }
+                else if (rollbackHttpProperty)
+                {
+                    request.Properties.Remove(HttpRequestMessagePropertyWrapper.Name);
+                }
+
+                Activity.Current = activityBeforePropagation;
+                Baggage.Current = baggageBeforePropagation;
+                WcfInstrumentationEventSource.Log.PropagationException(ex);
+            }
 
             if (activity.IsAllDataRequested)
             {
@@ -100,7 +130,6 @@ internal static class ClientChannelInstrumentation
         }
         catch (Exception ex)
         {
-            // The channel cannot finish a request whose telemetry setup never returned.
             state.RequestBaggage = Baggage.Current;
             AfterRequestCompleted(null, state, ex);
             throw;

@@ -54,10 +54,19 @@ public class InstrumentedChannelAsyncCallbackTests
 
     [Theory]
     [InlineData(false, false)]
+    [InlineData(false, false, true)]
     [InlineData(false, true)]
+    [InlineData(false, true, true)]
     [InlineData(true, false)]
+    [InlineData(true, false, true)]
     [InlineData(true, true)]
-    public void PropagationFailureStopsTelemetryAndPreservesCallerContext(bool duplex, bool asynchronous)
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false, false)]
+    public void PropagationFailureContinuesTransportAndPreservesCallerContext(
+        bool duplex,
+        bool asynchronous,
+        bool transportFails = false,
+        bool includeHttpProperty = true)
     {
         var originalOptions = WcfInstrumentationActivitySource.Options;
         var originalPropagator = Propagators.DefaultTextMapPropagator;
@@ -76,52 +85,109 @@ public class InstrumentedChannelAsyncCallbackTests
         {
             WcfInstrumentationActivitySource.Options = new WcfInstrumentationOptions { SuppressDownstreamInstrumentation = true };
             var propagationException = new InvalidOperationException("Propagation failed.");
+            var transportException = new TimeoutException("Transport failed.");
             Sdk.SetDefaultTextMapPropagator(new ThrowingInjectPropagator(propagationException, requestBaggage));
             Baggage.Current = callerBaggage;
 
-            using var request = CreateTwoWayRequest();
+            using var request = duplex
+                ? Message.CreateMessage(MessageVersion.Soap11, "urn:test")
+                : CreateTwoWayRequest();
+            HttpRequestMessageProperty? originalHttpProperty = null;
+            if (includeHttpProperty && HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
+            {
+                originalHttpProperty = new HttpRequestMessageProperty { Method = "PUT", QueryString = "a=b" };
+                originalHttpProperty.Headers["X-Api-Key"] = "secret";
+                request.Properties[HttpRequestMessageProperty.Name] = originalHttpProperty;
+            }
+
+            request.Headers.Add(MessageHeader.CreateHeader("baggage", "https://www.w3.org/TR/trace-context/", "application=kept"));
             using var caller = new Activity("Caller").Start();
             using var suppression = SuppressInstrumentationScope.Begin(false);
             var transportInvoked = false;
+            void ObserveTransport()
+            {
+                transportInvoked = true;
+                Assert.Equal("application=kept", TelemetryMessageHeader.FindHeader("baggage", request.Headers)?.Value);
+                if (originalHttpProperty != null)
+                {
+                    Assert.Same(originalHttpProperty, request.Properties[HttpRequestMessageProperty.Name]);
+                    Assert.Equal("secret", originalHttpProperty.Headers["X-Api-Key"]);
+                }
+                else if (HttpRequestMessagePropertyWrapper.IsHttpFunctionalityEnabled)
+                {
+                    Assert.False(request.Properties.ContainsKey(HttpRequestMessageProperty.Name));
+                }
+            }
+
             Action invoke;
 
             if (duplex)
             {
                 var inner = new RecordingDuplexChannel
                 {
-                    OnSend = () => transportInvoked = true,
-                    OnBeginSend = (_, _) => transportInvoked = true,
+                    OnSend = ObserveTransport,
+                    OnBeginSend = (_, _) => ObserveTransport(),
+                    SendException = transportFails ? transportException : null,
+                    EndSendException = transportFails && asynchronous ? transportException : null,
                 };
                 var channel = new InstrumentedDuplexChannel(inner, TimeSpan.FromSeconds(30));
-                invoke = asynchronous
-                    ? () => channel.BeginSend(request, callback: null, state: null)
-                    : () => channel.Send(request);
+                if (asynchronous)
+                {
+                    invoke = () =>
+                    {
+                        var result = channel.BeginSend(request, callback: null, state: null);
+                        channel.EndSend(result);
+                    };
+                }
+                else
+                {
+                    invoke = () => channel.Send(request);
+                }
             }
             else
             {
                 var inner = new RecordingRequestChannel
                 {
-                    OnRequest = () => transportInvoked = true,
-                    OnBeginRequest = (_, _) => transportInvoked = true,
+                    OnRequest = ObserveTransport,
+                    OnBeginRequest = (_, _) => ObserveTransport(),
+                    RequestException = transportFails ? transportException : null,
+                    EndRequestException = transportFails && asynchronous ? transportException : null,
                 };
                 var channel = (IRequestChannel)new InstrumentedRequestChannel(inner);
-                invoke = asynchronous
-                    ? () => channel.BeginRequest(request, callback: null, state: null)
-                    : () =>
+                if (asynchronous)
+                {
+                    invoke = () =>
+                    {
+                        var result = channel.BeginRequest(request, callback: null, state: null);
+                        using var reply = channel.EndRequest(result);
+                    };
+                }
+                else
+                {
+                    invoke = () =>
                     {
                         using var reply = channel.Request(request);
                     };
+                }
             }
 
             using (ExecutionContext.SuppressFlow())
             {
-                Assert.Same(propagationException, Assert.Throws<InvalidOperationException>(invoke));
-                Assert.False(transportInvoked);
+                if (transportFails)
+                {
+                    Assert.Same(transportException, Assert.Throws<TimeoutException>(invoke));
+                }
+                else
+                {
+                    invoke();
+                }
+
+                Assert.True(transportInvoked);
                 Assert.Same(caller, Activity.Current);
                 Assert.False(Sdk.SuppressInstrumentation);
                 Assert.True(ExecutionContext.IsFlowSuppressed());
-                Assert.Equal(ActivityStatusCode.Error, Assert.Single(stoppedActivities).Status);
-                Assert.Equal(requestBaggage, baggageAtStop);
+                Assert.Equal(transportFails ? ActivityStatusCode.Error : ActivityStatusCode.Unset, Assert.Single(stoppedActivities).Status);
+                Assert.Equal(callerBaggage, baggageAtStop);
                 Assert.Equal(callerBaggage, Baggage.Current);
             }
         }
@@ -4505,6 +4571,7 @@ public class InstrumentedChannelAsyncCallbackTests
         public override void Inject<T>(PropagationContext context, T carrier, Action<T, string, string> setter)
         {
             Baggage.Current = requestBaggage;
+            setter(carrier, "baggage", "partial");
             throw exception;
         }
     }
