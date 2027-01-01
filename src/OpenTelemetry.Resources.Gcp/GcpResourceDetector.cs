@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
 using Google.Api.Gax;
@@ -368,10 +369,13 @@ internal sealed class GcpResourceDetector : IResourceDetector
             attributeList.Add(new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, zone));
         }
 
-        attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region!));
+        attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region));
     }
 
-    private static bool TryParseGcpLocation(string location, out string? region, out string? zone)
+    private static bool TryParseGcpLocation(
+        string location,
+        [NotNullWhen(true)] out string? region,
+        out string? zone)
     {
         region = null;
         zone = null;
