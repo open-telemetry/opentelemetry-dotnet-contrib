@@ -5,7 +5,6 @@
 using System.ServiceModel;
 using System.ServiceModel.Description;
 using System.ServiceModel.Dispatcher;
-using OpenTelemetry.Instrumentation.Wcf.Implementation;
 using OpenTelemetry.Internal;
 
 namespace OpenTelemetry.Instrumentation.Wcf;
@@ -29,7 +28,7 @@ public class TelemetryServiceBehavior : IServiceBehavior
         {
             var channelDispatcher = (ChannelDispatcher)channelDispatcherBase;
 
-            channelDispatcher.ErrorHandlers.Add(new TracingErrorHandler());
+            TelemetryEndpointBehavior.AddTracingErrorHandler(channelDispatcher);
 
             foreach (var endpointDispatcher in channelDispatcher.Endpoints)
             {
