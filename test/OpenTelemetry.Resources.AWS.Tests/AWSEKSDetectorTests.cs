@@ -141,6 +141,15 @@ public class AWSEKSDetectorTests
         Assert.Equal("Test", eksClusterInformation.Data.ClusterName);
     }
 
+    [Theory]
+    [InlineData(false, null, "/var/run/secrets/kubernetes.io/serviceaccount")]
+    [InlineData(true, null, @"C:\var\run\secrets\kubernetes.io\serviceaccount")]
+    [InlineData(true, "", @"C:\var\run\secrets\kubernetes.io\serviceaccount")]
+    [InlineData(true, @"C:\sandbox", @"C:\sandbox\var\run\secrets\kubernetes.io\serviceaccount")]
+    [InlineData(true, @"C:\sandbox\", @"C:\sandbox\var\run\secrets\kubernetes.io\serviceaccount")]
+    public void TestGetServiceAccountDirectory(bool isWindows, string? sandboxMountPoint, string expected)
+        => Assert.Equal(expected, AWSEKSDetector.GetServiceAccountDirectory(isWindows, sandboxMountPoint));
+
     private static class ExpectedSemanticConventions
     {
         public const string AttributeCloudProvider = "cloud.provider";
