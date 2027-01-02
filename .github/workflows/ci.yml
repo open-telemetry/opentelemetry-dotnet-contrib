@@ -97,6 +97,7 @@ jobs:
           resources-processruntime: ['*/OpenTelemetry.Resources.ProcessRuntime/**', '*/OpenTelemetry.Resources.ProcessRuntime.Tests/**', '!**/*.md']
           sampler-aws: ['*/OpenTelemetry.Sampler.AWS*/**', '!**/*.md']
           semanticconventions: ['*/OpenTelemetry.SemanticConventions*/**', '!**/*.md']
+          semconv-generation: ['src/OpenTelemetry.SemanticConventions/scripts/**', 'src/OpenTelemetry.SemanticConventions/Attributes/**', '.github/workflows/ci.yml']
 
   lint-actions:
     needs: detect-changes
@@ -672,6 +673,25 @@ jobs:
       pack: false # No packages produced
       trigger: ${{ github.event_name }}
 
+  verify-semconv-generation:
+    needs: detect-changes
+    if: contains(needs.detect-changes.outputs.changes, 'semconv-generation')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7.0.1
+      with:
+        filter: 'tree:0'
+        persist-credentials: false
+        show-progress: false
+
+    - name: Test generation checks offline
+      run: bash src/OpenTelemetry.SemanticConventions/scripts/test-verify.sh
+
+    - name: Verify generated semantic convention attributes
+      run: bash src/OpenTelemetry.SemanticConventions/scripts/verify.sh
+
   verify-aot-compat:
     needs: detect-changes
     if: |
@@ -766,7 +786,8 @@ jobs:
       build-test-sampler-aws,
       build-test-semanticconventions,
       test-pwsh,
-      verify-aot-compat
+      verify-aot-compat,
+      verify-semconv-generation
     ]
     if: always()
     runs-on: ubuntu-26.04

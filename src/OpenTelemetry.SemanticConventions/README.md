@@ -28,6 +28,16 @@ Or, with PowerShell:
 ./scripts/generate.ps1
 ```
 
+To verify the files, start Docker and run `bash ./scripts/verify.sh` from this
+project directory. The script checks that both generators pin the same versions
+and regenerates the files in a temporary directory. If the output differs from
+the checked-in `Attributes`, it prints a diff and exits with a nonzero status
+without modifying the checkout.
+
+On Linux, `generate.sh` runs Weaver with the invoking user's UID and GID so it
+can write to the mounted output directory. When run as root, it keeps the
+image's default user.
+
 ## References
 
 * [OpenTelemetry Project](https://opentelemetry.io/)
