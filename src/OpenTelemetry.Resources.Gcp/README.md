@@ -108,6 +108,47 @@ which Google Cloud Platform environment an application is running in.
 | gcp.cloud_run.job.execution  | auto          |
 | gcp.cloud_run.job.task_index | auto          |
 
+### Google Cloud Run Worker Pools
+
+| Attribute         | Value         |
+| ----------------- | ------------- |
+| cloud.provider    | gcp           |
+| cloud.platform    | gcp_cloud_run |
+| cloud.account.id  | auto          |
+| cloud.region      | auto          |
+| cloud.resource_id | auto          |
+| faas.instance.id  | auto          |
+| faas.name         | auto          |
+| faas.version      | auto          |
+
+### Google Cloud Run Instances
+
+| Attribute         | Value         |
+| ----------------- | ------------- |
+| cloud.provider    | gcp           |
+| cloud.platform    | gcp_cloud_run |
+| cloud.account.id  | auto          |
+| cloud.region      | auto          |
+| cloud.resource_id | auto          |
+| faas.instance.id  | auto          |
+| faas.name         | auto          |
+
+### Google Cloud Functions (1st gen)
+
+Cloud Functions 2nd gen (Cloud Run functions) are detected as Google Cloud Run
+(`gcp_cloud_run`).
+
+| Attribute         | Value               |
+| ----------------- | ------------------- |
+| cloud.provider    | gcp                 |
+| cloud.platform    | gcp_cloud_functions |
+| cloud.account.id  | auto                |
+| cloud.region      | auto                |
+| cloud.resource_id | auto                |
+| faas.instance.id  | auto                |
+| faas.name         | auto                |
+| faas.version      | auto                |
+
 ### Google Compute Engine
 
 | Attribute               | Value              |

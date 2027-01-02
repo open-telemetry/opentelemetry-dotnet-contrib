@@ -1,6 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text.Json;
 using Google.Api.Gax;
@@ -42,7 +43,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
             PlatformType.CloudRun => ExtractCloudRunResourceAttributes(platform),
             PlatformType.CloudRunJob => ExtractCloudRunJobResourceAttributes(platform),
             PlatformType.Gae => ExtractGaeResourceAttributes(platform),
-            PlatformType.Gce => ExtractGceResourceAttributes(platform),
+            PlatformType.Gce => ExtractGceOrServerlessResourceAttributes(platform),
             PlatformType.Unknown => ExtractGceResourceAttributes(platform),
             _ => ExtractGceResourceAttributes(platform),
         };
@@ -209,6 +210,142 @@ internal sealed class GcpResourceDetector : IResourceDetector
         return attributeList;
     }
 
+    private static List<KeyValuePair<string, object>> ExtractGceOrServerlessResourceAttributes(Platform platform)
+    {
+        if (platform.GceDetails is { } details)
+        {
+            // Google.Api.Gax does not have dedicated PlatformType values for Cloud Run
+            // worker pools, Cloud Run instances, or Cloud Functions 1st gen, so it
+            // returns PlatformType.Gce with GceDetails populated from the metadata server.
+            // Check K_CONFIGURATION before FUNCTION_TARGET because Cloud Run functions
+            // (including Cloud Functions 2nd gen) set both K_CONFIGURATION and
+            // FUNCTION_TARGET, whereas Cloud Functions 1st gen only sets FUNCTION_TARGET.
+            if (Environment.GetEnvironmentVariable(
+                    ResourceAttributeConstants.CloudRunConfigurationEnvVar) is { Length: > 0 })
+            {
+                return ExtractServerlessResourceAttributes(
+                    platform.ProjectId,
+                    details,
+                    ResourceAttributeConstants.GcpCloudRunPlatformValue,
+                    "run.googleapis.com",
+                    "services",
+                    Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunServiceEnvVar),
+                    Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunRevisionEnvVar));
+            }
+
+            if (Environment.GetEnvironmentVariable(
+                    ResourceAttributeConstants.CloudFunctionsTargetEnvVar) is { Length: > 0 })
+            {
+                return ExtractServerlessResourceAttributes(
+                    platform.ProjectId,
+                    details,
+                    ResourceAttributeConstants.GcpCloudFunctionsPlatformValue,
+                    "cloudfunctions.googleapis.com",
+                    "functions",
+                    Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunServiceEnvVar),
+                    Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunRevisionEnvVar));
+            }
+
+            if (Environment.GetEnvironmentVariable(
+                    ResourceAttributeConstants.CloudRunWorkerPoolEnvVar) is { Length: > 0 } workerPool)
+            {
+                return ExtractServerlessResourceAttributes(
+                    platform.ProjectId,
+                    details,
+                    ResourceAttributeConstants.GcpCloudRunPlatformValue,
+                    "run.googleapis.com",
+                    "workerPools",
+                    workerPool,
+                    Environment.GetEnvironmentVariable(ResourceAttributeConstants.CloudRunWorkerPoolRevisionEnvVar));
+            }
+
+            if (Environment.GetEnvironmentVariable(
+                    ResourceAttributeConstants.CloudRunInstanceEnvVar) is { Length: > 0 } cloudRunInstance)
+            {
+                return ExtractServerlessResourceAttributes(
+                    platform.ProjectId,
+                    details,
+                    ResourceAttributeConstants.GcpCloudRunPlatformValue,
+                    "run.googleapis.com",
+                    "instances",
+                    cloudRunInstance,
+                    faasVersion: null);
+            }
+        }
+
+        return ExtractGceResourceAttributes(platform);
+    }
+
+    private static List<KeyValuePair<string, object>> ExtractServerlessResourceAttributes(
+        string projectId,
+        GcePlatformDetails details,
+        string cloudPlatform,
+        string resourceService,
+        string resourceCollection,
+        string? faasName,
+        string? faasVersion)
+    {
+        List<KeyValuePair<string, object>> attributeList =
+        [
+            new(ResourceSemanticConventions.AttributeCloudProvider, ResourceAttributeConstants.GcpCloudProviderValue),
+            new(ResourceSemanticConventions.AttributeCloudAccount, projectId),
+            new(ResourceSemanticConventions.AttributeCloudPlatform, cloudPlatform),
+        ];
+
+        var (metadataInstanceId, metadataRegion) = ExtractCloudRunInstanceMetadata(details.MetadataJson);
+        var instanceId = metadataInstanceId
+            ?? (details.InstanceId.Trim() is { Length: > 0 } fallbackId ? fallbackId : null);
+        var region = metadataRegion ?? TryExtractRegionFromZoneName(details.ZoneName);
+
+        if (region is { Length: > 0 })
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region));
+        }
+
+        if (faasName is { Length: > 0 })
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasName, faasName));
+        }
+
+        if (faasVersion is { Length: > 0 })
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasVersion, faasVersion));
+        }
+
+        if (instanceId is { Length: > 0 })
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeFaasInstanceId, instanceId));
+        }
+
+        AddFullResourceName(
+            attributeList,
+            resourceService,
+            $"projects/{projectId}/locations/{region}/{resourceCollection}/{faasName}",
+            projectId,
+            region,
+            faasName);
+
+        return attributeList;
+    }
+
+    private static string? TryExtractRegionFromZoneName(string? zoneName)
+    {
+        if (zoneName is not { Length: > 0 })
+        {
+            return null;
+        }
+
+        var shortZone = ParseProjectScopedResourceName(zoneName, "zones", allowBareValue: false);
+        if (shortZone is not null
+            && TryParseGcpLocation(shortZone, out var region, out var zone)
+            && zone is not null)
+        {
+            return region;
+        }
+
+        return null;
+    }
+
     private static void AddGkeClusterLocation(
         List<KeyValuePair<string, object>> attributeList,
         string? clusterLocation)
@@ -222,13 +359,34 @@ internal sealed class GcpResourceDetector : IResourceDetector
         // GKE's instance/attributes/cluster-location metadata is either a region
         // (e.g. "us-central1", 1 hyphen) or a zone (e.g. "us-central1-c" or
         // "us-west4-ai2b", 2 hyphens).
+        if (!TryParseGcpLocation(clusterLocation, out var region, out var zone))
+        {
+            return;
+        }
+
+        if (zone is not null)
+        {
+            attributeList.Add(new(ResourceSemanticConventions.AttributeCloudAvailabilityZone, zone));
+        }
+
+        attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, region));
+    }
+
+    private static bool TryParseGcpLocation(
+        string location,
+        [NotNullWhen(true)] out string? region,
+        out string? zone)
+    {
+        region = null;
+        zone = null;
+
         var hyphenCount = 0;
         var firstHyphen = -1;
         var secondHyphen = -1;
 
-        for (var i = 0; i < clusterLocation.Length; i++)
+        for (var i = 0; i < location.Length; i++)
         {
-            var ch = clusterLocation[i];
+            var ch = location[i];
             if (ch == '-')
             {
                 hyphenCount++;
@@ -242,36 +400,32 @@ internal sealed class GcpResourceDetector : IResourceDetector
                 }
                 else
                 {
-                    return;
+                    return false;
                 }
             }
             else if (ch is not ((>= 'a' and <= 'z') or (>= '0' and <= '9')))
             {
-                return;
+                return false;
             }
         }
 
-        if (hyphenCount == 1)
+        if (hyphenCount == 1 && firstHyphen > 0 && firstHyphen < location.Length - 1)
         {
-            if (firstHyphen > 0 && firstHyphen < clusterLocation.Length - 1)
-            {
-                attributeList.Add(new(ResourceSemanticConventions.AttributeCloudRegion, clusterLocation));
-            }
+            region = location;
+            return true;
         }
-        else if (hyphenCount == 2)
+
+        if (hyphenCount == 2
+            && firstHyphen > 0
+            && secondHyphen > firstHyphen + 1
+            && secondHyphen < location.Length - 1)
         {
-            if (firstHyphen > 0
-                && secondHyphen > firstHyphen + 1
-                && secondHyphen < clusterLocation.Length - 1)
-            {
-                attributeList.Add(new(
-                    ResourceSemanticConventions.AttributeCloudAvailabilityZone,
-                    clusterLocation));
-                attributeList.Add(new(
-                    ResourceSemanticConventions.AttributeCloudRegion,
-                    clusterLocation.Substring(0, secondHyphen)));
-            }
+            zone = location;
+            region = location.Substring(0, secondHyphen);
+            return true;
         }
+
+        return false;
     }
 
     private static (string? InstanceId, string? Region) ExtractCloudRunInstanceMetadata(string? metadataJson)
@@ -328,7 +482,15 @@ internal sealed class GcpResourceDetector : IResourceDetector
         // Cloud Run metadata server returns instance/region as
         // "projects/<project-number>/regions/<region>" (or with a leading "/").
         // https://cloud.google.com/run/docs/container-contract#metadata-server
-        var trimmed = rawRegion.Trim();
+        return ParseProjectScopedResourceName(rawRegion, "regions", allowBareValue: true);
+    }
+
+    private static string? ParseProjectScopedResourceName(
+        string rawValue,
+        string expectedCollection,
+        bool allowBareValue)
+    {
+        var trimmed = rawValue.Trim();
         if (trimmed.Length == 0)
         {
             return null;
@@ -341,7 +503,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
 #endif
         if (slashIndex < 0)
         {
-            return trimmed;
+            return allowBareValue ? trimmed : null;
         }
 
         var path = slashIndex == 0 ? trimmed.Substring(1) : trimmed;
@@ -349,7 +511,7 @@ internal sealed class GcpResourceDetector : IResourceDetector
         if (segments.Length == 4
             && string.Equals(segments[0], "projects", StringComparison.Ordinal)
             && !string.IsNullOrWhiteSpace(segments[1])
-            && string.Equals(segments[2], "regions", StringComparison.Ordinal)
+            && string.Equals(segments[2], expectedCollection, StringComparison.Ordinal)
             && !string.IsNullOrWhiteSpace(segments[3]))
         {
             return segments[3].Trim();
