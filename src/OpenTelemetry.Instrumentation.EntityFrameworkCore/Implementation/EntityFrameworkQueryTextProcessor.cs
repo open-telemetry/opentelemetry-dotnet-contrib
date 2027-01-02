@@ -48,10 +48,11 @@ internal static class EntityFrameworkQueryTextProcessor
     {
         if (!EntityFrameworkProviderInfo.IsSqlLikeProvider(context.ProviderName))
         {
-            // Unknown providers may execute SQL with dialect-specific quoting. Without a known dialect,
-            // emitting the original text would bypass sanitization. Known non-SQL providers retain theirs.
+            // Unknown providers may execute SQL with dialect-specific quoting, and Couchbase executes SQL++,
+            // which has no dialect here. Without a known dialect, emitting the original text would bypass
+            // sanitization. Known non-SQL providers retain theirs.
             var (_, dbSystemName) = EntityFrameworkProviderInfo.GetDbSystemNames(context.ProviderName);
-            return dbSystemName == DbSystemNames.OtherSql
+            return dbSystemName is DbSystemNames.OtherSql or DbSystemNames.Couchbase
                 ? DbQueryTextSanitizationResult.Suppress
                 : DbQueryTextSanitizationResult.NotSanitized;
         }

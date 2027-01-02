@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Omit query text for the Couchbase provider. Couchbase runs SQL++, which the
+  sanitizer does not support, so raw SQL was emitted with its inline values.
+  ([#6374](https://github.com/open-telemetry/opentelemetry-dotnet-contrib/pull/6374))
+
 ## 1.22.0-beta.1
 
 Released 2026-Dec-18

@@ -163,6 +163,25 @@ public class DbQueryTextSanitizationTests
     }
 
     [Theory]
+    [InlineData("Couchbase.EntityFrameworkCore")]
+    [InlineData("Couchbase.EntityFrameworkCore.Storage.Internal")]
+    public void CouchbaseQueryTextIsNotEmittedUnsanitized(string providerName)
+    {
+        using var activity = new Activity("original").Start();
+
+        EntityFrameworkQueryTextProcessor.Apply(
+            activity,
+            "UPDATE `b`.`s`.`users` SET note = \"opaquevalue\" WHERE email = 'opaquevalue'",
+            providerName,
+            emitOldAttributes: true,
+            emitNewAttributes: true);
+
+        Assert.DoesNotContain(activity.TagObjects, tag => tag.Value is string value && value.Contains("opaquevalue", StringComparison.Ordinal));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeDbStatement));
+        Assert.Null(activity.GetTagValue(SemanticConventions.AttributeDbQueryText));
+    }
+
+    [Theory]
     [InlineData("Microsoft.EntityFrameworkCore.Cosmos")]
     [InlineData("MongoDB.EntityFrameworkCore")]
     public void KnownNonSqlProviderPreservesQueryText(string providerName)
